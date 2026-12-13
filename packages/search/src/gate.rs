@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, ensure};
 use gearbox_engine::Session;
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -83,70 +83,6 @@ pub fn gates(native: &Session) -> Result<Vec<Gate>> {
         gate.validate()?;
     }
     Ok(gates.into_values().collect())
-}
-
-pub fn target_gate(native: &mut Session, ordinal: usize) -> Result<Gate> {
-    ensure!(ordinal > 0, "waypoint indices start at 1");
-    let gates = gates(native)?;
-    let order = |g: &Gate| native.waypoint_order(g.waypoint).unwrap_or(u32::MAX);
-    let (mut checkpoints, finishes): (Vec<_>, Vec<_>) = gates.into_iter().partition(|g| g.kind != 1);
-    checkpoints.sort_by_cached_key(|g| (order(g), g.waypoint));
-    if checkpoints.len() > 1 {
-        let mut orders = std::collections::BTreeSet::new();
-        ensure!(
-            checkpoints.iter().all(|g| {
-                let o = order(g);
-                o != u32::MAX && orders.insert(o)
-            }),
-            "unordered checkpoints: select an explicit waypoint ID or supply a reference run"
-        );
-    }
-    if ordinal <= checkpoints.len() {
-        return Ok(checkpoints.swap_remove(ordinal - 1));
-    }
-    ensure!(
-        ordinal == checkpoints.len() + 1,
-        "no gate for ordinal {ordinal} ({} checkpoints, then the finish); \
-         laps need an explicit waypoint gate",
-        checkpoints.len()
-    );
-    match <[Gate; 1]>::try_from(finishes) {
-        Ok([finish]) => Ok(finish),
-        Err(finishes) if finishes.is_empty() => bail!("the map has no finish gate"),
-        Err(finishes) => bail!(
-            "ordinal {ordinal} is the finish and the map has {} alternate finishes \
-             (waypoint IDs {}): select one with --waypoint or supply a reference run",
-            finishes.len(),
-            finishes.iter().map(|g| g.waypoint.to_string()).collect::<Vec<_>>().join(", ")
-        ),
-    }
-}
-
-pub fn crossing_waypoint(native: &mut Session, ordinal: usize) -> Option<u32> {
-    native.crossing_waypoint(ordinal)
-}
-
-pub fn reference_gate(
-    native: &mut Session,
-    ordinal: usize,
-    inputs: &crate::input::Timeline,
-    until_ms: i32,
-) -> Result<Option<Gate>> {
-    let saved = native.save();
-    let result = (|| {
-        let start = inputs.tick(native.race_ms())?;
-        let end = inputs.tick(until_ms)?;
-        for c in &inputs.controls[start..end] {
-            native.step(*c);
-            if native.race().is_some_and(|r| r.checkpoints.len() >= ordinal) {
-                let wp = crossing_waypoint(native, ordinal).context("crossing has no waypoint ID")?;
-                return Ok(gates(native)?.into_iter().find(|g| g.waypoint == wp));
-            }
-        }
-        Ok(None)
-    })();
-    native.restore(&saved);
-    result
 }
 
 #[cfg(test)]

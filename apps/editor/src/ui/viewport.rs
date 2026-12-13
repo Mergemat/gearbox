@@ -613,7 +613,7 @@ impl Editor {
             return;
         }
         let aimed = self.aimed_goals();
-        if aimed.is_empty() || self.spec.window.is_empty() {
+        if aimed.is_empty() {
             return self.search_toward(id);
         }
         if !aimed.iter().any(|g| g.id == id) {
@@ -621,11 +621,6 @@ impl Editor {
             let i = at(id);
             let before = self.spec.goals.iter().position(|&g| at(g) > i).unwrap_or(self.spec.goals.len());
             self.spec.goals.insert(before, id);
-            if let Some(k) = i.and_then(|i| self.reach.get(i)).and_then(|r| r.tick.or(r.closest.map(|c| c.0)))
-                && k > self.spec.window.end
-            {
-                self.spec.window.end = k;
-            }
         }
         if self.search.running() {
             return;

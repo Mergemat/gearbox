@@ -11,8 +11,9 @@ use crate::app::*;
 use crate::camera;
 use crate::doc::GoalKind;
 use crate::fmt::fmt_ms;
-use crate::lab::{ExperimentKind, RouteAt, RouteFrom};
+use crate::lab::{RouteAt, RouteFrom};
 use crate::picker::Purpose;
+use crate::setups::Want;
 use crate::theme::{self, c};
 use crate::ui::widgets::*;
 
@@ -149,17 +150,11 @@ fn capital(s: &str) -> String {
 
 const PALETTE: &str = "palette";
 
-const SOLVES: [(ExperimentKind, &str, &str); 4] = [
-    (ExperimentKind::Nosebug, "nosebug", "longest hold"),
-    (ExperimentKind::Bugslide, "bugslide", "longest hold"),
-    (ExperimentKind::Uberbug, "uberbug", "most"),
-    (ExperimentKind::Fastest, "top speed", "at the end"),
-];
+const SOLVES: [Want; 4] = Want::ALL;
 
 impl Editor {
-    fn solve_from_car(&mut self, k: ExperimentKind) {
-        self.experiment.kind = k;
-        self.run_experiment();
+    fn solve_from_car(&mut self, w: Want) {
+        self.find_setups_for(w);
     }
 
     pub fn part_menu(
@@ -213,10 +208,12 @@ impl Editor {
                     ms(s.tick),
                     Vec3::from(s.velocity).length() * 3.6
                 )));
-                for (k, name, note) in SOLVES {
-                    v.push(Row::Item(item(format!("Solve {name} from here"), note, move |e, _| {
-                        e.solve_from_car(k)
-                    })));
+                for k in SOLVES {
+                    v.push(Row::Item(item(
+                        format!("Find {} setups here", k.label()),
+                        k.note(),
+                        move |e, _| e.solve_from_car(k),
+                    )));
                 }
                 v.push(Row::Sep);
                 v.push(Row::Item(item("Save as setup", "", |e, _| e.save_setup_here())));
@@ -367,14 +364,7 @@ impl Editor {
             e.pose_goal_from_cursor();
         })));
         v.push(Row::Sep);
-        v.push(Row::Item(item("Search window starts here", "[", move |e, _| {
-            let end = e.spec.window.end.max(k + 1);
-            e.spec.window = k..end;
-        })));
-        v.push(Row::Item(item("Search window ends here", "]", move |e, _| {
-            let start = e.spec.window.start.min(k.saturating_sub(1));
-            e.spec.window = start..k;
-        })));
+        v.push(Row::Item(item("Search from here", "", move |e, _| e.spec.from = k)));
         v
     }
 
@@ -583,8 +573,10 @@ impl Editor {
         let mut v = Vec::new();
         match step {
             Step::Solve => {
-                for (k, name, note) in SOLVES {
-                    v.push(Entry::run("\u{25c6}", capital(name), note, move |e, _| e.solve_from_car(k)));
+                for k in SOLVES {
+                    v.push(Entry::run("\u{25c6}", capital(k.label()), k.note(), move |e, _| {
+                        e.solve_from_car(k)
+                    }));
                 }
             }
             Step::RouteTo | Step::RouteFrom => {

@@ -175,9 +175,15 @@ impl GoalField {
     }
 
     pub fn distance_within(&self, p: [f32; 3], reach: i32) -> Option<f64> {
+        self.nearest(p, reach).map(|(_, d)| d)
+    }
+
+    /// The open cell around `p` (searched outward up to `reach` cells) with the shortest way to the goal,
+    /// and that way's length from `p`.
+    fn nearest(&self, p: [f32; 3], reach: i32) -> Option<(usize, f64)> {
         let c = &self.cells;
         let k = c.key(p);
-        let mut best: Option<f64> = None;
+        let mut best: Option<(usize, f64)> = None;
         for r in 0..=reach {
             for dx in -r..=r {
                 for dy in -r..=r {
@@ -194,7 +200,9 @@ impl GoalField {
                         let ctr = c.center(n);
                         let off = (0..3).map(|a| f64::from(p[a] - ctr[a]).powi(2)).sum::<f64>().sqrt();
                         let v = f64::from(d) + off;
-                        best = Some(best.map_or(v, |b| b.min(v)));
+                        if best.is_none_or(|b| v < b.1) {
+                            best = Some((i as usize, v));
+                        }
                     }
                 }
             }
@@ -204,8 +212,50 @@ impl GoalField {
         }
         best
     }
+
+    /// The point `meters` along the shortest way from `p` to the goal: where a driver should look.
+    pub fn ahead(&self, p: [f32; 3], meters: f32, reach: i32) -> Option<[f32; 3]> {
+        let c = &self.cells;
+        let (mut i, _) = self.nearest(p, reach)?;
+        let mut run = 0.0;
+        while run < meters && self.dist[i] > 0.0 {
+            let k = c.keys[i];
+            let mut next: Option<(usize, f32)> = None;
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        let Some(j) = c.get([k[0] + dx, k[1] + dy, k[2] + dz]) else { continue };
+                        let d = self.dist[j as usize];
+                        if d < self.dist[i] && next.is_none_or(|n| d < n.1) {
+                            next = Some((j as usize, d));
+                        }
+                    }
+                }
+            }
+            let Some((j, _)) = next else { break };
+            let step = [0, 1, 2].map(|a| (c.keys[j][a] - k[a]) as f32);
+            run += c.cell * (step[0] * step[0] + step[1] * step[1] + step[2] * step[2]).sqrt();
+            i = j;
+        }
+        Some(c.center(c.keys[i]))
+    }
+
+    /// Metres per second the car closes on the goal along the way there.
+    pub fn closing(&self, p: [f32; 3], velocity: [f32; 3], reach: i32) -> Option<f64> {
+        let h = self.cells.cell;
+        let mut grad = [0.0f64; 3];
+        for (a, g) in grad.iter_mut().enumerate() {
+            let (mut lo, mut hi) = (p, p);
+            lo[a] -= h;
+            hi[a] += h;
+            *g = (self.distance_within(hi, reach)? - self.distance_within(lo, reach)?) / f64::from(2.0 * h);
+        }
+        let norm = grad.iter().map(|g| g * g).sum::<f64>().sqrt();
+        (norm > 1e-6).then(|| -(0..3).map(|a| f64::from(velocity[a]) * grad[a]).sum::<f64>() / norm)
+    }
 }
 
+/// One field per route goal, in order, then one for the exit when the route has one.
 pub struct TrackFields {
     pub goals: Vec<Option<GoalField>>,
     pub reach: i32,
@@ -268,6 +318,18 @@ mod tests {
         assert!(r < 70.0, "{r}");
         assert!(w > r + 40.0, "{w} vs {r}");
         assert!(walled.distance([45.0, 11.0, 10.0]).unwrap() < 10.0);
+    }
+
+    #[test]
+    fn the_driver_is_led_around_the_bend_not_across_the_gap() {
+        let cells = Arc::new(Cells::build(u_track().into_iter(), 2.0, 2));
+        let f = GoalField::build(cells, [45.0, 0.5, 5.0], |p| (40.0..=50.0).contains(&p[0]) && p[2] < 10.0);
+        let ahead = f.ahead([5.0, 0.5, 5.0], 20.0, 2).unwrap();
+        assert!(ahead[0] < 12.0 && ahead[2] > 20.0, "up the left leg first: {ahead:?}");
+        let corner = f.ahead([5.0, 0.5, 95.0], 30.0, 2).unwrap();
+        assert!(corner[0] > 25.0, "then across the top: {corner:?}");
+        let v = f.closing([5.0, 0.5, 50.0], [0.0, 0.0, 30.0], 2).unwrap();
+        assert!(v > 25.0, "driving up the left leg closes on a goal behind and to the right: {v}");
     }
 
     #[test]

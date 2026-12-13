@@ -3,7 +3,6 @@ pub mod gbx;
 pub mod golden;
 pub mod probe;
 pub mod sandbox;
-pub mod search;
 pub mod setup;
 
 use std::path::PathBuf;

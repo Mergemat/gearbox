@@ -1210,6 +1210,8 @@ fn build_e2e(s: &mut Script) {
                     race_ms0: e.race_ms0,
                     reach: &reach,
                     waypoints_at: &w,
+                    exit: None,
+                    worth: Vec::new(),
                 };
                 let s = e.spec.sentence(&ctx);
                 c.say(format!("  objective: {s}"));

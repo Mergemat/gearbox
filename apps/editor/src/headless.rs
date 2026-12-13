@@ -96,7 +96,7 @@ fn project_session_scrub_record_and_search_match_golden_typed_engine() {
     let path = project::new_path(&home, "Typed session");
     let document = doc::Doc::new(inputs, TICKS, doc::Origin::Blank);
     let spec = optimize::Spec {
-        window: 150..230,
+        from: 150,
         by_time: false,
         attempts: 16,
         threads: 1,
@@ -217,9 +217,17 @@ fn project_session_scrub_record_and_search_match_golden_typed_engine() {
             inputs: inputs.clone(),
             race_ms0: trace.case.start_ms,
             spec: loaded.search.unwrap(),
-            objective: gearbox_search::objective::Objective::Position {
+            target: gearbox_search::target::Target::Moment {
                 at_ms: trace.case.start_ms + 3000,
-                point: [500.0, 20.0, 500.0],
+                aim: gearbox_search::aim::Aim {
+                    judged: gearbox_search::aim::Judged::End,
+                    measure: gearbox_search::aim::Measure {
+                        quantity: gearbox_search::aim::Quantity::Distance { to: [500.0, 20.0, 500.0] },
+                        higher: false,
+                    },
+                    conditions: Vec::new(),
+                    then: None,
+                },
             },
             until_ms: trace.case.start_ms + 3000,
             locks: Vec::new(),

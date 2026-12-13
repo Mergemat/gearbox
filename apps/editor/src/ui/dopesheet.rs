@@ -44,12 +44,32 @@ const NEAR: f32 = 6.0;
 #[derive(Clone, Debug)]
 pub enum TlDrag {
     Scrub,
-    Select { anchor: usize },
-    Paint { lane: Lane, value: f32, last: Option<(usize, f32)>, stroke: u64 },
-    Pan { last_x: f32, start0: f64 },
-    Window { edge: u8, anchor: usize, w0: Range<usize> },
+    Select {
+        anchor: usize,
+    },
+    Paint {
+        lane: Lane,
+        value: f32,
+        last: Option<(usize, f32)>,
+        stroke: u64,
+    },
+    Pan {
+        last_x: f32,
+        start0: f64,
+    },
+    /// Dragging the search bar: `edge` 0 its start, 2 the whole bar, 3 a new start at `anchor`.
+    Window {
+        edge: u8,
+        anchor: usize,
+        w0: Range<usize>,
+    },
     Split,
-    Overview { edge: u8, grab: f64, start0: f64, end0: f64 },
+    Overview {
+        edge: u8,
+        grab: f64,
+        start0: f64,
+        end0: f64,
+    },
 }
 
 #[derive(Default)]
@@ -144,6 +164,7 @@ pub struct Paint {
     preview: Option<(Vec<Controls>, Vec<Range<usize>>)>,
     sel: Option<Range<usize>>,
     locks: Vec<Range<usize>>,
+    /// From to where tries are driven to: what the search may change.
     window: Range<usize>,
     t0_tick: usize,
     start_tick: Option<usize>,
@@ -336,7 +357,7 @@ impl Editor {
             .iter()
             .rposition(|c| *c != gearbox_engine::Controls::default())
             .map(|i| ((self.doc.inputs.t0 - self.race_ms0) / 10).max(0) as usize + i + 200);
-        finish.or(last_input).unwrap_or(len).max(self.spec.window.end + 50).clamp(100, len.max(100))
+        finish.or(last_input).unwrap_or(len).max(self.search_span().end + 50).clamp(100, len.max(100))
     }
 
     pub fn tl_overview_span(&self) -> (f64, f64) {
@@ -517,7 +538,7 @@ impl Editor {
             preview,
             sel: self.tick_sel.clone(),
             locks: self.doc.locks.clone(),
-            window: self.spec.window.clone(),
+            window: self.search_span(),
             t0_tick: ((self.doc.inputs.t0 - self.race_ms0).max(0) / 10) as usize,
             start_tick: self.start_tick(),
             marks,
@@ -734,9 +755,9 @@ impl Editor {
                     e.lock_selection(!locked_sel);
                     cx.notify();
                 })))
-                .child(btn_icon("tl-win", "icons/sparkle.svg", "Search here", Btn::Quiet).px(px(theme::SP2)).tooltip(tip("Let the search change only these ticks (\u{2318}W)", None)).on_click(cx.listener(|e, _, _, cx| {
+                .child(btn_icon("tl-win", "icons/sparkle.svg", "Search here", Btn::Quiet).px(px(theme::SP2)).tooltip(tip("Search from the start of the selection (\u{2318}W)", None)).on_click(cx.listener(|e, _, _, cx| {
                     if let Some(r) = e.tick_sel.clone() {
-                        e.spec.window = r;
+                        e.spec.from = r.start;
                     }
                     cx.notify();
                 })))
@@ -830,11 +851,9 @@ impl Editor {
         let near = |t: usize| ((t as f32 - k as f32) * ppt).abs() < NEAR;
         let d = match lane {
             Lane::Ruler if y >= y0 + STRIP_Y - 2.0 => {
-                let w = self.spec.window.clone();
+                let w = self.search_span();
                 let edge = if near(w.start) {
                     0
-                } else if near(w.end) {
-                    1
                 } else if w.contains(&k) {
                     2
                 } else {
@@ -1011,20 +1030,10 @@ impl Editor {
                 self.tl.start = (*start0 - dx as f64 / self.tl.ppt).max(self.race_start_tick() as f64);
             }
             TlDrag::Window { edge, anchor, w0 } => {
-                let w = match edge {
-                    0 => k.min(w0.end.saturating_sub(1))..w0.end,
-                    1 => w0.start..k.max(w0.start + 1),
-                    2 => {
-                        let d = k as i64 - *anchor as i64;
-                        let s = (w0.start as i64 + d).max(0) as usize;
-                        s..s + w0.len()
-                    }
-                    _ => {
-                        let a = *anchor;
-                        a.min(k)..a.max(k).max(a.min(k) + 1)
-                    }
+                self.spec.from = match edge {
+                    2 => (w0.start as i64 + k as i64 - *anchor as i64).max(0) as usize,
+                    _ => k,
                 };
-                self.spec.window = w;
             }
             TlDrag::Split => {
                 let ls = self.tl_lanes();
@@ -1069,16 +1078,14 @@ impl Editor {
                 }
             }
             Some(Drag::Timeline(TlDrag::Window { edge, anchor, w0 })) => {
-                if edge == 3 && self.spec.window.len() <= 1 {
-                    self.spec.window = w0;
+                let k = self.tl_tick_at(f32::from(e.position.x));
+                if edge == 3 && k == anchor {
+                    self.spec.from = w0.start;
                     self.playing = false;
                     self.set_cursor(anchor);
                 } else {
-                    let w = self.spec.window.clone();
-                    self.info(
-                        "search",
-                        format!("window: ticks {}\u{2013}{} ({} ticks)", w.start, w.end, w.len()),
-                    );
+                    let from = crate::fmt::fmt_ms(self.race_ms0 + 10 * self.spec.from as i32);
+                    self.info("search", format!("search from {from} s"));
                 }
             }
             _ => {}
@@ -1211,9 +1218,7 @@ fn cursor_at(p: &Paint, b: Bounds<Pixels>, m: Point<Pixels>, alt: bool) -> Curso
     let k = p.start + (lx - GUTTER) as f64 / p.ppt.max(1e-6);
     match lane {
         Lane::Ruler if ly >= y0 + STRIP_Y - 2.0 => {
-            if (lx - x_of(p.window.start as f64)).abs() < NEAR
-                || (lx - x_of(p.window.end as f64)).abs() < NEAR
-            {
+            if (lx - x_of(p.window.start as f64)).abs() < NEAR {
                 CursorStyle::ResizeLeftRight
             } else if (p.window.start as f64..p.window.end as f64).contains(&k) {
                 CursorStyle::OpenHand
@@ -1607,31 +1612,13 @@ fn paint_lanes(
             if wb > wa {
                 quad(window, fill(rect(wa, sy0, wb - wa, sh), theme::alpha(theme::PIN, 0.3)));
                 if wb - wa > 110.0 {
-                    text(
-                        window,
-                        cx,
-                        &format!("Search  {:.2} s", p.window.len() as f32 / 100.0),
-                        wa + 8.0,
-                        sy0 - 1.0,
-                        9.0,
-                        theme::TEXT,
-                        0.95,
-                        false,
-                    );
+                    text(window, cx, "Search", wa + 8.0, sy0 - 1.0, 9.0, theme::TEXT, 0.95, false);
                 }
             }
-            for (k, right) in [(p.window.start, false), (p.window.end, true)] {
-                let x = x_of(k as f32);
-                if x >= x0 - 1.0 && x <= x0 + w + 1.0 {
-                    quad(
-                        window,
-                        fill(
-                            rect(if right { x - 3.0 } else { x }, sy0 - 1.0, 3.0, sh + 2.0),
-                            theme::alpha(theme::PIN, 1.0),
-                        ),
-                    );
-                    quad(window, fill(rect(x - 0.5, top, 1.0, bottom - top), theme::alpha(theme::PIN, 0.4)));
-                }
+            let x = x_of(p.window.start as f32);
+            if x >= x0 - 1.0 && x <= x0 + w + 1.0 {
+                quad(window, fill(rect(x, sy0 - 1.0, 3.0, sh + 2.0), theme::alpha(theme::PIN, 1.0)));
+                quad(window, fill(rect(x - 0.5, top, 1.0, bottom - top), theme::alpha(theme::PIN, 0.4)));
             }
             let (py, ph) = lane(Lane::Plan);
             if let Some((a, e, name)) = &p.route {

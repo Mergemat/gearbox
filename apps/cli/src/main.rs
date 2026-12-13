@@ -2,10 +2,9 @@ const HELP: &str = "usage: gearbox [--game DIR] <command> [args]
 
   setup [--game DIR]   find Trackmania, save it, build the pack cache (run this first)
   assets <command>     game packs: extract, glTF export, checks (`gearbox assets` lists them)
-  search …             input search (`gearbox search --help`)
-  sandbox …            placement, picking, reachability (`gearbox sandbox --help`)
+  sandbox …            placement and picking (`gearbox sandbox --help`)
   probe MAP INPUTS CSV trick signatures along a run
-  golden <command>     golden traces and search regressions (`gearbox golden` lists them)
+  golden <command>     golden traces (`gearbox golden` lists them)
 
 --game DIR uses the Trackmania folder (or its Packs folder) DIR for this run.
 
@@ -18,7 +17,6 @@ fn main() -> anyhow::Result<()> {
     match cmd.as_str() {
         "setup" => gearbox_cli::setup::main(args),
         "assets" => gearbox_cli::assets::main(args),
-        "search" => gearbox_cli::search::main(args),
         "golden" => gearbox_cli::golden::main(args),
         "sandbox" => gearbox_cli::sandbox::main(args),
         "probe" => gearbox_cli::probe::main(args),

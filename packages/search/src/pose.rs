@@ -113,13 +113,56 @@ pub fn place(native: &mut Session, placement: &Placement) -> Result<()> {
 }
 
 pub struct PlacedOrigin<'a> {
-    pub origin: &'a dyn crate::search::Origin,
+    pub origin: &'a dyn crate::optimize::Origin,
     pub placement: Placement,
 }
-impl crate::search::Origin for PlacedOrigin<'_> {
+impl crate::optimize::Origin for PlacedOrigin<'_> {
     fn native(&self) -> Result<Session> {
         let mut n = self.origin.native()?;
         place(&mut n, &self.placement)?;
         Ok(n)
+    }
+}
+
+/// `p` turned by yaw, pitch and roll (radians, about the car's own axes) with its speed scaled; the velocity
+/// turns with the yaw.
+pub fn turned(p: &Placement, yaw: f32, pitch: f32, roll: f32, speed: f32) -> Placement {
+    let mul = |a: [f32; 4], b: [f32; 4]| {
+        [
+            a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
+            a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
+            a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1],
+            a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0],
+        ]
+    };
+    let about = |axis: usize, a: f32| {
+        let mut q = [(a / 2.0).cos(), 0.0, 0.0, 0.0];
+        q[axis] = (a / 2.0).sin();
+        q
+    };
+    let q = mul(mul(mul(p.pose.rotation, about(2, yaw)), about(1, pitch)), about(3, roll));
+    let len = q.iter().map(|v| v * v).sum::<f32>().sqrt();
+    let v = p.pose.velocity;
+    let (c, s) = (yaw.cos(), yaw.sin());
+    let mut out = p.clone();
+    out.pose.rotation = q.map(|x| x / len);
+    out.pose.velocity = [(v[0] * c + v[2] * s) * speed, v[1] * speed, (-v[0] * s + v[2] * c) * speed];
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_turned_car_keeps_a_unit_rotation_and_its_speed_scales() {
+        let p = Placement {
+            pose: Pose { position: [0.0; 3], rotation: [1.0, 0.0, 0.0, 0.0], velocity: [0.0, 0.0, 30.0] },
+            angular_velocity: [0.0; 3],
+            reset_contacts: false,
+        };
+        let q = turned(&p, 0.4, -0.2, 0.1, 1.2);
+        assert!((q.pose.rotation.iter().map(|v| v * v).sum::<f32>().sqrt() - 1.0).abs() < 1e-5);
+        assert!((q.pose.velocity.iter().map(|v| v * v).sum::<f32>().sqrt() - 36.0).abs() < 1e-3);
     }
 }

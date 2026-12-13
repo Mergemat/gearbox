@@ -1,21 +1,17 @@
 pub mod aim;
-pub mod beam;
-pub mod fan;
-pub mod follow;
+pub mod drive;
 pub mod gate;
-pub mod goals;
-pub mod improve;
+pub mod goal;
 pub mod input;
-pub mod mutation;
-pub mod objective;
+pub mod optimize;
 pub mod picking;
 pub mod pose;
-pub mod search;
+pub mod session;
+pub mod setups;
+pub mod target;
 pub mod track;
 pub mod tricks;
-pub mod tries;
 
 mod body;
-pub mod session;
 pub use body::Body;
 pub use gearbox_engine::{Controls, Savestate, Session};

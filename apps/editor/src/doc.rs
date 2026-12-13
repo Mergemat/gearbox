@@ -158,9 +158,9 @@ pub enum GoalKind {
     Box { pos: [f32; 3], size: [f32; 3], ypr: [f32; 3] },
 }
 
-pub fn trigger_box(pos: [f32; 3], size: [f32; 3], ypr: [f32; 3]) -> gearbox_search::goals::TriggerBox {
+pub fn trigger_box(pos: [f32; 3], size: [f32; 3], ypr: [f32; 3]) -> gearbox_search::goal::TriggerBox {
     let q = ypr_rot(ypr);
-    gearbox_search::goals::TriggerBox {
+    gearbox_search::goal::TriggerBox {
         center: pos,
         half: size.map(|v| (v * 0.5).max(0.01)),
         rotation: [q.x, q.y, q.z, q.w],
@@ -186,8 +186,8 @@ pub struct When {
 }
 
 impl When {
-    pub fn conditions(&self) -> gearbox_search::goals::Conditions {
-        gearbox_search::goals::Conditions {
+    pub fn conditions(&self) -> gearbox_search::goal::Conditions {
+        gearbox_search::goal::Conditions {
             min_speed: self.min_kmh.map(|v| v / 3.6),
             pitch: self.pitch,
             slide: self.slide,
@@ -659,9 +659,7 @@ pub struct Reach {
 fn reach_from(g: &Goal, frames: &[Frame], from: usize) -> Option<(usize, i32)> {
     let fr = frames.get(from..)?;
     let cond = g.when.conditions();
-    let ok = |f: &Frame| {
-        cond.is_empty() || cond.shortfall(gearbox_search::Body(f.body), u32::from(f.waypoints)) == 0.0
-    };
+    let ok = |f: &Frame| cond.is_empty() || cond.met(gearbox_search::Body(f.body), u32::from(f.waypoints));
     let reached = match &g.kind {
         GoalKind::Point { pos, radius } => {
             let p = Vec3::from(*pos);

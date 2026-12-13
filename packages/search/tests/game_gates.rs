@@ -10,13 +10,13 @@ fn packs() -> std::path::PathBuf {
 #[ignore = "local packs and TMX 126821; run under nice"]
 fn reset_gameplay_trigger_is_not_part_of_the_finish() {
     let data = fixtures();
-    let mut session = gearbox_search::session::open(
+    let session = gearbox_search::session::open(
         &packs(),
         &data.join("tmx/kacky/126821_Kacky_Reloaded_258.Map.Gbx"),
         None,
     )
     .unwrap();
-    let gate = gearbox_search::gate::target_gate(&mut session, 1).unwrap();
+    let gate = gearbox_search::gate::gates(&session).unwrap().into_iter().find(|g| g.kind == 1).unwrap();
     assert_eq!((gate.waypoint, gate.kind), (1, 1));
     assert_eq!(
         gate.boxes,

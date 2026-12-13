@@ -1089,7 +1089,7 @@ impl Editor {
         let Some(cand) = cand else { return v };
         let m = self.search.live.lock().unwrap().metric(&cand.score);
         v.push(prop("Score", self.ro(m.text.clone()).text_color(c(theme::TEXT))).into_any_element());
-        v.push(prop("Engine score", self.ro(cand.score.to_string())).into_any_element());
+        v.push(prop("Made by", self.ro(cand.by)).into_any_element());
         v.push(
             prop(
                 "Found",

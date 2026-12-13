@@ -10,6 +10,7 @@ pub mod panes;
 pub mod projects;
 pub mod route;
 pub mod search;
+pub mod setups;
 pub mod solve;
 pub mod viewport;
 pub mod widgets;
@@ -198,8 +199,11 @@ impl Editor {
                 e.set_cursor(k);
             }
         });
-        let d = on!(d, WindowStart, |e, _, _| e.set_cursor(e.spec.window.start));
-        let d = on!(d, WindowEnd, |e, _, _| e.set_cursor(e.spec.window.end));
+        let d = on!(d, WindowStart, |e, _, _| e.set_cursor(e.spec.from));
+        let d = on!(d, WindowEnd, |e, _, _| {
+            let end = e.search_span().end;
+            e.set_cursor(end)
+        });
         let d = on!(d, UndoAction, |e, _, _| e.undo());
         let d = on!(d, RedoAction, |e, _, _| e.redo());
         let d = on!(d, DeleteSelection, |e, _, _| e.delete_selected());
@@ -315,7 +319,7 @@ impl Editor {
         let d = on!(d, SimulateFromHere, |e, _, _| e.simulate_from_start());
         let d = on!(d, UseSelectionAsWindow, |e, _, _| {
             if let Some(r) = e.tick_sel.clone() {
-                e.spec.window = r;
+                e.spec.from = r.start;
             }
         });
         d.on_action(|_: &Quit, _: &mut Window, cx: &mut gpui::App| quit(cx))
@@ -584,6 +588,7 @@ impl Editor {
             .child(self.right_tabs(cx))
             .child(div().flex_1().min_h_0().child(match self.layout.right_tab {
                 1 => self.search_panel(cx).into_any_element(),
+                2 => self.setups_panel(cx).into_any_element(),
                 _ => self.inspector(cx).into_any_element(),
             }))
             .into_any_element()
@@ -591,7 +596,7 @@ impl Editor {
 
     pub fn right_tabs(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let tab = self.layout.right_tab;
-        let running = self.search.running();
+        let running = [false, self.search.running(), self.setups.running()];
         div()
             .h(px(theme::H_BAR))
             .flex_none()
@@ -601,7 +606,7 @@ impl Editor {
             .gap(px(2.0))
             .border_b_1()
             .border_color(c(theme::HAIRLINE))
-            .children([("Properties", 0u8), ("Search", 1)].map(|(name, i)| {
+            .children([("Properties", 0u8), ("Search", 1), ("Setups", 2)].map(|(name, i)| {
                 let on = tab == i;
                 div()
                     .id(("rtab", i as usize))
@@ -617,7 +622,7 @@ impl Editor {
                     .when(on, |d| d.text_color(c(theme::TEXT)).border_b_2().border_color(c(theme::PIN)))
                     .when(!on, |d| d.text_color(c(theme::MUTED)).hover(|s| s.text_color(c(theme::TEXT))))
                     .child(name)
-                    .when(i == 1 && running, |d| {
+                    .when(running[i as usize], |d| {
                         d.child(div().size(px(6.0)).rounded_full().bg(c(theme::PIN)))
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {

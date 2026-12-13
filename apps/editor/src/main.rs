@@ -23,6 +23,7 @@ mod project;
 mod replay;
 mod scene;
 mod script;
+mod setups;
 mod sim;
 mod stats;
 mod theme;

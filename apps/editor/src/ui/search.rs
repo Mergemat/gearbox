@@ -96,9 +96,24 @@ impl Editor {
             Some(k) => k.saturating_sub(300).max(first.min(k)),
             None => self.cursor.max(first),
         };
-        let to = at.filter(|&k| k > from + 10).unwrap_or(from + 300);
-        self.spec.window = from..to;
+        self.spec.from = from;
         self.info("search", format!("aim: {} from {} s", g.name, fmt_ms(self.race_ms0 + 10 * from as i32)));
+    }
+
+    /// The ticks the search covers: from From to where tries are driven to.
+    pub fn search_span(&self) -> std::ops::Range<usize> {
+        let parts = self.search_ctx();
+        let (reach, wps) = (&parts.0, &parts.1);
+        let w = |k: usize| wps.get(k.min(wps.len().saturating_sub(1))).copied().unwrap_or(0) as usize;
+        let ctx = optimize::Ctx {
+            goals: &self.doc.goals,
+            race_ms0: self.race_ms0,
+            reach,
+            waypoints_at: &w,
+            exit: None,
+            worth: Vec::new(),
+        };
+        self.spec.from..self.spec.until_tick(&ctx)
     }
 
     pub fn search_toward(&mut self, id: u32) {
@@ -110,10 +125,6 @@ impl Editor {
     fn search_ctx(&self) -> std::rc::Rc<(Vec<Option<usize>>, Vec<u16>)> {
         let ids: Vec<crate::doc::Id> = self.doc.goals.iter().map(|g| g.id).collect();
         self.memo.search_ctx.get((self.sim.rev(), self.aimed_goals(), ids), || self.search_ctx_parts())
-    }
-
-    fn secs(&self, tick: usize) -> f64 {
-        f64::from(self.race_ms0 + 10 * tick as i32) / 1000.0
     }
 
     fn judging(&self) -> Vec<String> {
@@ -155,11 +166,19 @@ impl Editor {
         let parts = self.search_ctx();
         let (reach, wps) = (&parts.0, &parts.1);
         let w = |k: usize| wps.get(k.min(wps.len().saturating_sub(1))).copied().unwrap_or(0) as usize;
-        let ctx = optimize::Ctx { goals: &self.doc.goals, race_ms0: self.race_ms0, reach, waypoints_at: &w };
+        let (exit, worth) = self.search_exit(reach);
+        let exit_name = exit.as_ref().map(|e| e.0.clone());
+        let ctx = optimize::Ctx {
+            goals: &self.doc.goals,
+            race_ms0: self.race_ms0,
+            reach,
+            waypoints_at: &w,
+            exit,
+            worth,
+        };
         let sentence = self.spec.sentence(&ctx);
         let constraint = self.spec.constraint_sentence(&ctx);
         let semantics = self.spec.semantics();
-        let until = self.spec.until_tick(&ctx);
         let judging = self.judging();
         let err = self.field_errors.get("search").cloned();
         let mut body: Vec<AnyElement> = Vec::new();
@@ -234,10 +253,29 @@ impl Editor {
                         )
                         .into_any_element(),
                     );
+                    let label = match &exit_name {
+                        Some(n) => format!("carry on to {n}"),
+                        None => "carry on (no checkpoint left after)".into(),
+                    };
+                    body.push(
+                        prop(
+                            "Exit",
+                            checkbox("spec-judge-exit", self.spec.judge_exit, label)
+                                .tooltip(tip(
+                                    "Judge the exit",
+                                    Some("Lines that reach every goal are ranked by how soon they'd get to the next checkpoint: the one your run crosses next, or the nearest one ahead it hasn't crossed. They're driven on by their own inputs or a plain driver. A fast crossing that wrecks the car loses to one that carries on."),
+                                ))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.spec.judge_exit = !this.spec.judge_exit;
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element(),
+                    );
                 }
                 Aim::Moment => {
                     let mut rows = self.aim_rows(cx);
-                    let at = self.spec.at_tick.unwrap_or(self.spec.window.end);
+                    let at = self.spec.at_tick.unwrap_or(self.spec.from + optimize::MOMENT_TICKS);
                     let f = self.time_field("spec.at", at, |e, k, _| e.spec.at_tick = Some(k), cx);
                     let label = if self.spec.aim.judged == gearbox_search::aim::Judged::Best {
                         "Up to"
@@ -253,50 +291,20 @@ impl Editor {
         let (open, h) = self.fold_heading("change", "icons/steer.svg", "Change", busy, None, cx);
         body.push(h);
         if open {
-            let from = self.time_field(
-                "spec.w0",
-                self.spec.window.start,
-                |e, k, _| e.spec.window = k..e.spec.window.end.max(k + 1),
-                cx,
+            let from = self.time_field("spec.from", self.spec.from, |e, k, _| e.spec.from = k, cx);
+            let to = match self.spec.kind.aim() {
+                Aim::Goals => "until the last goal",
+                Aim::Moment => "until the moment it's judged",
+            };
+            body.push(
+                prop("From", from)
+                    .id("from-row")
+                    .tooltip(tip(
+                        "Where changes start",
+                        Some(&format!("The search may change every input from here {to}, except locked ticks. To end it sooner, put a goal where the part you want fixed ends. Drag the search bar's start on the timeline, or press \u{2318}W to start at the selection.")),
+                    ))
+                    .into_any_element(),
             );
-            let to = self.time_field(
-                "spec.w1",
-                self.spec.window.end,
-                |e, k, _| e.spec.window = e.spec.window.start.min(k.saturating_sub(1))..k,
-                cx,
-            );
-            let has_sel = self.tick_sel.is_some();
-            let use_sel = div()
-                .id("range-from-sel")
-                .relative()
-                .children(track("range-from-sel"))
-                .size(px(24.0))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(theme::R_CTL))
-                .when(has_sel, |d| d.cursor_pointer().hover(|s| s.bg(c(theme::RAISED))))
-                .child(icon("icons/range.svg", if has_sel { theme::MUTED } else { theme::FAINT }, 14.0))
-                .tooltip(tip(
-                    "The timeline's selection (\u{2318}W)",
-                    Some("Select ticks in the timeline first."),
-                ))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(r) = this.tick_sel.clone() {
-                        this.spec.window = r;
-                    }
-                    cx.notify();
-                }));
-            let range = div()
-                .flex()
-                .items_center()
-                .gap(px(theme::SP2))
-                .child(div().flex_1().child(from))
-                .child(muted("to"))
-                .child(div().flex_1().child(to))
-                .child(use_sel);
-            body.push(prop("Range", range).id("from-row").tooltip(tip("Inputs it may change", Some("Inputs before and after stay exactly as they are. Drawn on the timeline; drag its edges there."))).into_any_element());
             let ch = self.spec.channels;
             let chans = segments().children(
                 [
@@ -370,39 +378,6 @@ impl Editor {
             cx.notify();
         }))).into_any_element());
         }
-        let unreached: Vec<String> = self
-            .aimed_goals()
-            .iter()
-            .filter(|g| {
-                self.doc
-                    .goals
-                    .iter()
-                    .position(|x| x.id == g.id)
-                    .and_then(|i| self.reach.get(i))
-                    .is_none_or(|r| r.tick.is_none())
-            })
-            .map(|g| g.name.clone())
-            .collect();
-        if !unreached.is_empty() && self.spec.window.end + 50 < until {
-            let end = self.secs(self.spec.window.end);
-            body.push(
-                div()
-                    .mx(px(theme::PAD))
-                    .mt(px(theme::SP3))
-                    .p(px(theme::SP3))
-                    .rounded(px(theme::R_CTL + 2.0))
-                    .bg(theme::alpha(theme::WARN, 0.08))
-                    .flex()
-                    .flex_col()
-                    .gap(px(theme::SP2))
-                    .child(div().text_size(px(theme::FS_BODY)).child(format!("Your run never reaches {}. Tries can only change inputs up to {end:.2} s; after that the car keeps your run's inputs, so they may never get there.", unreached.join(", "))))
-                    .child(div().flex().child(btn("win-extend", format!("Change inputs up to {:.2} s", self.secs(until)), Btn::Normal).on_click(cx.listener(move |this, _, _, cx| {
-                        this.spec.window.end = until;
-                        cx.notify();
-                    }))))
-                    .into_any_element(),
-            );
-        }
         let more = self.collapsed.contains("advanced-open");
         body.push(self.fold_row(
             "adv-h",
@@ -433,7 +408,7 @@ impl Editor {
                     .into_any_element(),
                 );
             }
-            body.extend(self.advanced(until, cx));
+            body.extend(self.advanced(cx));
         }
         body.push(self.live_section(cx));
         let running = self.search.running();
@@ -592,20 +567,8 @@ impl Editor {
         k
     }
 
-    fn advanced(&mut self, until: usize, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn advanced(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut v: Vec<AnyElement> = Vec::new();
-        if !self.spec.kind.fixed_time() {
-            let auto = self.spec.until.is_none();
-            let f = self.time_field("spec.until", until, |e, k, _| e.spec.until = Some(k), cx);
-            let field = div().flex().items_center().gap(px(theme::SP2)).w_full().child(f).child(
-                checkbox("spec-until-auto", auto, "auto").on_click(cx.listener(|this, _, _, cx| {
-                    this.spec.until =
-                        if this.spec.until.is_some() { None } else { Some(this.spec.window.end + 300) };
-                    cx.notify();
-                })),
-            );
-            v.push(prop("Drive until", field).id("adv-until").tooltip(tip("How far each try is driven", Some("Also a time limit: a try that gets to the goal later doesn't count. Set it just under a time to beat (a ghost's, say). Auto: 1.5 s after your run reaches the goal."))).into_any_element());
-        }
         if self.spec.channels[2] {
             let f = self.num(
                 "spec.slimit",
@@ -624,12 +587,12 @@ impl Editor {
         let f = self.num(
             "spec.threads",
             self.spec.threads as f64,
-            INT.range(0.0, gearbox_search::search::MAX_THREADS as f64),
+            INT.range(0.0, gearbox_search::optimize::MAX_THREADS as f64),
             |e, x, _| e.spec.threads = x.round() as usize,
             cx,
         );
         let help =
-            format!("0: automatic ({}, every core but one).", gearbox_search::search::default_threads());
+            format!("0: automatic ({}, every core but one).", gearbox_search::optimize::default_threads());
         v.push(
             prop("Threads", f)
                 .id("adv-threads")
@@ -696,7 +659,7 @@ impl Editor {
                         .child(mono(ms.map_or("\u{2014}".to_string(), fmt_ms), theme::FS_SMALL).text_color(c(if early { theme::WARN } else { theme::FAINT })))
                         .when(early, |d| d.tooltip(tip("Out of order", Some("Your run gets here before the goal above it, so in this order it doesn't count. Drag it above that goal.")))),
                 );
-            if n + 1 == picked.len() {
+            {
                 let both = self.spec.both.contains(&id);
                 let mode = if speed {
                     2u8
@@ -720,7 +683,7 @@ impl Editor {
                     },
                     cx,
                 );
-                row = row.child(div().id(("judge", id as usize)).child(judge).tooltip(tip("How this goal is judged", Some("Sooner: the earliest there wins. Faster: the fastest through it wins, even if later. Both: sooner, with each km/h more worth what it would save your run on the way to the next goal."))));
+                row = row.child(div().id(("judge", id as usize)).child(judge).tooltip(tip("How this goal is judged", Some("Sooner: nothing beyond getting to the end soonest. Faster: the fastest through it wins before time does, even if later. Both: each km/h here is worth what it would save your run on the way to the next goal."))));
             }
             row = row.child(
                 div()
@@ -839,7 +802,7 @@ impl Editor {
             )
         };
         let live = self.search.live.clone();
-        let metric = move |s: &gearbox_search::objective::Score| live.lock().unwrap().metric(s);
+        let metric = move |s: &gearbox_search::target::Score| live.lock().unwrap().metric(s);
         let mut v = div().flex().flex_col().child(
             div()
                 .mx(px(theme::PAD))
@@ -892,8 +855,43 @@ impl Editor {
                     }),
                 ));
         }
+        if !running && best.as_ref().is_some_and(|b| !b.reached()) {
+            v = v.child(div().px(px(theme::PAD)).pt(px(theme::SP1)).child(muted(
+                "No line gets there yet. Give it more time, move From earlier, or add a goal on the way so it knows the line to take.",
+            )));
+        }
         if series.len() > 1 {
             v = v.child(self.chart(series));
+        }
+        let moves = self.search.live.lock().unwrap().moves.clone();
+        if moves.iter().any(|(_, s)| s.tries > 0) {
+            let about: String = moves
+                .iter()
+                .filter(|(_, s)| s.share > 0.0)
+                .map(|(m, s)| {
+                    format!(
+                        "{}: {}. {} tries, {} kept, {} best.",
+                        m.label(),
+                        m.about(),
+                        s.tries,
+                        s.kept,
+                        s.best
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut ranked: Vec<_> = moves.iter().filter(|(_, s)| s.share > 0.0).collect();
+            ranked.sort_by(|a, b| b.1.share.total_cmp(&a.1.share));
+            let text = ranked
+                .iter()
+                .map(|(m, s)| format!("{} {:.0}%", m.label(), s.share * 100.0))
+                .collect::<Vec<_>>()
+                .join(" \u{00b7} ");
+            v = v.child(
+                prop("Working", mono(text, theme::FS_SMALL).text_color(c(theme::MUTED)).truncate())
+                    .id("search-moves")
+                    .tooltip(tip("Where the tries go", Some(&about))),
+            );
         }
         if cands.is_empty() {
             if running {

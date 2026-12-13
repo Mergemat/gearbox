@@ -58,7 +58,6 @@ installs it on first build.
 gearbox map MyMap.Map.Gbx                 # blocks, items and waypoints
 gearbox replay MyRun.Replay.Gbx           # replay summary
 gearbox replay-inputs MyRun.Replay.Gbx run.txt
-gearbox search --window-start 0 --window-end 5000 MyMap.Map.Gbx run.txt out.txt finish
 gearbox golden check                      # the engine against the reference traces in tests/golden
 ```
 
@@ -79,7 +78,7 @@ cargo run --release -p gearbox-editor -- bundle --install # install Gearbox.app 
 | `gearbox-world` | builds a session from a map and the game's packs |
 | `gearbox-gbx` | maps, replays, ghosts and their inputs |
 | `gearbox-packs` | the game's packs: blocks, items, materials, cars |
-| `gearbox-search` | input search over sessions |
+| `gearbox-search` | the editor's optimizer and setup sweeps |
 | `gearbox-trace` | reference traces and the per-tick comparison |
 | `gearbox-cli` | the `gearbox` command |
 | `gearbox-editor` | the editor (macOS) |

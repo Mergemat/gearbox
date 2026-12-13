@@ -597,7 +597,7 @@ pub struct Editor {
     pub project_path: Option<PathBuf>,
     pub spec: Spec,
     pub route: crate::lab::RouteSpec,
-    pub experiment: crate::lab::Experiment,
+    pub setups: crate::setups::Setups,
     pub palette: Option<crate::ui::menus::Palette>,
     pub job: String,
     pub trick_spans: Vec<crate::lab::TrickSpan>,
@@ -811,7 +811,7 @@ impl Editor {
             project_path: None,
             spec: Spec::default(),
             route: crate::lab::RouteSpec::default(),
-            experiment: crate::lab::Experiment::default(),
+            setups: Default::default(),
             trick_spans: Vec::new(),
             palette: None,
             job: "Search".into(),
@@ -1428,7 +1428,12 @@ impl Editor {
         if self.go_on_pending && self.sim.done() {
             changed = true;
             self.go_on_pending = false;
-            self.start_search();
+            let next = self.aim_at_next_checkpoint();
+            if next {
+                self.start_search();
+            } else {
+                self.info("search", "went on as far as the run goes");
+            }
         }
         if let Some(id) = newest
             && id > self.search_seen
@@ -1478,7 +1483,7 @@ impl Editor {
                         s.tick = mv(s.tick);
                     }
                     d.locks = d.locks.iter().map(|r| mv(r.start)..mv(r.end)).collect();
-                    self.spec.window = mv(self.spec.window.start)..mv(self.spec.window.end);
+                    self.spec.from = mv(self.spec.from);
                 }
                 d.inputs = Arc::new(o.inputs.clone());
                 d.len = o.len;
@@ -1491,7 +1496,7 @@ impl Editor {
                 self.undo = Undo::default();
                 self.saved = Some(self.doc.clone());
                 let start = ((-self.race_ms0).max(0) / 10) as usize;
-                self.spec.window = start..(start + 300).min(o.len);
+                self.spec.from = start;
                 self.saved_spec = Some(self.spec.clone());
                 self.saved_route = Some(self.route.clone());
                 self.cursor = 0;
@@ -1942,19 +1947,37 @@ impl Editor {
         self.gate_names_final = !first.is_empty();
     }
 
+    /// Uses the take, then searches again once the run is simulated, with the next checkpoint it crosses
+    /// after the last goal added to the goals.
     pub fn go_on(&mut self, id: u64) {
         self.accept(id);
-        let w = self.spec.window.clone();
-        let len = w.len().max(1);
-        if w.end + 1 >= self.doc.len {
-            return self.info("search", "went on to the end of the run");
-        }
-        self.spec.window = w.end..(w.end + len).min(self.doc.len);
-        if let Some(at) = self.spec.at_tick {
-            self.spec.at_tick = Some(at + len);
-        }
-        self.job = format!("Going on from {} s", crate::fmt::fmt_ms(self.race_ms0 + 10 * w.end as i32));
         self.go_on_pending = true;
+    }
+
+    /// Adds the next checkpoint the run crosses after the last aimed goal; false when there's none.
+    fn aim_at_next_checkpoint(&mut self) -> bool {
+        let (reach, _) = self.search_ctx_parts();
+        let ids: Vec<Id> = self.spec.ordered_goals(&self.doc.goals).iter().map(|g| g.id).collect();
+        let last = ids.last().and_then(|id| self.doc.goals.iter().position(|g| g.id == *id));
+        let Some(k) = last.and_then(|i| reach.get(i).copied().flatten()) else { return false };
+        let f = &self.sim.frames;
+        let Some(had) = f.get(k).map(|f| f.waypoints) else { return false };
+        let Some((w, _)) = (k + 1..f.len()).find(|&j| f[j].waypoints > had).and_then(|j| f[j].last_crossing)
+        else {
+            return false;
+        };
+        let existing =
+            self.doc.goals.iter().find(|g| matches!(&g.kind, GoalKind::Gate(x) if x.has(w))).map(|g| g.id);
+        let Some(id) = existing.or_else(|| self.gate_goal(w).map(|gg| self.add_goal(GoalKind::Gate(gg))))
+        else {
+            return false;
+        };
+        self.spec.goals = ids;
+        if !self.spec.goals.contains(&id) {
+            self.spec.goals.push(id);
+        }
+        self.job = format!("Going on to {}", self.gate_name(w));
+        true
     }
 
     pub fn toggle(&mut self, s: Sel) {
@@ -2316,7 +2339,7 @@ impl Editor {
         if let Some(s) = &self.doc.start {
             v.push(s.tick);
         }
-        v.extend([self.spec.window.start, self.spec.window.end]);
+        v.push(self.spec.from);
         v.sort();
         v.dedup();
         v
@@ -2526,30 +2549,28 @@ impl Editor {
 
     pub fn start_search(&mut self) {
         let k0 = self.race_start_tick();
-        let blank =
-            (k0..self.spec.window.start).all(|k| self.control(k) == gearbox_engine::Controls::default());
-        if self.spec.window.start < k0 || (self.doc.start.is_none() && blank) {
-            self.spec.window = k0..self.spec.window.end.max(k0 + 1);
-        }
+        self.spec.from = self.spec.from.max(k0);
         let Some(origin) = self.origin.clone() else { return self.error("search", "nothing open") };
         let (reach, wps) = self.search_ctx_parts();
         let goals = self.doc.goals.clone();
         let w = |k: usize| wps.get(k.min(wps.len().saturating_sub(1))).copied().unwrap_or(0) as usize;
-        let ctx = optimize::Ctx { goals: &goals, race_ms0: self.race_ms0, reach: &reach, waypoints_at: &w };
+        let (exit, worth) = self.search_exit(&reach);
+        let ctx = optimize::Ctx {
+            goals: &goals,
+            race_ms0: self.race_ms0,
+            reach: &reach,
+            waypoints_at: &w,
+            exit,
+            worth,
+        };
         let sentence = self.spec.sentence(&ctx);
-        let (mut objective, until_ms) = match self.spec.objective(&ctx) {
+        let (target, until_ms) = match self.spec.objective(&ctx) {
             Ok(o) => o,
             Err(e) => {
                 self.field_errors.insert("search".into(), format!("{e:#}"));
                 return self.error("search", format!("{e:#}"));
             }
         };
-        if let gearbox_search::objective::Objective::Goals(g) = &mut objective
-            && let Some(last) = self.spec.ordered_goals(&self.doc.goals).last().map(|g| g.id)
-            && self.spec.both.contains(&last)
-        {
-            g.speed_worth_ms = f64::from(self.speed_worth(last, None));
-        }
         let until = ((until_ms - self.race_ms0) / 10) as usize;
         self.field_errors.remove("search");
         if until > self.doc.len {
@@ -2577,10 +2598,10 @@ impl Editor {
                 }
             },
         };
-        let mut origin_tick = self.spec.window.start;
-        if matches!(objective, gearbox_search::objective::Objective::Goals(_)) {
+        let mut origin_tick = self.spec.from;
+        if matches!(target, gearbox_search::target::Target::Route(_)) {
             for &k in reach.iter().flatten() {
-                if k <= self.spec.window.start {
+                if k <= self.spec.from {
                     origin_tick = origin_tick.min(k.saturating_sub(1));
                 }
             }
@@ -2593,7 +2614,7 @@ impl Editor {
             inputs,
             race_ms0: self.race_ms0,
             spec: self.spec.clone(),
-            objective,
+            target,
             until_ms,
             locks: self.doc.locks.clone(),
             start: self.doc.start.as_ref().map(|s| (s.tick, s.placement())),
@@ -2627,6 +2648,58 @@ impl Editor {
         self.checks.clear();
         self.search_key = self.aim_key();
         self.search_stale = None;
+    }
+
+    /// The checkpoint the run crosses after the last aimed goal (what Judge the exit ranks by), and what a
+    /// km/h at that goal is worth.
+    pub fn search_exit(
+        &self,
+        reach: &[Option<usize>],
+    ) -> (Option<(String, gearbox_search::goal::Goal)>, Vec<(Id, f64)>) {
+        let ids: Vec<Id> = self.spec.ordered_goals(&self.doc.goals).iter().map(|g| g.id).collect();
+        let worth = ids
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| (id, f64::from(self.speed_worth(id, ids.get(i + 1).copied()))))
+            .collect();
+        let last = ids.last().copied();
+        let tick = last
+            .and_then(|id| self.doc.goals.iter().position(|g| g.id == id))
+            .and_then(|i| reach.get(i).copied().flatten());
+        let f = &self.sim.frames;
+        let exit_at = |w: u32, ordinal: usize| {
+            let g = self.gate_goal(w)?;
+            let gate = gearbox_search::gate::Gate { waypoint: g.waypoint, kind: g.kind, boxes: g.boxes };
+            Some((self.gate_name(w), gearbox_search::goal::Goal::Gate { ordinal, gate, also: g.also }))
+        };
+        let crossed_next = |k: usize| {
+            let had = f.get(k)?.waypoints;
+            let j = (k + 1..f.len()).find(|&j| f[j].waypoints > had)?;
+            exit_at(f[j].last_crossing?.0, f[j].waypoints as usize)
+        };
+        // A run that wrecks after the last goal crosses nothing more, and that's when judging the exit matters
+        // most: then the exit is the nearest checkpoint ahead it hasn't crossed, or the finish once none is left.
+        let nearest_ahead = |k: usize| {
+            let at = f.get(k)?;
+            let crossed: std::collections::HashSet<u32> =
+                f[..=k].iter().filter_map(|x| x.last_crossing.map(|c| c.0)).collect();
+            let open: Vec<&crate::background::GateInfo> =
+                self.gates.iter().filter(|g| !crossed.contains(&g.gate.waypoint)).collect();
+            let cps: Vec<_> = open.iter().copied().filter(|g| g.gate.kind != 1).collect();
+            let left = if cps.is_empty() { open } else { cps };
+            let (p, v) = (Vec3::from(at.position()), Vec3::from(at.velocity()));
+            let centre = |g: &crate::background::GateInfo| {
+                g.gate.boxes.first().map_or(Vec3::ZERO, |b| (Vec3::from(b.min) + Vec3::from(b.max)) * 0.5)
+            };
+            let near = |a: &&&crate::background::GateInfo, b: &&&crate::background::GateInfo| {
+                centre(a).distance(p).total_cmp(&centre(b).distance(p))
+            };
+            let ahead = left.iter().filter(|g| (centre(g) - p).dot(v) > 0.0).min_by(near);
+            let g = ahead.or_else(|| left.iter().min_by(near))?;
+            exit_at(g.gate.waypoint, at.waypoints as usize + 1)
+        };
+        let exit = tick.and_then(|k| crossed_next(k).or_else(|| nearest_ahead(k)));
+        (exit, worth)
     }
 
     pub fn aim_key(&self) -> String {
@@ -2677,7 +2750,7 @@ impl Editor {
         let goals = self.aimed_reach(frames);
         let mut msg =
             format!("editor re-simulation: {} ticks in {:.0} ms", frames.len(), micros as f32 / 1000.0);
-        if let Some(times) = optimize::goal_times(&c.score)
+        if let Some(times) = c.score.times()
             && self.spec.kind.goals()
         {
             let ids = self.spec.ordered_goals(&self.doc.goals).iter().map(|g| g.id).collect::<Vec<_>>();
@@ -2798,8 +2871,7 @@ impl Editor {
             });
         });
         self.set_ticks("new line from here", None, (k..self.doc.len).map(|t| (t, Controls::default())));
-        self.spec.window = k..(k + 300).min(self.doc.len.max(k + 1));
-        self.spec.until = None;
+        self.spec.from = k;
         self.info("edit", format!("new line from {at} s: inputs after it released; the old line is under Runs. Place a goal ahead to search."));
     }
 

@@ -2,8 +2,6 @@ use crate::app::{Editor, Sel};
 use crate::doc::{self, GoalKind, Id, Setup};
 use crate::optimize::ObjKind;
 
-const REACH_TICKS: usize = 800;
-
 const TRY_TICKS: usize = 100;
 const TRY_SECONDS: f32 = 20.0;
 
@@ -27,7 +25,7 @@ impl Editor {
         if self.cursor > start.tick {
             return self.save_setup();
         }
-        let to = start.tick + self.experiment.ticks;
+        let to = start.tick + self.setups.ask.ticks;
         if to >= self.sim.frames.len() {
             return self.error("lab", "the run isn't simulated that far yet");
         }
@@ -122,19 +120,13 @@ impl Editor {
             let last = line.controls.last().copied().unwrap_or_default();
             line.controls.resize(need, last);
         }
-        let objective = gearbox_search::objective::Objective::Trick {
-            at_ms: until,
-            kind: gearbox_search::tricks::TrickKind::Any,
-        };
-        gearbox_search::objective::evaluate_with(
-            &mut n,
-            &line,
-            &objective,
-            until,
-            gearbox_search::objective::EvalOptions::default(),
-        )
-        .ok()
-        .map(|e| e.events)
+        let mut detector = gearbox_search::tricks::Detector::default();
+        for k in line.tick(n.race_ms()).ok()?..line.tick(until).ok()? {
+            n.step(line.controls[k]);
+            let body = gearbox_search::Body::from(n.try_body()?);
+            detector.observe(gearbox_search::tricks::Observation::read(&mut n, body));
+        }
+        Some(detector.events)
     }
 
     pub fn check_setup_tricks(&mut self, id: Id) {
@@ -176,7 +168,7 @@ impl Editor {
             return self.error("try", "no run left after this moment");
         }
         let s = &mut self.spec;
-        s.window = k..end;
+        s.from = k;
         if !s.kind.goals() || s.goals.is_empty() {
             (s.kind, s.at_tick) = (ObjKind::Moment, Some(end));
             if s.aim.measure.quantity != gearbox_search::aim::Quantity::Speed || !s.aim.conditions.is_empty()
@@ -240,9 +232,7 @@ impl Editor {
         }
         self.spec.kind = ObjKind::ReachGoals;
         self.spec.goals = vec![goal];
-        let end = (self.cursor + REACH_TICKS).min(self.doc.len.max(self.cursor + 1));
-        self.spec.window = self.cursor..end;
-        self.spec.until = Some(end);
+        self.spec.from = self.cursor;
         self.info("lab", format!("reaching {name} from tick {}", self.cursor));
         self.job = format!("Reach {name}");
         self.start_search();
@@ -280,8 +270,7 @@ impl Editor {
         });
         self.spec.kind = ObjKind::ReachGoals;
         self.spec.goals = vec![goal];
-        self.spec.window = tick..tick + s.controls.len();
-        self.spec.until = None;
+        self.spec.from = tick;
         self.info("lab", format!("joined {} at tick {tick}; re-tuning its inputs towards {end}", s.name));
         self.job = format!("Join {}", s.name);
         self.start_search();
@@ -379,8 +368,7 @@ impl Editor {
         self.spec.goals = ids;
         self.sel = Sel::Route;
         self.spec.kind = ObjKind::ReachGoals;
-        self.spec.window = from_tick..self.doc.len.max(from_tick + 1);
-        self.spec.until = None;
+        self.spec.from = from_tick;
         (self.spec.by_time, self.spec.seconds) = (true, r.seconds);
         let to = stops[last].name.clone();
         self.info("route", format!("route to {to}: {} stops", self.spec.goals.len()));
@@ -389,47 +377,19 @@ impl Editor {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum ExperimentKind {
-    Nosebug,
-    Bugslide,
-    Uberbug,
-    Fastest,
-}
-
-impl ExperimentKind {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Nosebug => "hold a nosebug",
-            Self::Bugslide => "hold a bugslide",
-            Self::Uberbug => "uberbugs",
-            Self::Fastest => "fastest at the end",
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Experiment {
-    pub kind: ExperimentKind,
-    pub ticks: usize,
-    pub seconds: f32,
-}
-
-impl Default for Experiment {
-    fn default() -> Self {
-        Self { kind: ExperimentKind::Nosebug, ticks: 150, seconds: 30.0 }
-    }
-}
-
 impl Editor {
     pub fn search_from_car(&mut self) {
         let Some(start) = self.doc.start.clone() else { return };
-        let len = self.spec.window.len().max(10);
-        let end = start.tick + len;
+        let ahead = self
+            .spec
+            .at_tick
+            .map_or(crate::optimize::MOMENT_TICKS, |at| at.saturating_sub(self.spec.from))
+            .max(10);
+        let end = start.tick + ahead;
         if self.doc.len < end + 100 {
             self.edit("search from the car: extend run", None, |d| d.len = end + 100);
         }
-        self.spec.window = start.tick..end;
+        self.spec.from = start.tick;
         if self.spec.kind.fixed_time() {
             self.spec.at_tick = Some(end);
         }
@@ -438,50 +398,6 @@ impl Editor {
             "search",
             format!("range from the car at {} s", crate::fmt::fmt_ms(self.race_ms0 + 10 * start.tick as i32)),
         );
-    }
-
-    pub fn run_experiment(&mut self) {
-        let Some(start) = self.doc.start.clone() else {
-            return self.error("lab", "place the car first: experiments start from a placed car");
-        };
-        let x = self.experiment.clone();
-        let end = start.tick + x.ticks.max(10);
-        let need = end + 100;
-        if self.doc.len < need {
-            self.edit("experiment: extend run", None, |d| d.len = need);
-        }
-        self.spec.kind = ObjKind::Moment;
-        self.spec.aim = match x.kind {
-            ExperimentKind::Fastest => gearbox_search::aim::Aim::fastest(),
-            ExperimentKind::Bugslide => {
-                gearbox_search::aim::Aim::longest_trick(gearbox_search::tricks::TrickKind::Bugslide)
-            }
-            ExperimentKind::Uberbug => {
-                gearbox_search::aim::Aim::longest_trick(gearbox_search::tricks::TrickKind::Uberbug)
-            }
-            ExperimentKind::Nosebug => {
-                gearbox_search::aim::Aim::longest_trick(gearbox_search::tricks::TrickKind::Nosebug)
-            }
-        };
-        self.sel = Sel::Start;
-        self.spec.window = start.tick..end;
-        self.spec.until = Some(end);
-        self.spec.at_tick = Some(end);
-        (self.spec.by_time, self.spec.seconds) = (true, x.seconds);
-        self.info(
-            "lab",
-            format!("solve: {} for {:.2} s after the car", x.kind.label(), x.ticks as f32 / 100.0),
-        );
-        self.job = format!(
-            "Solve {}",
-            match x.kind {
-                ExperimentKind::Nosebug => "nosebug",
-                ExperimentKind::Bugslide => "bugslide",
-                ExperimentKind::Uberbug => "uberbugs",
-                ExperimentKind::Fastest => "top speed",
-            }
-        );
-        self.start_search();
     }
 }
 
