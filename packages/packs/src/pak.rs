@@ -198,12 +198,14 @@ impl Pak {
             r.u32()?;
         }
         let header_iv_offset = r.pos;
+        let len = file.metadata()?.len();
+        ensure!(u64::from(header_max_size) <= len, "pack header exceeds file size");
         let mut header = vec![0u8; header_max_size as usize];
         let n = read_at(&file, &mut header, 0)?;
         header.truncate(n);
         let mut pak = Pak {
             path: path.to_owned(),
-            len: file.metadata()?.len(),
+            len,
             file,
             version,
             checksum,
@@ -288,6 +290,7 @@ impl Pak {
         let mut folders = Vec::with_capacity(nfolders);
         for _ in 0..nfolders {
             let parent = d.u32()? as i32;
+            ensure!(parent < nfolders as i32, "folder parent {parent} out of range");
             let mut name = d.string()?;
             if !name.ends_with('\\') && !name.ends_with('/') {
                 name.push('\\');
@@ -303,6 +306,7 @@ impl Pak {
         let mut files = Vec::with_capacity(nfiles);
         for _ in 0..nfiles {
             let folder = d.u32()? as i32;
+            ensure!(folder < nfolders as i32, "file folder {folder} out of range");
             let name = d.string()?;
             let unknown = d.u32()?;
             let uncompressed_size = d.u32()?;
@@ -374,13 +378,15 @@ pub struct FileDecoder<'k> {
     block_pos: usize,
     pub lz: crate::lz4::Decoder,
     plain: Vec<u8>,
-    compressed: bool,
+    pub(crate) entry: &'k PakFile,
     pub size: usize,
 }
 
 impl<'k> FileDecoder<'k> {
     pub fn new(pak: &'k Pak, i: usize) -> Result<Self> {
-        let f = &pak.files[i];
+        let f = pak.files.get(i).with_context(|| {
+            format!("file index {i} out of range for {} ({} files)", pak.path.display(), pak.files.len())
+        })?;
         let at = pak.header_max_size as u64 + f.offset as u64;
         let (cipher, data_at) = if f.is_encrypted() {
             let bf = pak.bf.as_ref().context("pack key not set")?;
@@ -390,7 +396,9 @@ impl<'k> FileDecoder<'k> {
         } else {
             (None, at)
         };
-        let len = (f.compressed_size as usize).div_ceil(8) * 8 + 8;
+        let available = pak.len.checked_sub(data_at).context("file offset past end of pack")?;
+        ensure!(u64::from(f.compressed_size) <= available, "file {i} extends past end of pack");
+        let len = (u64::from(f.compressed_size).div_ceil(8) * 8 + 8).min(available) as usize;
         let mut buf = vec![0u8; len];
         let n = read_up_to(&pak.file, &mut buf, data_at)?;
         buf.truncate(n);
@@ -402,7 +410,7 @@ impl<'k> FileDecoder<'k> {
             block_pos: 8,
             lz: crate::lz4::Decoder::new(),
             plain: Vec::new(),
-            compressed: f.is_compressed(),
+            entry: f,
             size: f.uncompressed_size as usize,
         })
     }
@@ -436,7 +444,7 @@ impl<'k> FileDecoder<'k> {
     }
 
     pub fn output(&self) -> &[u8] {
-        if self.compressed { self.lz.output() } else { &self.plain }
+        if self.entry.is_compressed() { self.lz.output() } else { &self.plain }
     }
 
     pub fn done(&self) -> bool {
@@ -445,7 +453,7 @@ impl<'k> FileDecoder<'k> {
 
     pub fn pull(&mut self, n: usize) -> Result<usize> {
         ensure!(!self.done(), "pull past end of file");
-        if self.compressed {
+        if self.entry.is_compressed() {
             let len = self.byte()? as usize | (self.byte()? as usize) << 8;
             ensure!(len <= crate::lz4::MAX_BLOCK, "bad lz4 block length {len}");
             let mut b = vec![0u8; len];

@@ -10,7 +10,10 @@ use gearbox_packs::{
     catalog::EntModel,
     prefab::NodeLink,
 };
-use std::collections::HashMap;
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 
 const KINEMATIC_PARAMS: u32 = 0x2f0b_6000;
 
@@ -18,13 +21,18 @@ pub(super) struct Decoder<'a> {
     archives: Archives<'a>,
     animation_ids: HashMap<String, u32>,
     models: HashMap<(String, u32, bool), DynaModel>,
-    replacements: HashMap<String, HashMap<String, String>>,
-    skinned_materials: HashMap<String, Vec<String>>,
+    skins: HashMap<String, Rc<Skin>>,
     assets: HashMap<String, gearbox_packs::prefab::DynaObject>,
     pub animations: Vec<KinematicModel>,
     pub bodies: Vec<Instance>,
     pub omitted: Vec<usize>,
     fallbacks: HashMap<(u32, [u32; 12]), Vec<usize>>,
+}
+
+#[derive(Default)]
+struct Skin {
+    materials: HashSet<String>,
+    replacements: HashMap<String, String>,
 }
 
 struct Placement<'a> {
@@ -34,14 +42,19 @@ struct Placement<'a> {
     chain: Vec<Loc>,
 }
 
+impl Placement<'_> {
+    fn modifier_ref(&self) -> Option<ModifierRef<'_>> {
+        self.modifier.map(|path| ModifierRef { path, folder: None, keep_track_wall: false })
+    }
+}
+
 impl<'a> Decoder<'a> {
     pub fn new(map: &gearbox_gbx::Map, packs: &'a gearbox_packs::packs::PackSet) -> Self {
         Self {
             archives: Archives::new(map, packs),
             animation_ids: HashMap::new(),
             models: HashMap::new(),
-            replacements: HashMap::new(),
-            skinned_materials: HashMap::new(),
+            skins: HashMap::new(),
             assets: HashMap::new(),
             animations: Vec::new(),
             bodies: Vec::new(),
@@ -80,12 +93,8 @@ impl<'a> Decoder<'a> {
             } else if let EntModel::Dyna { dyna_shape: Some(id), static_shape, source: asset_path, .. } =
                 &entity.model
             {
-                let modifiers: Vec<_> = placement
-                    .modifier
-                    .map(|path| ModifierRef { path, folder: None, keep_track_wall: false })
-                    .into_iter()
-                    .collect();
-                let surface = source.assets.place(*id, Role::DynaShape, &[], &modifiers);
+                let surface =
+                    source.assets.place(*id, Role::DynaShape, &[], placement.modifier_ref().as_slice());
                 if surface.surface.surf.is_none() {
                     continue;
                 }
@@ -200,9 +209,7 @@ impl<'a> Decoder<'a> {
         let ordinal = *dynamic_index;
         *dynamic_index += 1;
         let shape = source.shape(surface).map_err(anyhow::Error::msg)?;
-        if let Some(modifier) = placement.modifier {
-            self.modifier(source, modifier)?;
-        }
+        let skin = placement.modifier.map(|path| self.skin(source, path)).transpose()?;
         let animation = Self::constraint(prefab, raw, ordinal)?
             .map(|(constraint, animation_path)| {
                 let animation_path = if animation_path.is_empty() {
@@ -210,12 +217,12 @@ impl<'a> Decoder<'a> {
                 } else {
                     animation_path
                 };
-                self.animation(&animation_path, &raw.ents[constraint], placement.modifier)
+                self.animation(&animation_path, &raw.ents[constraint], skin.as_deref())
             })
             .transpose()?;
-        let cloned = if let Some(modifier) = placement.modifier {
+        let cloned = if let Some(skin) = skin {
             let materials = self.archives.visual_materials(path, &self.assets[path].mesh)?;
-            materials.iter().any(|path| self.skinned_materials[modifier].contains(&normalize(path)))
+            materials.iter().any(|path| skin.materials.contains(&normalize(path)))
         } else {
             false
         };
@@ -232,12 +239,8 @@ impl<'a> Decoder<'a> {
                 .map(f32::from_bits),
         );
         if let Some(id) = static_shape {
-            let modifiers: Vec<_> = placement
-                .modifier
-                .map(|path| ModifierRef { path, folder: None, keep_track_wall: false })
-                .into_iter()
-                .collect();
-            let surface = source.assets.place(id, Role::DynaStaticShape, &[], &modifiers);
+            let surface =
+                source.assets.place(id, Role::DynaStaticShape, &[], placement.modifier_ref().as_slice());
             if surface.surface.surf.is_some() {
                 let shape = source.shape(&surface).map_err(anyhow::Error::msg)?;
                 let index = self
@@ -258,42 +261,38 @@ impl<'a> Decoder<'a> {
         Ok(())
     }
 
-    fn modifier(&mut self, source: &PackSource<'_>, modifier: &str) -> Result<()> {
-        if self.replacements.contains_key(modifier) {
-            return Ok(());
+    fn skin(&mut self, source: &PackSource<'_>, modifier: &str) -> Result<Rc<Skin>> {
+        if let Some(skin) = self.skins.get(modifier) {
+            return Ok(Rc::clone(skin));
         }
         let info = source.assets.index.modifiers.get(modifier).context("dynamic modifier absent")?;
-        let skin = info.skin.as_ref().context("inline animation modifier skin")?;
-        let files = gearbox_packs::material::skin_files(&self.archives.read(skin)?)?;
-        self.skinned_materials.insert(
-            modifier.to_owned(),
-            files
-                .iter()
-                .filter(|(class, _, _)| *class == 0x0907_9000)
-                .map(|(_, _, path)| normalize(path))
-                .collect(),
-        );
-        self.replacements.insert(
-            modifier.to_owned(),
-            files
-                .into_iter()
-                .filter(|(class, _, _)| *class == 0x2f0c_a000)
-                .map(|(_, name, path)| {
-                    (normalize(&path), format!("{}{name}.KinematicConstraint.Gbx", info.folder))
-                })
-                .collect(),
-        );
-        Ok(())
+        let path = info.skin.as_ref().context("inline animation modifier skin")?;
+        let mut skin = Skin::default();
+        for (class, name, path) in gearbox_packs::material::skin_files(&self.archives.read(path)?)? {
+            match class {
+                0x0907_9000 => {
+                    skin.materials.insert(normalize(&path));
+                }
+                0x2f0c_a000 => {
+                    skin.replacements
+                        .insert(normalize(&path), format!("{}{name}.KinematicConstraint.Gbx", info.folder));
+                }
+                _ => {}
+            }
+        }
+        let skin = Rc::new(skin);
+        self.skins.insert(modifier.to_owned(), Rc::clone(&skin));
+        Ok(skin)
     }
 
     fn animation(
         &mut self,
         path: &str,
         constraint: &gearbox_packs::prefab::Ent,
-        modifier: Option<&str>,
+        skin: Option<&Skin>,
     ) -> Result<u32> {
-        let path = modifier
-            .and_then(|modifier| self.replacements[modifier].get(&normalize(path)))
+        let path = skin
+            .and_then(|skin| skin.replacements.get(&normalize(path)))
             .map_or(path, String::as_str)
             .to_owned();
         if let Some(&index) = self.animation_ids.get(&path) {
@@ -335,19 +334,11 @@ impl<'a> Decoder<'a> {
             BlockLookup::Null => return Ok(None),
             BlockLookup::Missing => anyhow::bail!("dynamic block asset absent"),
         };
-        let variant = asset
-            .variants
-            .iter()
-            .find(|variant| {
-                variant.ground == (key.flags & 0x1000 != 0)
-                    && variant.index == ((key.flags >> 21) & 0x7f) as usize
-            })
-            .context("dynamic block variant absent")?;
-        Ok(variant
-            .mobils
-            .get(key.variant as usize)
-            .and_then(|group| group.get(key.sub_variant as usize).or_else(|| group.first()))
-            .and_then(|mobil| mobil.prefab.clone()))
+        let (_, prefab) = key
+            .resolve(asset)
+            .map_err(anyhow::Error::msg)
+            .with_context(|| format!("dynamic block {}", key.name))?;
+        Ok(prefab.map(str::to_owned))
     }
 
     fn blocks(&mut self, map: &gearbox_gbx::Map, source: &mut PackSource<'_>) -> Result<()> {

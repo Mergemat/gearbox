@@ -10,11 +10,12 @@ pub struct MaterialIds {
 pub fn material_ids(buf: &[u8]) -> Result<MaterialIds> {
     let w = 0x09079017u32.to_le_bytes();
     let p = buf.windows(4).position(|x| x == w).context("material without chunk 0x09079017")?;
-    let v = u32::from_le_bytes(buf.get(p + 4..p + 8).context("truncated")?.try_into().unwrap());
+    let mut reader = Reader::new(&buf[p + 4..]);
+    let v = reader.u32()?;
     if !(1..=16).contains(&v) {
         bail!("material chunk 0x09079017 version {v}");
     }
-    Ok(MaterialIds { surface: buf[p + 8], gameplay: buf[p + 9] })
+    Ok(MaterialIds { surface: reader.u8()?, gameplay: reader.u8()? })
 }
 
 pub struct UserMaterial {
@@ -159,8 +160,8 @@ pub fn replacement(
     skin_folder: Option<&str>,
     skinned: &[(String, String)],
 ) -> Option<String> {
-    let norm = |s: &str| s.replace('/', "\\").to_lowercase();
-    let (name, _) = skinned.iter().find(|(_, p)| norm(p) == norm(material))?;
+    let key = crate::packs::path_key(material);
+    let (name, _) = skinned.iter().find(|(_, p)| crate::packs::path_key(p) == key)?;
     let (folder, name) = match name.strip_prefix('*') {
         Some(n) => (skin_folder.unwrap_or(folder), n),
         None => (folder, name.as_str()),

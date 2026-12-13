@@ -25,13 +25,21 @@ fn map_grid(size: [u32; 2]) -> Grid {
 pub fn grid(volume: &gearbox_packs::map_model::WaterVolume) -> Result<(VoxelGrid, place::Iso)> {
     ensure!(!volume.boxes.is_empty(), "unsupported empty water volume");
     ensure!(
+        volume.cell.iter().all(|&v| v.is_finite() && v > 0.0 && v.recip().is_finite()),
+        "invalid water cell size"
+    );
+    ensure!(
+        volume.yaw.is_finite() && volume.position.iter().all(|v| v.is_finite()),
+        "invalid water placement"
+    );
+    ensure!(
         volume.boxes.iter().all(|extent| (0..3).all(|k| extent[k] >= 0 && extent[k] <= extent[k + 3])),
         "invalid water voxel extent",
     );
     let lo: [i32; 3] = std::array::from_fn(|k| volume.boxes.iter().map(|extent| extent[k]).min().unwrap());
     let hi: [i32; 3] =
         std::array::from_fn(|k| volume.boxes.iter().map(|extent| extent[k + 3]).max().unwrap());
-    let size = [(hi[0] - lo[0] + 1) as u32, (hi[2] - lo[2] + 1) as u32];
+    let size = [0, 2].map(|k| (hi[k] - lo[k]) as u32 + 1);
     ensure!(size[0] as u64 * size[1] as u64 <= 1 << 20, "water grid too large");
     let angle = volume.yaw * std::f32::consts::PI / 180.0;
     let (sin, cos) = gearbox_engine::math::sincos(angle * 0.5);
@@ -69,7 +77,7 @@ pub fn grid(volume: &gearbox_packs::map_model::WaterVolume) -> Result<(VoxelGrid
             let mut merged: Vec<(i32, i32)> = Vec::new();
             for (bottom, top) in spans {
                 if let Some(last) = merged.last_mut()
-                    && bottom <= last.1 + 1
+                    && bottom <= last.1.saturating_add(1)
                 {
                     last.1 = top;
                 } else {
@@ -104,7 +112,11 @@ pub fn build(map: &gearbox_gbx::Map, assets: &MapAssets<'_>) -> Result<Water> {
             BlockLookup::Missing => anyhow::bail!("water block {}", block.name),
         };
         let key = BlockKey::of(block);
-        let cache_key = (asset.path.clone(), key.flags & 0x1000 != 0, ((key.flags >> 21) & 0x7f) as usize);
+        let cache_key = (
+            asset.path.clone(),
+            block.is_ground(),
+            usize::from(gearbox_gbx::map::block_variant(block.flags)),
+        );
         if !cache.contains_key(&cache_key) {
             let bytes = assets.packs.read_path(&asset.path)?;
             let volumes =
@@ -182,4 +194,23 @@ pub fn build(map: &gearbox_gbx::Map, assets: &MapAssets<'_>) -> Result<Water> {
     volume.grid.default_value = default_column.surface.to_bits();
     water.volumes.push(volume);
     Ok(water)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gearbox_packs::map_model::WaterVolume;
+
+    #[test]
+    fn invalid_water_dimensions_fail_before_building_the_grid() {
+        let mut v = WaterVolume { boxes: vec![[0; 6]], cell: [1.0; 3], position: [0.0; 3], yaw: 0.0 };
+        assert_eq!(grid(&v).unwrap().0.column_count, 1);
+        for size in [0.0, -1.0, f32::INFINITY, f32::NAN] {
+            v.cell[1] = size;
+            assert!(grid(&v).is_err());
+        }
+        v.cell[1] = 1.0;
+        v.boxes[0][3] = i32::MAX;
+        assert!(grid(&v).is_err());
+    }
 }

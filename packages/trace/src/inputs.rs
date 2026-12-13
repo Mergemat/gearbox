@@ -1,82 +1,21 @@
 use crate::state::Controls;
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Timeline {
-    pub t0: i32,
-    pub seed: Option<u32>,
-    pub controls: Vec<Controls>,
-    pub actions: Vec<u32>,
-}
-
-impl Timeline {
-    pub fn parse(text: &str) -> Result<Self, String> {
-        let mut lines = text.lines();
-        let header =
-            lines.next().and_then(|l| l.strip_prefix("T0 ")).ok_or("expected a `T0 <ms> [seed]` header")?;
-        let mut h = header.split_whitespace();
-        let t0: i32 = h.next().ok_or("missing T0")?.parse().map_err(|e| format!("T0: {e}"))?;
-        if t0 % 10 != 0 {
-            return Err("T0 must be on a 10-ms tick".into());
-        }
-        let seed = h.next().map(|s| s.parse::<u32>().map_err(|e| format!("seed: {e}"))).transpose()?;
-        if h.next().is_some() {
-            return Err("unexpected header field".into());
-        }
-        let mut actions = Vec::new();
-        let controls = lines
-            .enumerate()
-            .map(|(i, line)| {
-                let mut fields = line.split_whitespace();
-                let v: Vec<f32> = fields
-                    .by_ref()
-                    .take(3)
-                    .map(str::parse)
-                    .collect::<Result<_, _>>()
-                    .map_err(|e| format!("line {}: {e}", i + 2))?;
-                let action = fields
-                    .next()
-                    .map(str::parse::<u32>)
-                    .transpose()
-                    .map_err(|e| format!("line {}: {e}", i + 2))?
-                    .unwrap_or_default();
-                if action & !0x1060 != 0 || fields.next().is_some() {
-                    return Err(format!("line {}: expected optional action bits within 0x1060", i + 2));
-                }
-                actions.push(action);
-                match v[..] {
-                    [gas, brake, steer]
-                        if (0.0..=1.0).contains(&gas)
-                            && (0.0..=1.0).contains(&brake)
-                            && (-1.0..=1.0).contains(&steer) =>
-                    {
-                        Ok(Controls { gas, brake, steer })
-                    }
-                    _ => {
-                        Err(format!("line {}: expected gas and brake in [0, 1] and steer in [-1, 1]", i + 2))
-                    }
-                }
-            })
-            .collect::<Result<_, String>>()?;
-        Ok(Self { t0, seed, controls, actions })
-    }
-
-    pub fn at(&self, ms: i32) -> Controls {
-        let offset = i64::from(ms) - i64::from(self.t0);
-        if offset < 0 {
-            return Controls::default();
-        }
-        self.controls.get((offset / 10) as usize).copied().unwrap_or_default()
-    }
-}
+pub use gearbox_run::Run as Timeline;
 
 pub fn start_ms(t0: i32) -> i32 {
     t0.min(-20)
 }
 
-pub fn steps(t: &Timeline, ticks: usize) -> Vec<Controls> {
-    let start = start_ms(t.t0);
-    let n = ((20 - start) / 10) as usize + ticks;
-    (0..n).map(|k| t.at(start + 10 * k as i32)).collect()
+pub(crate) fn step_count(t0: i32, ticks: usize) -> Result<usize, crate::Error> {
+    if ticks > ((i32::MAX - 20) / 10) as usize {
+        return Err("trace exceeds i32 race time".into());
+    }
+    Ok(((20 - i64::from(start_ms(t0))) / 10) as usize + ticks)
+}
+
+pub fn steps(t: &Timeline, ticks: usize) -> Result<Vec<Controls>, crate::Error> {
+    let start = i64::from(start_ms(t.t0));
+    let n = step_count(t.t0, ticks)?;
+    Ok((0..n).map(|k| t.at((start + 10 * k as i64) as i32)).collect())
 }
 
 struct Rng(u64);
@@ -132,13 +71,13 @@ mod tests {
     fn steps_cover_the_countdown_then_ticks_after_20_ms() {
         let t = Timeline::parse("T0 -40 7\n1 0 0\n0 1 0.5\n").unwrap();
         assert_eq!(t.seed, Some(7));
-        let s = steps(&t, 2);
+        let s = steps(&t, 2).unwrap();
         assert_eq!(s.len(), 8);
         assert_eq!(s[0].gas, 1.0);
         assert_eq!(s[1].steer, 0.5);
         assert_eq!(s[2], Controls::default());
         let late = Timeline::parse("T0 0\n1 0 0\n").unwrap();
-        let s = steps(&late, 0);
+        let s = steps(&late, 0).unwrap();
         assert_eq!((start_ms(0), s.len()), (-20, 4));
         assert_eq!((s[1].gas, s[2].gas), (0.0, 1.0));
         assert!(Timeline::parse("T0 -15\n").is_err());

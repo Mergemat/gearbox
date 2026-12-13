@@ -7,7 +7,7 @@ use gpui::{
 use crate::app::*;
 use crate::doc::GoalKind;
 use crate::fmt::{fmt_delta, fmt_ms};
-use crate::optimize::{self, Aim, Metric, ObjKind};
+use crate::optimize::{self, Metric, ObjKind};
 use crate::theme::{self, c};
 use crate::ui::widgets::*;
 
@@ -118,7 +118,7 @@ impl Editor {
 
     pub fn search_toward(&mut self, id: u32) {
         self.objective_for_goal(id);
-        self.job = format!("Search to {}", self.doc.goal(id).map_or("goal".into(), |g| g.name.clone()));
+        self.job = super::SearchJob::To(self.doc.goal(id).map_or("goal".into(), |g| g.name.clone()));
         self.start_search();
     }
 
@@ -201,7 +201,7 @@ impl Editor {
             );
         }
         let busy = self.search.running() || !self.search.live.lock().unwrap().candidates.is_empty();
-        let aim = self.spec.kind.aim();
+        let aim = self.spec.kind;
         let help = div()
             .id("search-rules")
             .flex()
@@ -215,22 +215,15 @@ impl Editor {
                 "aim",
                 aim,
                 vec![
-                    ("@icons/finish.svg|Reach goals", Aim::Goals),
-                    ("@icons/stopwatch.svg|Best at a time", Aim::Moment),
+                    ("@icons/finish.svg|Reach goals", ObjKind::ReachGoals),
+                    ("@icons/stopwatch.svg|Best at a time", ObjKind::Moment),
                 ],
-                |e, a, _| {
-                    if e.spec.kind.aim() != a {
-                        e.spec.kind = match a {
-                            Aim::Goals => ObjKind::ReachGoals,
-                            Aim::Moment => ObjKind::Moment,
-                        };
-                    }
-                },
+                |e, kind, _| e.spec.kind = kind,
                 cx,
             );
             body.push(prop("Kind", kind).id("aim-row").tooltip(tip("Aim", Some("Reach goals: one or several in order. Best at a time: one moment, or the best tick up to it, judged by a measure, conditions and a tie-break."))).into_any_element());
             match aim {
-                Aim::Goals => {
+                ObjKind::ReachGoals => {
                     if self.doc.goals.is_empty() {
                         body.push(prop("Goals", muted("None yet: right-click a checkpoint, or press 1\u{2013}4 and click in the view.")).into_any_element());
                     } else {
@@ -273,7 +266,7 @@ impl Editor {
                         .into_any_element(),
                     );
                 }
-                Aim::Moment => {
+                ObjKind::Moment => {
                     let mut rows = self.aim_rows(cx);
                     let at = self.spec.at_tick.unwrap_or(self.spec.from + optimize::MOMENT_TICKS);
                     let f = self.time_field("spec.at", at, |e, k, _| e.spec.at_tick = Some(k), cx);
@@ -292,9 +285,9 @@ impl Editor {
         body.push(h);
         if open {
             let from = self.time_field("spec.from", self.spec.from, |e, k, _| e.spec.from = k, cx);
-            let to = match self.spec.kind.aim() {
-                Aim::Goals => "until the last goal",
-                Aim::Moment => "until the moment it's judged",
+            let to = match self.spec.kind {
+                ObjKind::ReachGoals => "until the last goal",
+                ObjKind::Moment => "until the moment it's judged",
             };
             body.push(
                 prop("From", from)
@@ -411,17 +404,15 @@ impl Editor {
             body.extend(self.advanced(cx));
         }
         body.push(self.live_section(cx));
-        let running = self.search.running();
-        let (attempts, elapsed, found, ended) = {
+        let (running, attempts, elapsed, found, ended) = {
+            use super::SearchState;
             let l = self.search.live.lock().unwrap();
-            let ended = if let Some(why) = l.message.strip_prefix("stopped: ") {
-                format!("Stopped: {why}")
-            } else if l.message.starts_with("stopped") || l.error.is_some() {
-                "Stopped".to_string()
-            } else {
-                "Done".to_string()
+            let ended = match l.state {
+                SearchState::Missed => "Stopped: time's up and no line gets there yet",
+                SearchState::Cancelled | SearchState::Failed(_) => "Stopped",
+                SearchState::Idle | SearchState::Running | SearchState::Completed => "Done",
             };
-            (l.attempts, l.elapsed, l.candidates.len(), ended)
+            (l.running(), l.attempts, l.elapsed, l.candidates.len(), ended)
         };
         let status = if running && self.search_stale.is_some() {
             "Aim changed \u{00b7} searching again\u{2026}".to_string()
@@ -792,8 +783,8 @@ impl Editor {
         let (running, error, base, best, series, cands, until) = {
             let l = self.search.live.lock().unwrap();
             (
-                l.running,
-                l.error.clone(),
+                l.running(),
+                l.error().map(str::to_owned),
                 l.base.clone(),
                 l.best.clone(),
                 l.series.clone(),

@@ -7,10 +7,11 @@ use gpui::{
     ParentElement, StatefulInteractiveElement, Styled, Window, div, px,
 };
 
-use crate::app::{Editor, MapSort, MapTab, Popup, ProjectSort};
+use super::manager::{MapSort, MapTab, ProjectSort};
+use crate::app::{Editor, Popup};
 use crate::fmt::fmt_ms;
-use crate::mapcards::{MapCard, Source};
 use crate::project::Entry;
+use crate::project::mapcards::{MapCard, Source};
 use crate::theme::{self, c};
 use crate::ui::widgets::*;
 
@@ -170,7 +171,7 @@ impl Editor {
                 self.new_project(&card.path, name, cx);
             }
         } else if let Some(e) = self.pm_current(&self.pm_projects()) {
-            self.open_listed(&e.path, cx);
+            self.open_project(&e.path, cx);
         }
     }
 
@@ -228,7 +229,7 @@ impl Editor {
             (
                 "Open\t\u{21b5}".into(),
                 None,
-                std::rc::Rc::new(move |e: &mut Editor, cx: &mut Context<Editor>| e.open_listed(&p1, cx)),
+                std::rc::Rc::new(move |e: &mut Editor, cx: &mut Context<Editor>| e.open_project(&p1, cx)),
             ),
             (
                 "Rename\tF2".into(),
@@ -762,7 +763,7 @@ impl Editor {
                         }
                         ed.pm.selected = Some(pm.clone());
                         if ev.click_count() >= 2 {
-                            ed.open_listed(&pm, cx);
+                            ed.open_project(&pm, cx);
                         }
                         cx.notify();
                     }))
@@ -928,7 +929,7 @@ impl Editor {
                     .border_color(c(theme::HAIRLINE))
                     .child(btn("pm-open", "Open", Btn::Primary).flex_1().on_click(cx.listener(
                         move |ed, _, _, cx| {
-                            ed.open_listed(&po, cx);
+                            ed.open_project(&po, cx);
                             cx.notify();
                         },
                     )))
@@ -1110,7 +1111,7 @@ impl Editor {
                             .child(ago(e.modified)),
                     )
                     .on_click(cx.listener(move |ed, _, _, cx| {
-                        ed.open_listed(&p, cx);
+                        ed.open_project(&p, cx);
                         cx.notify();
                     }))
                     .into_any_element()
@@ -1191,7 +1192,7 @@ impl Editor {
                             .when_some(newest, |d, p| {
                                 d.child(btn("pm-open-existing", "Open existing", Btn::Normal).on_click(
                                     cx.listener(move |e, _, _, cx| {
-                                        e.open_listed(&p, cx);
+                                        e.open_project(&p, cx);
                                         cx.notify();
                                     }),
                                 ))

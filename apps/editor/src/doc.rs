@@ -2,8 +2,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::engine::frame::Frame;
-use crate::engine::input::InputFile;
+use crate::engine::session::MAX_TICKS;
 use gearbox_engine::Controls;
+use gearbox_run::Run as InputFile;
 use glam::{Mat3, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
@@ -28,6 +29,18 @@ pub struct GatePart {
 }
 
 impl GateGoal {
+    pub fn gate(&self) -> gearbox_search::gate::Gate {
+        gearbox_search::gate::Gate { waypoint: self.waypoint, kind: self.kind, boxes: self.boxes.clone() }
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        self.gate().validate()?;
+        for part in &self.parts {
+            part.gate.validate()?;
+        }
+        Ok(())
+    }
+
     pub fn has(&self, w: u32) -> bool {
         self.waypoint == w || self.also.contains(&w)
     }
@@ -448,10 +461,14 @@ impl Doc {
         self.guides.iter_mut().find(|g| g.id == id)
     }
 
+    pub fn set_len(&mut self, len: usize) {
+        self.len = len.clamp(1, MAX_TICKS);
+    }
+
     pub fn new(inputs: InputFile, len: usize, origin: Origin) -> Self {
         Self {
             inputs: Arc::new(inputs),
-            len,
+            len: len.clamp(1, MAX_TICKS),
             run_name: "Run".into(),
             run_origin: origin,
             goals: Vec::new(),
@@ -918,6 +935,16 @@ mod tests {
         for (r, c) in (0..3).flat_map(|r| (0..3).map(move |c| (r, c))) {
             assert!((m[3 * r + c] - g.col(c)[r]).abs() < 1e-6, "{r},{c}");
         }
+    }
+
+    #[test]
+    fn run_lengths_stay_within_simulation_limits() {
+        let mut d = Doc::new(InputFile::blank(0), 0, Origin::Blank);
+        assert_eq!(d.len, 1);
+        d.set_len(usize::MAX);
+        assert_eq!(d.len, MAX_TICKS);
+        d.set_len(0);
+        assert_eq!(d.len, 1);
     }
 
     #[test]

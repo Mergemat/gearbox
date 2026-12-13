@@ -1,4 +1,5 @@
 use crate::Body;
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::tricks::{Events, Observation, TrickKind};
@@ -90,6 +91,17 @@ fn off(a: f32, b: f32) -> f32 {
 }
 
 impl Quantity {
+    fn validate(self) -> Result<()> {
+        match self {
+            Self::Distance { to } => ensure!(to.into_iter().all(f32::is_finite), "invalid distance target"),
+            Self::Angle { yaw, pitch, roll } => {
+                ensure!([yaw, pitch, roll].into_iter().flatten().all(f32::is_finite), "invalid target angle")
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     pub fn value(&self, s: &State) -> f64 {
         let p = s.body.position();
         let ypr = yaw_pitch_roll(&s.body);
@@ -142,6 +154,27 @@ impl Measure {
 }
 
 impl Aim {
+    pub fn validate(&self) -> Result<()> {
+        self.measure.quantity.validate()?;
+        if let Some(tie) = self.then {
+            tie.quantity.validate()?;
+        }
+        for condition in &self.conditions {
+            match *condition {
+                Condition::Above(q, v) | Condition::Below(q, v) => {
+                    q.validate()?;
+                    ensure!(v.is_finite(), "invalid aim threshold");
+                }
+                Condition::Inside { min, max } => ensure!(
+                    min.into_iter().zip(max).all(|(lo, hi)| lo.is_finite() && hi.is_finite() && lo <= hi),
+                    "invalid aim bounds"
+                ),
+                Condition::Wheels { .. } => {}
+            }
+        }
+        Ok(())
+    }
+
     pub fn judge(&self, s: &State) -> Verdict {
         Verdict {
             held: self.conditions.iter().all(|c| c.holds(s)),

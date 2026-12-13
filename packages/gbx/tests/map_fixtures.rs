@@ -1,30 +1,17 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use gearbox_gbx::Map;
 
-fn tmx(relative: &str) -> Option<Map> {
-    let Some(root) = std::env::var_os("GBX_TEST_DATA") else {
-        eprintln!("GBX_TEST_DATA unset; skipping private fixture {relative}");
-        return None;
-    };
-    fixture(&PathBuf::from(root).join("tmx").join(relative))
-}
-
-fn pf(name: &str) -> Option<Map> {
-    let root = std::env::var_os("GBX_PF_MAPS")?;
-    fixture(&PathBuf::from(root).join(name))
-}
-
-fn fixture(path: &Path) -> Option<Map> {
-    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    Some(Map::parse(&bytes).unwrap_or_else(|e| panic!("{}: {e:#}", path.display())))
+fn fixture(root: &str, relative: &str) -> Map {
+    let path = PathBuf::from(std::env::var_os(root).expect(root)).join(relative);
+    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    Map::parse(&bytes).unwrap_or_else(|e| panic!("{}: {e:#}", path.display()))
 }
 
 #[test]
+#[ignore = "requires GBX_TEST_DATA/tmx"]
 fn v5_training_items_snap_to_the_road() {
-    let Some(map) = tmx("effects/1993_Training_-_09.Map.Gbx") else {
-        return;
-    };
+    let map = fixture("GBX_TEST_DATA", "tmx/effects/1993_Training_-_09.Map.Gbx");
     assert_eq!(map.name.as_deref(), Some("Training - 09"));
     assert_eq!(map.blocks.len(), 28);
     assert_eq!(map.items.len(), 5);
@@ -42,20 +29,18 @@ fn v5_training_items_snap_to_the_road() {
 }
 
 #[test]
+#[ignore = "requires GBX_TEST_DATA/tmx"]
 fn v6_empty_item_list_and_embedded_validation_ghost() {
-    let Some(map) = tmx("kacky/25432_LOL_1_-_IZIBUG.Map.Gbx") else {
-        return;
-    };
+    let map = fixture("GBX_TEST_DATA", "tmx/kacky/25432_LOL_1_-_IZIBUG.Map.Gbx");
     assert_eq!(map.blocks.len(), 2996);
     assert_eq!(map.baked_blocks.len(), 6966);
     assert!(map.items.is_empty());
 }
 
 #[test]
+#[ignore = "requires GBX_TEST_DATA/tmx"]
 fn v7_large_map_with_camera_tracks_keeps_item_transforms() {
-    let Some(map) = tmx("desert/177552_NADC_Where_the_Watermelons_Grow.Map.Gbx") else {
-        return;
-    };
+    let map = fixture("GBX_TEST_DATA", "tmx/desert/177552_NADC_Where_the_Watermelons_Grow.Map.Gbx");
     assert_eq!(map.blocks.len(), 12080);
     assert_eq!(map.baked_blocks.len(), 8398);
     assert_eq!(map.items.len(), 1996);
@@ -66,10 +51,9 @@ fn v7_large_map_with_camera_tracks_keeps_item_transforms() {
 }
 
 #[test]
+#[ignore = "requires GBX_TEST_DATA/tmx"]
 fn v7_item_snapping_keeps_item_and_block_parents_separate() {
-    let Some(map) = tmx("desert/177803_NADC_-_Gingerbread_Gorge.Map.Gbx") else {
-        return;
-    };
+    let map = fixture("GBX_TEST_DATA", "tmx/desert/177803_NADC_-_Gingerbread_Gorge.Map.Gbx");
     assert_eq!(map.items.len(), 2184);
     let screen = &map.items[2099];
     assert_eq!(screen.model.as_deref(), Some("ShowScreen"));
@@ -85,10 +69,9 @@ fn v7_item_snapping_keeps_item_and_block_parents_separate() {
 }
 
 #[test]
+#[ignore = "requires GBX_TEST_DATA/tmx"]
 fn embedded_kacky_models_are_real_gbx_files() {
-    let Some(map) = tmx("kacky/126821_Kacky_Reloaded_258.Map.Gbx") else {
-        return;
-    };
+    let map = fixture("GBX_TEST_DATA", "tmx/kacky/126821_Kacky_Reloaded_258.Map.Gbx");
     assert_eq!(map.items.len(), 846);
     assert_eq!(map.embedded.models.len(), 2);
     assert_eq!(map.embedded.files.len(), 2);
@@ -104,10 +87,9 @@ fn embedded_kacky_models_are_real_gbx_files() {
 }
 
 #[test]
+#[ignore = "requires GBX_PF_MAPS"]
 fn pf_gate_placements_match_the_game() {
-    let Some(map) = pf("pf-332174.Map.Gbx") else {
-        return;
-    };
+    let map = fixture("GBX_PF_MAPS", "pf-332174.Map.Gbx");
     assert_eq!(map.items.len(), 9);
     assert_eq!(map.items[0].model.as_deref(), Some("GateStartCenter32m"));
     assert_eq!(map.items[0].waypoint.as_ref().unwrap().tag.as_deref(), Some("Spawn"));
@@ -130,10 +112,9 @@ fn pf_gate_placements_match_the_game() {
 }
 
 #[test]
+#[ignore = "requires GBX_PF_MAPS"]
 fn pf_custom_nogrip_gate_matches_embedded_model() {
-    let Some(map) = pf("pf-228848.Map.Gbx") else {
-        return;
-    };
+    let map = fixture("GBX_PF_MAPS", "pf-228848.Map.Gbx");
     assert_eq!(map.items.len(), 6);
     let gate = &map.items[0];
     assert_eq!(

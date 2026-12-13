@@ -4,7 +4,7 @@ use crate::{
     gameplay::{self, Gameplay},
     statics::MapAssets,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use gearbox_engine::{
     Iso, State, World, arena,
     dyna::Dyna,
@@ -12,7 +12,7 @@ use gearbox_engine::{
     race::RaceRules,
     session::{Clock, Session, SessionConfig, VehicleAssets, VehicleModel},
     static_world::{Shape, StaticWorld},
-    vehicle::{Vehicle, spawn, vis},
+    vehicle::{ModelChoice, Vehicle, spawn, vis},
     world_water::Water,
 };
 use gearbox_packs::packs::PackSet;
@@ -21,7 +21,6 @@ use std::sync::Arc;
 const RECENT_EVENT_DURATION_MS: u32 = 100;
 const DEFAULT_INPUT_START_MS: i32 = -1500;
 const VEHICLE_CLASS: u32 = 0x0a02_0000;
-const GATE_CARS: [Car; 3] = [Car::Snow, Car::Rally, Car::Desert];
 
 #[derive(Clone, Copy, Debug)]
 pub struct OpenOptions {
@@ -133,10 +132,10 @@ fn load_car(
 ) -> Result<CarAssets> {
     let car = match override_car {
         Some(car) => car,
-        None => Car::ALL
-            .into_iter()
-            .find(|car| car.pack_name() == map.player_model.as_deref().unwrap_or("CarSport"))
-            .ok_or_else(|| anyhow::anyhow!("unsupported session car"))?,
+        None => {
+            let name = map.player_model.as_deref().unwrap_or(Car::Sport.name());
+            Car::from_name(name).with_context(|| format!("unsupported session car {name}"))?
+        }
     };
     CarAssets::load(packs, car, world, state)
 }
@@ -159,7 +158,13 @@ fn spawn_car(
         },
     };
     let start = VehicleStart {
-        pose: gameplay.race.rules.waypoints[gameplay.spawn as usize].pose,
+        pose: gameplay
+            .race
+            .rules
+            .waypoints
+            .get(gameplay.spawn as usize)
+            .context("unknown spawn waypoint")?
+            .pose,
         entity: 0,
         class: VEHICLE_CLASS,
         collision_manager: 0,
@@ -185,47 +190,43 @@ fn load_models(
     world: &mut World,
     state: &mut State,
 ) -> Result<[Option<VehicleModel>; 4]> {
-    let mut needed = [false; 4];
-    for gate in &world.gate_record {
-        if (20..=23).contains(&gate.effect) {
-            needed[(gate.effect - 20) as usize] = true;
+    let mut needed = [false; ModelChoice::ALL.len()];
+    let mut mark = |effect| {
+        if let Some(choice) = ModelChoice::from_effect(effect) {
+            needed[choice as usize] = true;
         }
+    };
+    for gate in &world.gate_record {
+        mark(gate.effect);
     }
     for shape in &world.statics.shapes {
         match &shape.geometry {
             gearbox_engine::static_world::Geometry::Mesh(mesh) => {
                 for triangle in &mesh.triangles {
-                    if (20..=23).contains(&triangle.gameplay) {
-                        needed[(triangle.gameplay - 20) as usize] = true;
-                    }
+                    mark(triangle.gameplay);
                 }
             }
-            gearbox_engine::static_world::Geometry::Convex(convex) => {
-                let effect = convex.material >> 8;
-                if (20..=23).contains(&effect) {
-                    needed[(effect - 20) as usize] = true;
-                }
-            }
+            gearbox_engine::static_world::Geometry::Convex(convex) => mark((convex.material >> 8) as u8),
             gearbox_engine::static_world::Geometry::Compound(_) => {}
         }
     }
-    let model = |car: CarAssets, assets, state: &State| VehicleModel {
-        car: Car::ALL.iter().position(|&known| known == car.car).unwrap_or(0) as u8,
-        assets,
-        spawn: car.spawn,
-        body: car.body,
-        collision: state.compound_instance[car.template.compound().unwrap().index()].clone(),
-    };
+
+    let start = initial.car;
     let mut models = std::array::from_fn(|_| None);
-    models[0] = Some(model(initial, assets, state));
-    for (choice, car) in GATE_CARS.into_iter().enumerate().map(|(index, car)| (index + 1, car)) {
-        if needed[choice] {
-            let loaded = CarAssets::load(packs, car, world, state)?;
+    models[ModelChoice::Start as usize] = Some(vehicle_model(initial, assets, state)?);
+    for choice in ModelChoice::ALL {
+        if choice != ModelChoice::Start && needed[choice as usize] {
+            let loaded = CarAssets::load(packs, choice.car(start), world, state)?;
             let assets = vehicle_assets(&loaded);
-            models[choice] = Some(model(loaded, assets, state));
+            models[choice as usize] = Some(vehicle_model(loaded, assets, state)?);
         }
     }
     Ok(models)
+}
+
+fn vehicle_model(car: CarAssets, assets: VehicleAssets, state: &State) -> Result<VehicleModel> {
+    let collision = car.collision_template(state)?;
+    Ok(VehicleModel { car: car.car, assets, spawn: car.spawn, body: car.body, collision })
 }
 
 fn session_config(

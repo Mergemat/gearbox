@@ -1,74 +1,43 @@
-use std::path::PathBuf;
+use gearbox_gbx::{Container, Map, map::MapHeader};
 
-use gearbox_gbx::map::BLOCK_SIZE;
-use gearbox_gbx::record::CLASS_VEHICLE_VIS;
-use gearbox_gbx::{Map, Replay};
+const SIMPLE: &[u8] = include_bytes!("../../../tests/golden/maps/pf-353727.Map.Gbx");
+const PLASTIC: &[u8] = include_bytes!("../../../tests/golden/maps/pf-364816.Map.Gbx");
 
-fn replays() -> Vec<PathBuf> {
-    let Some(root) = std::env::var_os("GBX_TEST_DATA").map(|d| PathBuf::from(d).join("replays")) else {
-        return vec![];
-    };
-    let mut out = vec![];
-    let mut dirs = vec![root];
-    while let Some(dir) = dirs.pop() {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        for p in entries.filter_map(|e| Some(e.ok()?.path())) {
-            if p.is_dir() {
-                dirs.push(p);
-            } else if p.to_string_lossy().ends_with(".Replay.Gbx") {
-                out.push(p);
-            }
-        }
+#[test]
+fn bundled_map_headers_match_full_parses_without_needing_the_body() {
+    for (file, name, blocks, baked, time) in
+        [(SIMPLE, "Simple 22", 13, 2355, 10218), (PLASTIC, "PLASTIC WIGGLES", 48, 2598, 16575)]
+    {
+        let container = Container::parse(file).unwrap();
+        let prefix = &file[..container.body_at];
+        let header = MapHeader::read(prefix).unwrap();
+        assert_eq!(header.name.as_deref(), Some(name));
+        assert_eq!(header.author_time_ms, Some(time));
+        assert!(Container::parse(prefix).is_err());
+        let map = Map::parse(file).unwrap();
+        assert_eq!(header.name, map.name);
+        assert_eq!(header.uid, map.uid);
+        assert_eq!(header.author_login, map.author);
+        assert_eq!(map.author_time_ms, Some(time as i32));
+        assert_eq!((map.blocks.len(), map.baked_blocks.len()), (blocks, baked));
     }
-    out
-}
-
-fn spawns(map: &Map) -> Vec<[f32; 3]> {
-    let blocks = map
-        .blocks
-        .iter()
-        .filter(|b| b.waypoint.as_ref().is_some_and(|w| w.tag.as_deref() == Some("Spawn")))
-        .map(|b| match b.free {
-            Some((pos, _)) => pos,
-            None => [
-                (b.coord[0] as f32 + 0.5) * BLOCK_SIZE[0],
-                (b.coord[1] as f32 - 8.0) * BLOCK_SIZE[1],
-                (b.coord[2] as f32 + 0.5) * BLOCK_SIZE[2],
-            ],
-        });
-    let items = map
-        .items
-        .iter()
-        .filter(|i| i.waypoint.as_ref().is_some_and(|w| w.tag.as_deref() == Some("Spawn")))
-        .map(|i| i.position);
-    blocks.chain(items).collect()
 }
 
 #[test]
-fn first_car_sample_is_at_the_spawn() {
-    let files = replays();
-    if files.is_empty() {
-        eprintln!("no replays in GBX_TEST_DATA/replays, skipping");
-        return;
-    }
-    for path in files {
-        let replay = Replay::parse(&std::fs::read(&path).unwrap()).unwrap();
-        let map = Map::parse(replay.map_gbx.as_deref().unwrap()).unwrap();
-        let spawns = spawns(&map);
-        assert_eq!(spawns.len(), 1, "{path:?}: expected one spawn, got {spawns:?}");
-        let spawn = spawns[0];
-        for ghost in &replay.ghosts {
-            let rec = ghost.record.as_ref().unwrap();
-            let car = rec.entities.iter().find(|e| e.class_id == CLASS_VEHICLE_VIS).unwrap();
-            let first = car.samples[0].vehicle.as_ref().unwrap().position;
-            let horizontal = ((first[0] - spawn[0]).powi(2) + (first[2] - spawn[2]).powi(2)).sqrt();
-            let vertical = first[1] - spawn[1];
-            assert!(
-                horizontal < 16.0 && (0.0..BLOCK_SIZE[1]).contains(&vertical),
-                "{path:?}: car starts at {first:?}, spawn is {spawn:?}"
-            );
-        }
-    }
+fn free_finish_retains_its_transform_and_waypoint() {
+    let map = Map::parse(SIMPLE).unwrap();
+    let mut free = map.blocks.iter().filter(|b| b.is_free());
+    let finish = free.next().unwrap();
+    assert!(free.next().is_none());
+    assert_eq!(finish.name, "GateFinish");
+    assert_eq!(finish.free.unwrap().0, [706.0, 8.0, 704.0]);
+    assert_eq!(finish.waypoint.as_ref().unwrap().tag.as_deref(), Some("Goal"));
+}
+
+#[test]
+fn declared_body_size_must_match_decompressed_bytes() {
+    let at = Container::parse(PLASTIC).unwrap().body_at;
+    let mut file = PLASTIC.to_vec();
+    file[at] ^= 1;
+    assert!(Container::parse(&file).is_err());
 }

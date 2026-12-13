@@ -77,7 +77,7 @@ impl Editor {
     pub fn takes(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let (cands, err) = {
             let l = self.search.live.lock().unwrap();
-            (l.candidates.clone(), l.error.clone())
+            (l.candidates.clone(), l.error().map(str::to_owned))
         };
         let mut v: Vec<AnyElement> = Vec::new();
         if cands.is_empty() && err.is_none() {

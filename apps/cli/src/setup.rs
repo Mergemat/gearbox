@@ -9,7 +9,7 @@ Finds Trackmania (DIR is the game folder or its Packs folder; without it,
 the saved one or a standard install), saves it for every gearbox command,
 and builds the pack catalog cache. Safe to run again.";
 
-pub fn main(args: Vec<String>) -> Result<()> {
+pub fn main(args: Vec<String>, game: Option<&std::path::Path>) -> Result<()> {
     if args.iter().any(|a| matches!(a.as_str(), "help" | "--help" | "-h")) {
         println!("{USAGE}");
         return Ok(());
@@ -17,7 +17,7 @@ pub fn main(args: Vec<String>) -> Result<()> {
     if let Some(a) = args.first() {
         bail!("unknown argument {a}\n{USAGE}");
     }
-    let game = match crate::given_game() {
+    let game = match game {
         Some(dir) => Game::at(dir, Origin::Given)?,
         None => Game::locate(None).or_else(|e| install::detect().ok_or(e))?,
     };

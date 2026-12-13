@@ -11,6 +11,19 @@ pub struct Run {
     pub actions: Vec<u32>,
 }
 
+fn parse_tick(line: &str) -> Result<(Controls, u32)> {
+    let mut fields = line.split_whitespace();
+    let mut axis = || -> Result<f32> { Ok(fields.next().context("expected gas, brake and steer")?.parse()?) };
+    let (gas, brake, steer) = (axis()?, axis()?, axis()?);
+    ensure!(
+        (0.0..=1.0).contains(&gas) && (0.0..=1.0).contains(&brake) && (-1.0..=1.0).contains(&steer),
+        "expected gas and brake in [0, 1] and steer in [-1, 1]"
+    );
+    let action = fields.next().map(str::parse::<u32>).transpose()?.unwrap_or_default();
+    ensure!(action & !0x1060 == 0 && fields.next().is_none(), "expected optional action bits within 0x1060");
+    Ok((Controls { gas, brake, steer }, action))
+}
+
 impl Run {
     pub fn blank(t0: i32) -> Self {
         Self { t0, seed: None, controls: Vec::new(), actions: Vec::new() }
@@ -22,19 +35,26 @@ impl Run {
     }
 
     pub fn parse(text: &str) -> Result<Self> {
-        let inputs = gearbox_trace::Timeline::parse(text).map_err(anyhow::Error::msg)?;
-        let end = i64::from(inputs.t0) + i64::try_from(inputs.controls.len())? * 10;
-        ensure!(i32::try_from(end).is_ok(), "input timeline exceeds i32 race time");
-        Ok(Self {
-            t0: inputs.t0,
-            seed: inputs.seed,
-            actions: inputs.actions,
-            controls: inputs
-                .controls
-                .into_iter()
-                .map(|c| Controls { gas: c.gas, brake: c.brake, steer: c.steer })
-                .collect(),
-        })
+        let mut lines = text.lines();
+        let header = lines
+            .next()
+            .and_then(|line| line.strip_prefix("T0 "))
+            .context("expected a `T0 <ms> [seed]` header")?;
+        let mut fields = header.split_whitespace();
+        let t0: i32 = fields.next().context("missing T0")?.parse().context("T0")?;
+        ensure!(t0 % 10 == 0, "T0 must be on a 10-ms tick");
+        let seed = fields.next().map(str::parse::<u32>).transpose().context("seed")?;
+        ensure!(fields.next().is_none(), "unexpected header field");
+        let mut run = Self { seed, ..Self::blank(t0) };
+        let mut end = t0;
+        for (i, line) in lines.enumerate() {
+            let (controls, action) =
+                parse_tick(line).map_err(|err| anyhow::anyhow!("line {}: {err}", i + 2))?;
+            end = end.checked_add(10).context("input timeline exceeds i32 race time")?;
+            run.controls.push(controls);
+            run.actions.push(action);
+        }
+        Ok(run)
     }
 
     pub fn to_text(&self) -> String {
@@ -58,11 +78,11 @@ impl Run {
     }
 
     pub fn end_ms(&self) -> i32 {
-        self.t0 + 10 * self.controls.len() as i32
+        (i64::from(self.t0) + 10 * self.controls.len() as i64) as i32
     }
 
     pub fn index(&self, race_ms: i32) -> Option<usize> {
-        let d = race_ms - self.t0;
+        let d = i64::from(race_ms) - i64::from(self.t0);
         (d >= 0).then_some((d / 10) as usize)
     }
 
@@ -97,11 +117,16 @@ impl Run {
     pub fn starting_at(&self, t0: i32) -> Result<Self> {
         let gap = i64::from(self.t0) - i64::from(t0);
         ensure!(gap >= 0 && gap % 10 == 0, "inputs at T0 {} cannot start at {t0}", self.t0);
-        let mut controls = vec![Controls::default(); usize::try_from(gap / 10)?];
+        Ok(self.padded(t0, usize::try_from(gap / 10)?))
+    }
+
+    fn padded(&self, t0: i32, front: usize) -> Self {
+        let mut controls = vec![Controls::default(); front];
         controls.extend_from_slice(&self.controls);
-        let mut actions = vec![0; usize::try_from(gap / 10)?];
-        actions.extend((0..self.controls.len()).map(|i| self.actions.get(i).copied().unwrap_or_default()));
-        Ok(Self { t0, seed: self.seed, controls, actions })
+        let mut actions = vec![0; controls.len()];
+        let n = self.actions.len().min(self.controls.len());
+        actions[front..front + n].copy_from_slice(&self.actions[..n]);
+        Self { t0, seed: self.seed, controls, actions }
     }
 
     pub fn trimmed(&self) -> Self {
@@ -122,14 +147,11 @@ impl Run {
     }
 
     pub fn covering(&self, t0: i32, end_ms: i32) -> Self {
-        let front = if t0 < self.t0 && (self.t0 - t0) % 10 == 0 { ((self.t0 - t0) / 10) as usize } else { 0 };
-        let mut controls = vec![Controls::default(); front];
-        controls.extend_from_slice(&self.controls);
-        let mut actions = vec![0; front];
-        actions.extend((0..self.controls.len()).map(|i| self.actions.get(i).copied().unwrap_or_default()));
-        let mut run = Self { t0: self.t0 - 10 * front as i32, seed: self.seed, controls, actions };
-        while run.end_ms() < end_ms {
-            run.controls.push(Controls::default());
+        let mut run = self.starting_at(t0).unwrap_or_else(|_| self.padded(self.t0, 0));
+        let gap = i64::from(end_ms) - i64::from(run.end_ms());
+        if gap > 0 {
+            let len = run.controls.len() + (gap as usize).div_ceil(10);
+            run.controls.resize(len, Controls::default());
         }
         run
     }
@@ -146,6 +168,17 @@ mod tests {
         assert_eq!(run.seed, Some(123456));
         assert_eq!(run.controls[1].steer.to_bits(), (-0.9133858f32).to_bits());
         assert_eq!(run.to_text(), text);
+    }
+
+    #[test]
+    fn input_errors_report_the_bad_tick_before_simulation() {
+        for bad in ["NaN 0 0", "0 0 inf", "1 0", "1 0 -1 2", "1 0 0 0 0"] {
+            let error = Run::parse(&format!("T0 0\n1 0 0\n{bad}\n")).unwrap_err();
+            assert!(error.to_string().contains("line 3"), "{error}");
+        }
+        assert!(Run::parse("T0 2147483640\n1 0 0\n").is_err());
+        assert_eq!(Run::blank(-1500).at(i32::MAX), Controls::default());
+        assert_eq!(Run::blank(100).index(i32::MIN), None);
     }
 
     #[test]

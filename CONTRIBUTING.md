@@ -24,6 +24,34 @@ can't run `golden check`: that needs the game's packs, so run it yourself
 when you touch the engine or the world builder. Every case must stay
 `EXACT`.
 
+On macOS with Command Line Tools alone, add
+`--features gpui_platform/runtime_shaders` to the Clippy and test commands
+before any `--` separator. This compiles shaders at runtime when the Metal
+compiler is unavailable.
+
+## Local fixtures
+
+The default suite uses checked-in fixtures. Tests that need a local game
+or a private corpus are marked ignored. Run an individual fixture group
+after setting its paths. This example assumes the corpus is in `data/`.
+
+```sh
+GBX_TEST_DATA="$PWD/data" cargo test --release --locked -p gearbox-gbx --test replays -- --ignored
+```
+
+- `GBX_TEST_DATA` points to the corpus containing `tmx/`, `inputs/`, `replays/`,
+  `crystal/` and `game/`. Game-backed tests also use the installation found by
+  `gearbox setup`.
+- `GBX_PF_MAPS` and `GBX_ITEM_MAPS` point to the respective map directories.
+  `GEARBOX_CRYSTAL_TEST_MAP` points to a map with DHA deformation items.
+- Network tests use `GEARBOX_TEST_GAME` and a matching map and record for each
+  scenario. Set `GEARBOX_TEST_MAP` and `GEARBOX_TEST_RECORD` for the standard
+  scenario. Use the prefixes `GEARBOX_TEST_EFFECT_` and `GEARBOX_TEST_LOOP_`
+  for the effect and loop scenarios.
+
+Use `-- --include-ignored` to run the default and local tests together when
+all fixtures are available. Missing required fixtures fail the selected tests.
+
 ## Rules
 
 - The engine must stay exact. Don't reorder float operations, change

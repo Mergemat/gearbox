@@ -1,6 +1,6 @@
 use crate::{
     blockinfo::{BlockInfo, VariantKind},
-    catalog::{Block, Catalog, Ent, EntModel, Index, Prefab, SurfaceInfo, surface_materials},
+    catalog::{Block, Catalog, Ent, EntModel, Prefab},
     packs::PackSet,
     prefab::Ctx,
     surface::{Surf, SurfNode, Surface},
@@ -62,7 +62,7 @@ pub(crate) fn legacy_triggers(ctx: &Ctx<'_>, info: &BlockInfo) -> Result<Vec<Leg
 }
 
 pub fn load(set: &PackSet, blocks: &[(&Block, Option<u32>)], id_base: usize) -> Result<Catalog> {
-    let mut cat = Catalog { index: Index::default(), surfaces: Vec::new() };
+    let mut cat = Catalog::default();
     for &(block, waypoint) in blocks {
         let buf = set.read_path(&block.path)?;
         let layout = crate::nodes::layout(&buf)?;
@@ -77,33 +77,25 @@ pub fn load(set: &PackSet, blocks: &[(&Block, Option<u32>)], id_base: usize) -> 
                 continue;
             };
             let kind = if trigger.ground { VariantKind::Ground } else { VariantKind::Air };
-            let shape = id_base + cat.surfaces.len();
-            cat.index.surfaces.push(SurfaceInfo {
-                source: format!("{}#legacy-trigger-{:x}", block.path, trigger.start),
-                materials: surface_materials(&trigger.surface, &layout.head, &block.path),
-                extra_refs: 0,
-                tree: None,
-            });
-            cat.surfaces.push(trigger.surface);
+            let shape = id_base
+                + cat.push_surface(
+                    trigger.surface,
+                    format!("{}#legacy-trigger-{:x}", block.path, trigger.start),
+                    &layout.head,
+                    &block.path,
+                );
             for (group, mobils) in variant.mobils.iter_mut().enumerate() {
                 for (mobil, m) in mobils.iter_mut().enumerate() {
                     let Some(original) = m.prefab.take() else {
                         continue;
                     };
                     let key = format!("{}#trigger-{kind:?}-{}-{group}-{mobil}", block.path, trigger.index);
-                    let ent = |model| Ent {
-                        model,
-                        rotation: [0.0, 0.0, 0.0, 1.0],
-                        position: [0.0; 3],
-                        params_class: None,
-                        name: String::new(),
-                    };
                     cat.index.prefabs.insert(
                         key.clone(),
                         Prefab {
                             ents: vec![
-                                ent(EntModel::Prefab(original)),
-                                ent(EntModel::BlockTrigger { waypoint, shape }),
+                                Ent::identity(EntModel::Prefab(original)),
+                                Ent::identity(EntModel::BlockTrigger { waypoint, shape }),
                             ],
                         },
                     );

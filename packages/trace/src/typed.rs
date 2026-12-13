@@ -34,11 +34,7 @@ impl Factory for TypedFactory {
 
 impl Engine for gearbox_engine::Session {
     fn step(&mut self, controls: Controls) {
-        self.step(gearbox_engine::Controls {
-            gas: controls.gas,
-            brake: controls.brake,
-            steer: controls.steer,
-        });
+        self.step(controls);
     }
 
     fn state(&mut self) -> TickState {

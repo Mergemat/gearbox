@@ -113,10 +113,10 @@ pub fn place(native: &mut Session, placement: &Placement) -> Result<()> {
 }
 
 pub struct PlacedOrigin<'a> {
-    pub origin: &'a dyn crate::optimize::Origin,
+    pub origin: &'a dyn crate::session::Origin,
     pub placement: Placement,
 }
-impl crate::optimize::Origin for PlacedOrigin<'_> {
+impl crate::session::Origin for PlacedOrigin<'_> {
     fn native(&self) -> Result<Session> {
         let mut n = self.origin.native()?;
         place(&mut n, &self.placement)?;

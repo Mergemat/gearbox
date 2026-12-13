@@ -9,7 +9,7 @@ impl Session {
         }
     }
 
-    pub(crate) fn select_car(&mut self, choice: u8) {
+    pub(crate) fn select_car(&mut self, choice: super::ModelChoice) {
         if choice == self.vehicle.model_choice {
             return;
         }
@@ -35,7 +35,7 @@ impl Session {
         self.vehicle.model_choice = choice;
     }
 
-    fn change_car(&mut self, choice: u8, now: u32) {
+    fn change_car(&mut self, choice: super::ModelChoice, now: u32) {
         if choice == self.vehicle.model_choice {
             return;
         }
@@ -90,7 +90,7 @@ impl Session {
             wheel.suspension_length = tuning.transform_suspension_length;
         }
         if vehicle.surface_effect == 0 {
-            vehicle.surface_effect = choice + crate::gameplay::VEHICLE_TRANSFORM_RESET;
+            vehicle.surface_effect = choice.effect();
         }
         vis::vehicle_vis(&mut vehicle, &self.dyna, &visuals.config, 1);
         self.vehicle = vehicle;
@@ -102,7 +102,7 @@ impl Vehicle {
         self.copy_state(previous);
         self.visual[0] = previous.visual[0].clone();
         self.visual[0].key = self.key;
-        self.visual[0].state = self.model_choice;
+        self.visual[0].state = self.model_choice as u8;
     }
 
     pub(crate) fn copy_state(&mut self, previous: &Self) {

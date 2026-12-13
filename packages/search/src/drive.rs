@@ -21,9 +21,13 @@ pub fn steer_toward(body: &Body, aim: [f32; 3]) -> Controls {
     Controls { gas: 1.0, brake: 0.0, steer: (-STEER_GAIN * err).clamp(-1.0, 1.0) }
 }
 
+enum Path<'a> {
+    Route(&'a Route),
+    Trail(&'a [[f32; 3]]),
+}
+
 pub struct Driver<'a> {
-    route: Option<&'a Route>,
-    trail: &'a [[f32; 3]],
+    path: Path<'a>,
     pub near: usize,
     /// Metres ahead it steers at: short looks hug the way, long ones cut corners.
     pub look: f32,
@@ -31,31 +35,33 @@ pub struct Driver<'a> {
 
 impl<'a> Driver<'a> {
     pub fn toward(route: &'a Route, look: f32) -> Self {
-        Self { route: Some(route), trail: &[], near: 0, look }
+        Self { path: Path::Route(route), near: 0, look }
     }
 
     pub fn along(trail: &'a [[f32; 3]], look: f32) -> Self {
-        Self { route: None, trail, near: 0, look }
+        Self { path: Path::Trail(trail), near: 0, look }
     }
 
     /// Controls for this tick, `next` being the first route goal not reached yet.
     pub fn controls(&mut self, body: Body, next: usize) -> Controls {
         let p = body.position();
-        if let Some(aim) = self.route.and_then(|r| r.aim_point(next, p, self.look)) {
-            return steer_toward(&body, aim);
-        }
-        if self.trail.len() < 2 {
-            return Controls { gas: 1.0, ..Default::default() };
-        }
+        let trail = match self.path {
+            Path::Route(route) => {
+                return route
+                    .aim_point(next, p, self.look)
+                    .map_or(Controls { gas: 1.0, ..Default::default() }, |aim| steer_toward(&body, aim));
+            }
+            Path::Trail(trail) if trail.len() < 2 => return Controls { gas: 1.0, ..Default::default() },
+            Path::Trail(trail) => trail,
+        };
         let flat = |a: [f32; 3], b: [f32; 3]| ((a[0] - b[0]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
-        let window = self.near..(self.near + 300).min(self.trail.len());
-        self.near =
-            window.min_by(|&a, &b| flat(p, self.trail[a]).total_cmp(&flat(p, self.trail[b]))).unwrap_or(0);
+        let window = self.near..(self.near.saturating_add(300)).min(trail.len());
+        self.near = window.min_by(|&a, &b| flat(p, trail[a]).total_cmp(&flat(p, trail[b]))).unwrap_or(0);
         let (mut aim, mut run) = (self.near, 0.0);
-        while aim + 1 < self.trail.len() && run < self.look {
-            run += flat(self.trail[aim], self.trail[aim + 1]);
+        while aim + 1 < trail.len() && run < self.look {
+            run += flat(trail[aim], trail[aim + 1]);
             aim += 1;
         }
-        steer_toward(&body, self.trail[aim])
+        steer_toward(&body, trail[aim])
     }
 }

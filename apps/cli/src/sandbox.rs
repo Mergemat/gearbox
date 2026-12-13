@@ -36,18 +36,27 @@ enum Command {
     },
 }
 fn point(s: &str) -> Result<[f32; 3], String> {
-    s.split(',')
+    let point: [f32; 3] = s
+        .split(',')
         .map(str::parse::<f32>)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?
         .try_into()
-        .map_err(|_| "expected X,Y,Z".into())
+        .map_err(|_| "expected X,Y,Z")?;
+    if !point.iter().all(|x| x.is_finite()) {
+        return Err("expected finite X,Y,Z".into());
+    }
+    Ok(point)
 }
-pub fn main(args: Vec<String>) -> Result<()> {
-    let args = Args::parse_from(std::iter::once("gearbox sandbox".to_string()).chain(args));
+pub fn main(args: Vec<String>, game: Option<&std::path::Path>) -> Result<()> {
+    let args = Args::try_parse_from(std::iter::once("gearbox sandbox".to_string()).chain(args))?;
     let inputs = args.inputs.as_ref().map(|p| Timeline::read(p)).transpose()?;
-    let mut s = gearbox_search::session::open(&crate::packs()?, &args.map, inputs.as_ref())?;
-    ensure!(args.at_ms >= s.race_ms() && (args.at_ms - s.race_ms()) % 10 == 0, "invalid --at-ms");
+    let packs = gearbox_packs::install::Game::locate(game)?.packs;
+    let mut s = gearbox_search::session::open(&packs, &args.map, inputs.as_ref())?;
+    ensure!(
+        args.at_ms >= s.race_ms() && (i64::from(args.at_ms) - i64::from(s.race_ms())) % 10 == 0,
+        "invalid --at-ms"
+    );
     while s.race_ms() < args.at_ms {
         let c = inputs
             .as_ref()

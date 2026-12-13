@@ -56,7 +56,11 @@ pub fn len(version: u32) -> Option<usize> {
 
 /// The length of observation `version`, with `dots` dots for v12.
 pub fn len_dots(version: u32, dots: usize) -> Option<usize> {
-    if version == 12 { (dots > 0).then_some(DOTS_START + dots * cloud::FEATURES) } else { len(version) }
+    match (version, dots) {
+        (12, 0) => None,
+        (12, n) => DOTS_START.checked_add(n.checked_mul(cloud::FEATURES)?),
+        _ => len(version),
+    }
 }
 
 /// How many dots an observation of `len` values holds, if it is a v12 one (any count of at least one dot).

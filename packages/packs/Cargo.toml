@@ -19,6 +19,7 @@ serde_json = "1"
 postcard = { version = "1", features = ["use-std"] }
 lzokay-native = "0.1"
 dirs = "7"
+tempfile = "3"
 
 image = { version = "0.25", default-features = false, features = ["png", "webp"] }
 image_dds = { version = "0.7", default-features = false, features = ["ddsfile", "image"] }

@@ -28,11 +28,8 @@ impl Frame {
     pub fn read(runner: &Session, controls: Controls) -> Self {
         let body = gearbox_search::Body::from(runner.body()).0;
         let car = runner.vehicle();
-        // Choice zero means the map's starting car, which need not be Stadium.
         let active = runner.config.model(car.model_choice);
-        let car_id = active.car;
-        let name = gearbox_world::car::Car::ALL[car_id as usize].pack_name();
-        let model = gearbox_packs::assets::Car::from_name(name).expect("known session car");
+        let model = active.car;
         let wheels = std::array::from_fn(|i| {
             let w = &car.wheels[i];
             let position = car.wheel_poses[i].transform.pos;
@@ -119,8 +116,9 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires local game packs"]
     fn starting_model_and_suspension_match_the_live_session() {
-        let Ok(game) = gearbox_packs::install::Game::locate(None) else { return };
+        let game = gearbox_packs::install::Game::locate(None).unwrap();
         let packs = game.open().unwrap();
         crate::camera::Cam1::load(&packs).unwrap();
         let map = gearbox_gbx::Map::parse(include_bytes!("../../../../tests/golden/maps/pf-364816.Map.Gbx"))
@@ -130,19 +128,19 @@ mod tests {
             let session =
                 prepared.open(gearbox_world::OpenOptions { car: Some(car), ..Default::default() }).unwrap();
             let frame = Frame::read(&session, Controls::default());
-            assert_eq!(frame.model.name(), car.pack_name());
+            assert_eq!(frame.model, car);
             assert!(frame.wheels.iter().all(|w| w.travel.abs() < 0.5), "{car:?} {:?}", frame.wheels);
         }
     }
 
     #[test]
+    #[ignore = "requires GBX_TEST_DATA and local game packs"]
     fn author_run_switches_models_at_all_six_gates() {
         use gearbox_packs::assets::Car::{Desert, Rally, Snow, Sport};
-        let Some(data) = std::env::var_os("GBX_TEST_DATA") else { return };
+        let data = std::env::var_os("GBX_TEST_DATA").expect("GBX_TEST_DATA");
         let path = std::path::Path::new(&data).join("tmx/sample/340615.Map.Gbx");
-        let (Ok(bytes), Ok(game)) = (std::fs::read(path), gearbox_packs::install::Game::locate(None)) else {
-            return;
-        };
+        let bytes = std::fs::read(path).unwrap();
+        let game = gearbox_packs::install::Game::locate(None).unwrap();
         let map = gearbox_gbx::Map::parse(&bytes).unwrap();
         let record = gearbox_run::Record::from_ghost(map.author_ghost.as_ref().unwrap()).unwrap();
         let mut session = record.open(&map, &game.open().unwrap()).unwrap();

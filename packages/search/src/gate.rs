@@ -34,7 +34,9 @@ impl TryFrom<GateJson> for Gate {
             (None, None) => {}
             _ => return Err("gate needs both min and max".into()),
         }
-        Ok(Self { waypoint: j.waypoint, kind: j.kind, boxes })
+        let gate = Self { waypoint: j.waypoint, kind: j.kind, boxes };
+        gate.validate().map_err(|e| e.to_string())?;
+        Ok(gate)
     }
 }
 

@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use gearbox_gbx::record::CLASS_VEHICLE_VIS;
 use gearbox_gbx::{Ghost, Replay};
 
-use crate::engine::input::InputFile;
+use gearbox_run::Run as InputFile;
 
 pub fn load(path: &Path) -> Result<Replay> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
@@ -215,18 +215,15 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires GBX_TEST_DATA with the 1993 replay, map and inputs, plus local game packs"]
     fn import_matches_rig_inputs_export() {
-        let Some(data) = std::env::var_os("GBX_TEST_DATA").map(PathBuf::from) else {
-            eprintln!("skipped: GBX_TEST_DATA unset");
-            return;
-        };
+        let data = PathBuf::from(std::env::var_os("GBX_TEST_DATA").expect("GBX_TEST_DATA"));
         let replay = data.join("tmx/effects/1993_228726.Replay.Gbx");
         let map = data.join("tmx/effects/1993_Training_-_09.Map.Gbx");
         let expected = data.join("inputs/xeff1993s.txt.in");
-        let Ok(game) = gearbox_packs::install::Game::locate(None) else { return };
-        if !replay.exists() || !expected.exists() || !map.exists() {
-            eprintln!("skipped: no {}", replay.display());
-            return;
+        let game = gearbox_packs::install::Game::locate(None).unwrap();
+        for path in [&replay, &map, &expected] {
+            assert!(path.is_file(), "missing fixture {}", path.display());
         }
         let got = inputs(&load(&replay).unwrap(), &map, &game.packs).unwrap();
         let rig = InputFile::read(&expected).unwrap();

@@ -185,11 +185,7 @@ impl Catalog {
         terrain: &gearbox_gbx::map::Block,
     ) -> anyhow::Result<bool> {
         let key = BlockKey::of(block);
-        let Some((_, _, _, variant)) = self.variants.get(&(
-            key.name.to_ascii_lowercase(),
-            key.flags & 0x1000 != 0,
-            ((key.flags >> 21) & 0x7f) as u8,
-        )) else {
+        let Some((_, _, _, variant)) = self.variants.get(&key.catalog_key()) else {
             return Ok(false);
         };
         let height = terrain.coord[1];
@@ -230,15 +226,8 @@ impl Catalog {
     }
 
     pub fn geometry(&self, key: &BlockKey) -> Option<Geometry> {
-        let variant_key =
-            (key.name.to_ascii_lowercase(), key.flags & 0x1000 != 0, ((key.flags >> 21) & 0x7f) as u8);
-        let (class, kind, clip_type, variant) = self.variants.get(&variant_key)?;
-        let offset = variant
-            .mobils
-            .get(key.variant as usize)
-            .and_then(|m| m.get(key.sub_variant as usize).or_else(|| m.first()))
-            .copied()
-            .unwrap_or_default();
+        let (class, kind, clip_type, variant) = self.variants.get(&key.catalog_key())?;
+        let offset = key.mobil(&variant.mobils).copied().unwrap_or_default();
         Some(Geometry {
             size: variant.size,
             units: variant.units.clone(),

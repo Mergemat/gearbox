@@ -1789,13 +1789,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "gearbox-engine",
  "gearbox-gbx",
  "gearbox-packs",
  "gearbox-run",
  "gearbox-search",
  "gearbox-trace",
- "gearbox-world",
  "serde_json",
 ]
 
@@ -1831,6 +1829,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smallvec",
+ "tempfile",
  "wgpu 30.0.1",
 ]
 
@@ -1881,6 +1880,7 @@ dependencies = [
  "postcard",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -1891,7 +1891,6 @@ dependencies = [
  "gearbox-engine",
  "gearbox-gbx",
  "gearbox-packs",
- "gearbox-trace",
  "gearbox-world",
 ]
 
@@ -1904,7 +1903,6 @@ dependencies = [
  "gearbox-engine",
  "gearbox-packs",
  "gearbox-run",
- "gearbox-trace",
  "gearbox-world",
  "rand 0.10.3",
  "serde",
@@ -1916,8 +1914,10 @@ name = "gearbox-trace"
 version = "0.1.0"
 dependencies = [
  "gearbox-engine",
+ "gearbox-run",
  "gearbox-world",
  "serde",
+ "tempfile",
  "zstd",
 ]
 

@@ -771,15 +771,15 @@ mod tests {
     }
 
     fn matches_recorded(layer: &str, run: &Run) {
-        let Some(dir) =
-            std::env::var_os("GBX_TEST_DATA").map(|d| std::path::Path::new(&d).join("crystal").join(layer))
-        else {
-            return;
-        };
-        let Ok(entries) = std::fs::read_dir(&dir) else { return };
+        let root = std::env::var_os("GBX_TEST_DATA").expect("GBX_TEST_DATA");
+        let dir = std::path::Path::new(&root).join("crystal").join(layer);
+        let entries = std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
         let mut checked = 0;
-        for entry in entries.flatten() {
-            let path = entry.path();
+        for entry in entries {
+            let path = entry.unwrap().path();
+            if !path.is_dir() {
+                continue;
+            }
             let params = std::fs::read_to_string(path.join("params.txt")).unwrap();
             let lines: Vec<&str> = params.lines().collect();
             let bytes = std::fs::read(path.join("geometry.bin")).unwrap();
@@ -815,6 +815,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires recorded layers under GBX_TEST_DATA/crystal"]
     fn chaos_matches_the_recorded_layers() {
         matches_recorded("chaos", &|c, layers, refs, head| {
             let chaos = crate::crystal_modifiers::Chaos {
@@ -827,6 +828,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires recorded layers under GBX_TEST_DATA/crystal"]
     fn mirror_matches_the_recorded_layers() {
         matches_recorded("mirror", &|c, layers, refs, head| {
             let mirror = crate::crystal_modifiers::Mirror {
@@ -839,6 +841,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires recorded layers under GBX_TEST_DATA/crystal"]
     fn smooth_subdivision_matches_the_recorded_layers() {
         matches_recorded("smooth", &|c, layers, refs, head| {
             crate::crystal_subdivision::smooth(c, layers, refs, head[0].parse().unwrap());
@@ -846,6 +849,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires recorded layers under GBX_TEST_DATA/crystal"]
     fn subdivision_matches_the_recorded_layers() {
         matches_recorded("subdivide", &|c, layers, refs, _| {
             crate::crystal_subdivision::subdivide(c, layers, refs);

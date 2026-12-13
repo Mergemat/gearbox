@@ -1,8 +1,9 @@
 use gearbox_packs::{blockinfo, zones::Zones};
 
 #[test]
+#[ignore = "requires a local Trackmania installation"]
 fn ghost_terrain_keeps_a_hill_under_a_flat_zone() {
-    let Some(game) = gearbox_packs::install::Game::locate(None).ok() else { return };
+    let game = gearbox_packs::install::Game::locate(None).unwrap();
     let packs = game.open().unwrap();
     let zones = Zones::load(&packs).unwrap();
     let path =

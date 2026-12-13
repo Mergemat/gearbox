@@ -1,5 +1,5 @@
-use crate::statics::items::ItemSpec;
-use crate::statics::model::{BlockKey, ModelSource, PartLocation};
+use crate::statics::items::{ItemSpec, Kind};
+use crate::statics::model::{BlockKey, PartLocation};
 use crate::statics::packs::PackSource;
 use crate::statics::place::{self, Iso};
 
@@ -26,7 +26,7 @@ fn block(block_entry: &(String, u8, [i32; 3], u32)) -> gearbox_gbx::map::Block {
     }
 }
 
-pub fn items(map: &gearbox_gbx::Map, src: &mut PackSource<'_>) -> Result<Vec<Vec<ItemSpec>>, String> {
+pub fn items(map: &gearbox_gbx::Map, src: &mut PackSource<'_>) -> Result<Vec<ItemSpec>, String> {
     let name = map.decoration.as_deref().ok_or("map without a decoration")?;
     let decoration = super::packs::decoration(src.assets, map)
         .ok_or_else(|| format!("unknown decoration {name}"))?
@@ -47,10 +47,9 @@ pub fn items(map: &gearbox_gbx::Map, src: &mut PackSource<'_>) -> Result<Vec<Vec
     for block_entry in &decoration.blocks {
         let block_entry = block(block_entry);
         let key = BlockKey::of(&block_entry);
-        let model = src.block_model(&key).ok_or_else(|| {
-            format!("decoration block {}: {:?}", block_entry.name, src.problems.get(&block_entry.name),)
-        })?;
-        let geometry = src.block_geometry(&key).ok_or("decoration block without metadata")?;
+        let model =
+            src.block_model(&key).map_err(|e| format!("decoration block {}: {e}", block_entry.name))?;
+        let geometry = &model.geometry;
         let iso: Iso = place::grid_iso_in(
             DECO_CELL,
             Some(location),
@@ -59,26 +58,23 @@ pub fn items(map: &gearbox_gbx::Map, src: &mut PackSource<'_>) -> Result<Vec<Vec
             geometry.size,
             geometry.offset,
         );
-        out.push(
-            model
-                .parts
-                .iter()
-                .map(|p| ItemSpec {
-                    entity: p.entity,
-                    shape: p.shape,
-                    transform: gearbox_engine::Iso::from_array(
-                        place::transform(match p.location {
-                            PartLocation::Local(local) => place::compose(iso, local),
-                            PartLocation::Block => iso,
-                            PartLocation::World(pose) => pose,
-                        })
-                        .map(f32::from_bits),
-                    ),
-                    layer: p.layer,
-                    flags: 0,
-                })
-                .collect(),
-        );
+        out.extend(model.parts.iter().map(|p| {
+            ItemSpec {
+                kind: match p.kind {
+                    Kind::Waypoint(_) => Kind::DecorationWaypoint,
+                    kind => kind,
+                },
+                shape: p.shape,
+                transform: gearbox_engine::Iso::from_array(
+                    place::transform(match p.location {
+                        PartLocation::Local(local) => place::compose(iso, local),
+                        PartLocation::Block => iso,
+                        PartLocation::World(pose) => pose,
+                    })
+                    .map(f32::from_bits),
+                ),
+            }
+        }));
     }
     Ok(out)
 }

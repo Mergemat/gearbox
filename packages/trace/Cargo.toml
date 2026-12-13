@@ -12,8 +12,10 @@ description = "Golden traces: the per-tick state an engine must reproduce bit fo
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
+tempfile = "3"
 zstd = "0.14"
-gearbox-engine = { path = "../engine" }
+gearbox-engine = { path = "../engine", features = ["serde"] }
+gearbox-run = { path = "../run" }
 gearbox-world = { path = "../world" }
 
 [lints]

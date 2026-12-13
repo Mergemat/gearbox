@@ -1,6 +1,6 @@
 use crate::app::{Editor, Sel};
 use crate::doc::{self, GoalKind, Id, Setup};
-use crate::optimize::ObjKind;
+use crate::optimize::{ObjKind, SearchJob};
 
 const TRY_TICKS: usize = 100;
 const TRY_SECONDS: f32 = 20.0;
@@ -42,6 +42,10 @@ impl Editor {
                 Some((s.id, k, k + s.controls.len(), s.name.clone()))
             })
             .collect()
+    }
+
+    pub fn route_title(&self) -> String {
+        format!("{} \u{2192} {}", self.route_from_name(), self.route_to_name())
     }
 
     pub fn route_ticks(&self) -> Option<(usize, usize)> {
@@ -178,7 +182,7 @@ impl Editor {
         }
         (s.by_time, s.seconds) = (true, TRY_SECONDS);
         self.layout.right_tab = 1;
-        self.job = "Try from here".into();
+        self.job = SearchJob::TryHere;
         self.info("try", format!("trying from {} s", crate::fmt::fmt_ms(self.race_ms0 + 10 * k as i32)));
         self.start_search();
     }
@@ -189,7 +193,7 @@ impl Editor {
         let need = tick + s.controls.len() + 100;
         self.edit("try setup", None, |d| {
             d.remember("trying a setup");
-            d.len = d.len.max(need);
+            d.set_len(d.len.max(need));
             d.start = Some(doc::StartState { tick, ..s.start.clone() });
         });
         self.set_ticks(
@@ -234,7 +238,7 @@ impl Editor {
         self.spec.goals = vec![goal];
         self.spec.from = self.cursor;
         self.info("lab", format!("reaching {name} from tick {}", self.cursor));
-        self.job = format!("Reach {name}");
+        self.job = SearchJob::Reach(name);
         self.start_search();
     }
 
@@ -254,7 +258,7 @@ impl Editor {
         let need = tick + s.controls.len() + 100;
         self.edit("join setup", None, |d| {
             d.remember("joining a setup");
-            d.len = d.len.max(need);
+            d.set_len(d.len.max(need));
         });
         self.set_ticks(
             "join setup",
@@ -272,7 +276,7 @@ impl Editor {
         self.spec.goals = vec![goal];
         self.spec.from = tick;
         self.info("lab", format!("joined {} at tick {tick}; re-tuning its inputs towards {end}", s.name));
-        self.job = format!("Join {}", s.name);
+        self.job = SearchJob::Join(s.name);
         self.start_search();
     }
 
@@ -372,7 +376,7 @@ impl Editor {
         (self.spec.by_time, self.spec.seconds) = (true, r.seconds);
         let to = stops[last].name.clone();
         self.info("route", format!("route to {to}: {} stops", self.spec.goals.len()));
-        self.job = format!("Route {}", crate::ui::route::route_title(self));
+        self.job = SearchJob::Route(self.route_title());
         self.start_search();
     }
 }
@@ -387,7 +391,7 @@ impl Editor {
             .max(10);
         let end = start.tick + ahead;
         if self.doc.len < end + 100 {
-            self.edit("search from the car: extend run", None, |d| d.len = end + 100);
+            self.edit("search from the car: extend run", None, |d| d.set_len(end + 100));
         }
         self.spec.from = start.tick;
         if self.spec.kind.fixed_time() {

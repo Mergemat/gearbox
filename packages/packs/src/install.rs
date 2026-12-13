@@ -128,9 +128,15 @@ pub fn write_config(file: &Path, packs: &Path) -> Result<()> {
     let dir = file.parent().context("configuration file has no folder")?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let text = serde_json::to_string_pretty(&Config { game: packs.to_path_buf() })? + "\n";
-    let partial = file.with_extension(format!("{}.tmp", std::process::id()));
-    std::fs::write(&partial, text).with_context(|| format!("writing {}", partial.display()))?;
-    std::fs::rename(&partial, file).with_context(|| format!("writing {}", file.display()))?;
+    publish(file, text.as_bytes()).with_context(|| format!("writing {}", file.display()))
+}
+
+pub(crate) fn publish(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = file.parent().unwrap_or(Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(bytes)?;
+    tmp.persist(file)?;
     Ok(())
 }
 
@@ -279,64 +285,50 @@ pub fn packs_dir(path: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
-    struct Temp(PathBuf);
-
-    impl Temp {
-        fn new(name: &str) -> Temp {
-            let dir = std::env::temp_dir().join(format!("gearbox-install-{name}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            Temp(dir)
-        }
-
-        fn file(&self, rel: &str, text: &str) -> PathBuf {
-            let p = self.0.join(rel);
-            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(&p, text).unwrap();
-            p
-        }
-    }
-
-    impl Drop for Temp {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
+    fn fixture(root: &Path, rel: &str, text: &str) {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
     }
 
     #[test]
     fn mac_finds_games_in_crossover_and_whisky_bottles() {
-        let home = Temp::new("mac");
+        let home = tempfile::tempdir().unwrap();
         let crossover = "Library/Application Support/CrossOver/Bottles/Trackmania/drive_c";
         let whisky = "Library/Containers/com.isaacmarovitz.Whisky/Bottles/5D9A/drive_c";
         let other = "Library/Application Support/Sikarugir/Wrapper/drive_c";
         for drive in [crossover, whisky, other] {
-            std::fs::create_dir_all(home.0.join(drive)).unwrap();
+            std::fs::create_dir_all(home.path().join(drive)).unwrap();
         }
-        let found = candidates(Os::Mac, &home.0, &[]);
+        let found = candidates(Os::Mac, home.path(), &[]);
         for want in [
-            home.0.join(crossover).join("Program Files (x86)/Ubisoft/Ubisoft Game Launcher/games/Trackmania"),
-            home.0.join(whisky).join("Program Files/Epic Games/TrackmaniaNext"),
-            home.0.join(other).join("Program Files (x86)/Steam/steamapps/common/Trackmania"),
+            home.path()
+                .join(crossover)
+                .join("Program Files (x86)/Ubisoft/Ubisoft Game Launcher/games/Trackmania"),
+            home.path().join(whisky).join("Program Files/Epic Games/TrackmaniaNext"),
+            home.path().join(other).join("Program Files (x86)/Steam/steamapps/common/Trackmania"),
         ] {
             assert!(found.contains(&want), "{} not in {found:#?}", want.display());
         }
-        assert!(found.iter().all(|p| p.starts_with(&home.0)));
+        assert!(found.iter().all(|p| p.starts_with(home.path())));
     }
 
     #[test]
     fn linux_follows_steam_library_folders_and_wine_prefixes() {
-        let home = Temp::new("linux");
-        home.file(
+        let home = tempfile::tempdir().unwrap();
+        fixture(
+            home.path(),
             ".local/share/Steam/steamapps/libraryfolders.vdf",
             "\"libraryfolders\"\n{\n\t\"1\"\n\t{\n\t\t\"path\"\t\t\"/mnt/games/SteamLibrary\"\n\t}\n}\n",
         );
-        std::fs::create_dir_all(home.0.join("Games/trackmania/drive_c")).unwrap();
-        let found = candidates(Os::Linux, &home.0, &[]);
+        std::fs::create_dir_all(home.path().join("Games/trackmania/drive_c")).unwrap();
+        let found = candidates(Os::Linux, home.path(), &[]);
         for want in [
             PathBuf::from("/mnt/games/SteamLibrary/steamapps/common/Trackmania"),
-            home.0.join(".local/share/Steam/steamapps/common/Trackmania"),
-            home.0.join(".wine/drive_c/Program Files (x86)/Ubisoft/Ubisoft Game Launcher/games/Trackmania"),
-            home.0.join("Games/trackmania/drive_c/Program Files/Epic Games/TrackmaniaNext"),
+            home.path().join(".local/share/Steam/steamapps/common/Trackmania"),
+            home.path()
+                .join(".wine/drive_c/Program Files (x86)/Ubisoft/Ubisoft Game Launcher/games/Trackmania"),
+            home.path().join("Games/trackmania/drive_c/Program Files/Epic Games/TrackmaniaNext"),
         ] {
             assert!(found.contains(&want), "{} not in {found:#?}", want.display());
         }
@@ -344,20 +336,23 @@ mod tests {
 
     #[test]
     fn windows_reads_epic_manifests_and_steam_libraries() {
-        let drive = Temp::new("windows");
-        drive.file(
+        let drive = tempfile::tempdir().unwrap();
+        fixture(
+            drive.path(),
             "ProgramData/Epic/EpicGamesLauncher/Data/Manifests/A1.item",
             r#"{"DisplayName": "Trackmania", "InstallLocation": "D:\\Epic\\TrackmaniaNext"}"#,
         );
-        drive.file(
+        fixture(
+            drive.path(),
             "ProgramData/Epic/EpicGamesLauncher/Data/Manifests/B2.item",
             r#"{"DisplayName": "Other", "InstallLocation": "D:\\Epic\\Other"}"#,
         );
-        drive.file(
+        fixture(
+            drive.path(),
             "Program Files (x86)/Steam/steamapps/libraryfolders.vdf",
             "\t\t\"path\"\t\t\"E:\\\\SteamLibrary\"\n",
         );
-        let found = candidates(Os::Windows, Path::new("/nowhere"), std::slice::from_ref(&drive.0));
+        let found = candidates(Os::Windows, Path::new("/nowhere"), &[drive.path().to_owned()]);
         assert!(found.contains(&PathBuf::from("D:\\Epic\\TrackmaniaNext")), "{found:#?}");
         assert!(!found.contains(&PathBuf::from("D:\\Epic\\Other")));
         assert!(
@@ -365,36 +360,47 @@ mod tests {
                 .contains(&Path::new("E:\\SteamLibrary").join("steamapps").join("common").join("Trackmania")),
             "{found:#?}"
         );
-        assert!(
-            found.contains(
-                &drive.0.join("Program Files (x86)/Ubisoft/Ubisoft Game Launcher/games/Trackmania")
-            )
-        );
+        assert!(found.contains(
+            &drive.path().join("Program Files (x86)/Ubisoft/Ubisoft Game Launcher/games/Trackmania")
+        ));
     }
 
     #[test]
     fn the_game_folder_and_its_packs_folder_both_resolve_to_the_packs() {
-        let game = Temp::new("packs");
-        assert_eq!(packs_dir(&game.0), None);
-        game.file("packs/STADIUM.PAK", "");
-        let packs = game.0.join("packs");
-        assert_eq!(packs_dir(&game.0), Some(packs.clone()));
+        let game = tempfile::tempdir().unwrap();
+        assert_eq!(packs_dir(game.path()), None);
+        fixture(game.path(), "packs/STADIUM.PAK", "");
+        let packs = game.path().join("packs");
+        assert_eq!(packs_dir(game.path()), Some(packs.clone()));
         assert_eq!(packs_dir(&packs), Some(packs));
     }
 
     #[test]
+    fn missing_pack_entries_are_errors_before_decoding() {
+        let game = tempfile::tempdir().unwrap();
+        let path = game.path().join("Empty.pak");
+        let mut header = [0u8; 256];
+        header[..8].copy_from_slice(b"NadeoPak");
+        header[8..12].copy_from_slice(&18u32.to_le_bytes());
+        std::fs::write(&path, header).unwrap();
+        let pak = Pak::open(&path, None).unwrap();
+        assert!(crate::pak::FileDecoder::new(&pak, 0).is_err());
+        assert!(crate::unpack::unpack(&pak, usize::MAX).is_err());
+    }
+
+    #[test]
     fn a_pack_that_does_not_open_with_the_stadium_key_is_rejected() {
-        let game = Temp::new("invalid");
-        game.file("Packs/Stadium.pak", &"x".repeat(0x5000));
-        assert!(Game::at(&game.0, Origin::Given).is_err());
-        let missing = Game::at(&game.0.join("Packs/nothing"), Origin::Given).unwrap_err().to_string();
+        let game = tempfile::tempdir().unwrap();
+        fixture(game.path(), "Packs/Stadium.pak", &"x".repeat(0x5000));
+        assert!(Game::at(game.path(), Origin::Given).is_err());
+        let missing = Game::at(&game.path().join("Packs/nothing"), Origin::Given).unwrap_err().to_string();
         assert!(missing.contains("no Stadium.pak"), "{missing}");
     }
 
     #[test]
     fn the_saved_game_round_trips_and_a_missing_config_is_none() {
-        let dir = Temp::new("config");
-        let file = dir.0.join("gearbox/config.json");
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("gearbox/config.json");
         assert_eq!(read_config(&file).unwrap(), None);
         write_config(&file, Path::new("/games/Trackmania/Packs")).unwrap();
         assert_eq!(read_config(&file).unwrap(), Some(PathBuf::from("/games/Trackmania/Packs")));

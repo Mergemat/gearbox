@@ -60,9 +60,7 @@ impl Goal {
     pub fn gap(&self, body: Body) -> f64 {
         let p = body.position();
         match self {
-            Self::Point { point, radius } => {
-                (crate::target::distance(p, *point) - f64::from(*radius)).max(0.0)
-            }
+            Self::Point { point, radius } => (crate::body::distance(p, *point) - f64::from(*radius)).max(0.0),
             Self::Box { trigger } => trigger.car_distance(body),
             Self::Pose { target } => (0..3)
                 .map(|k| {
@@ -82,14 +80,14 @@ impl Goal {
         let now = n.race_ms();
         match self {
             Self::Point { point, radius } => {
-                (crate::target::distance(body.position(), *point) <= f64::from(*radius)).then_some(now)
+                (crate::body::distance(body.position(), *point) <= f64::from(*radius)).then_some(now)
             }
             Self::Pose { target } => target.contains(crate::pose::Pose::from_body(body)).then_some(now),
             Self::Box { trigger } => (trigger.touches_car(body)
                 || previous.is_some_and(|a| trigger.segment_hits(a, body.position())))
             .then_some(now),
             Self::Gate { ordinal, gate, also } => {
-                let t = n.race()?.checkpoints.get(ordinal - 1).copied()? as i32;
+                let t = n.race()?.checkpoints.get(ordinal.checked_sub(1)?).copied()? as i32;
                 // Only the tick that crossed it: the car's state then is what conditions judge.
                 let fresh = t > now - 10;
                 let through =
@@ -118,6 +116,16 @@ const GAIN_MS2: f64 = 5.0;
 const TURN_DEG_S: f64 = 90.0;
 
 impl Conditions {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(self.min_speed.is_none_or(|v| v.is_finite() && v >= 0.0), "invalid minimum speed");
+        for (name, range) in [("pitch", self.pitch), ("slide", self.slide)] {
+            if let Some([lo, hi]) = range {
+                ensure!(lo.is_finite() && hi.is_finite() && lo <= hi, "invalid {name} range");
+            }
+        }
+        Ok(())
+    }
+
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }

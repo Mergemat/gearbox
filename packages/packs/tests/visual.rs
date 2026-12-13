@@ -3,14 +3,12 @@ use gearbox_packs::{
     visual::{VisualCache, bounds, point},
 };
 
-fn assets() -> Option<(Assets, VisualCache)> {
-    let set = gearbox_packs::install::Game::locate(None).ok()?.open().unwrap();
-    let assets = Assets::from_catalog(gearbox_packs::catalog::cached(&set).unwrap());
-    Some((assets, VisualCache::new(set)))
-}
 #[test]
+#[ignore = "requires a local Trackmania installation"]
 fn road_visual_and_collision_occupy_the_same_block() {
-    let Some((assets, mut cache)) = assets() else { return };
+    let set = gearbox_packs::install::Game::locate(None).unwrap().open().unwrap();
+    let assets = Assets::from_catalog(gearbox_packs::catalog::cached(&set).unwrap());
+    let mut cache = VisualCache::new(set);
     let parts = cache.model("Stadium/Media/Prefab/RoadTech/Straight_Air.Prefab.Gbx", 0).unwrap();
     assert!(!parts.is_empty());
     let visual = bounds(
@@ -47,8 +45,9 @@ fn road_visual_and_collision_occupy_the_same_block() {
     assert!(!cache.textures.is_empty());
 }
 #[test]
+#[ignore = "requires a local Trackmania installation"]
 fn four_cars_have_textures_and_independently_movable_wheels() {
-    let Some((_, mut cache)) = assets() else { return };
+    let mut cache = VisualCache::new(gearbox_packs::install::Game::locate(None).unwrap().open().unwrap());
     for kind in Car::ALL {
         let car = cache.car(kind).unwrap();
         let mesh_count = cache.meshes.len();

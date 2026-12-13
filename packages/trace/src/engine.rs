@@ -39,18 +39,19 @@ pub enum Outcome {
     Diff { tick: usize, race_ms: i32, diff: FieldDiff },
 }
 
-pub fn check(engine: &mut dyn Engine, trace: &Trace) -> Outcome {
+pub fn check(engine: &mut dyn Engine, trace: &Trace) -> Result<Outcome, Error> {
+    trace.case.validate_state_count(trace.states.len())?;
     let mut tick = 0;
     loop {
         let want = &trace.states[tick];
         if let Some(diff) = first_diff(want, &engine.state()) {
-            return Outcome::Diff { tick, race_ms: want.race_ms, diff };
+            return Ok(Outcome::Diff { tick, race_ms: want.race_ms, diff });
         }
         let Some(c) = trace.case.steps.get(tick) else { break };
         engine.step(*c);
         tick += 1;
     }
-    Outcome::Exact { states: trace.states.len() }
+    Ok(Outcome::Exact { states: trace.states.len() })
 }
 
 pub struct Perturbed {
@@ -78,24 +79,28 @@ impl Engine for Perturbed {
 
 pub fn find_map(trace: &Trace, dir: &Path, search: &[PathBuf]) -> Option<PathBuf> {
     let m = &trace.case.map;
-    let mut candidates = vec![PathBuf::from(&m.path)];
-    for d in std::iter::once(&dir.join("maps")).chain(search) {
-        candidates.push(d.join(&m.file));
-        if let (Some(id), Ok(rd)) = (m.tmx, std::fs::read_dir(d)) {
-            let prefix = format!("{id}_");
-            let mut found: Vec<PathBuf> = rd
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&prefix)))
-                .collect();
-            found.sort();
-            candidates.extend(found);
+    let matches = |path: &Path| {
+        std::fs::metadata(path).is_ok_and(|md| md.is_file() && md.len() == m.len)
+            && std::fs::read(path).is_ok_and(|b| crate::file::fnv64(&b) == m.hash)
+    };
+    let recorded = Path::new(&m.path);
+    if matches(recorded) {
+        return Some(recorded.to_owned());
+    }
+    let local = dir.join("maps");
+    let directories = std::iter::once(&local).chain(search);
+    if let Some(path) = directories.clone().map(|d| d.join(&m.file)).find(|p| matches(p)) {
+        return Some(path);
+    }
+    for directory in directories {
+        let Ok(entries) = std::fs::read_dir(directory) else { continue };
+        let mut candidates: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        candidates.sort();
+        if let Some(path) = candidates.into_iter().find(|p| matches(p)) {
+            return Some(path);
         }
     }
-    candidates.into_iter().find(|p| {
-        std::fs::metadata(p).is_ok_and(|md| md.len() == m.len)
-            && std::fs::read(p).is_ok_and(|b| crate::file::fnv64(&b) == m.hash)
-    })
+    None
 }
 
 #[cfg(test)]
@@ -137,21 +142,55 @@ mod tests {
     }
 
     #[test]
+    fn renamed_maps_are_resolved_by_content_without_a_tmx_id() {
+        let mut t = trace();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/golden");
+        let path = root.join("maps/pf-353727.Map.Gbx");
+        let bytes = std::fs::read(&path).unwrap();
+        t.case.map.file = "old-name.Map.Gbx".into();
+        t.case.map.len = bytes.len() as u64;
+        t.case.map.hash = crate::file::fnv64(&bytes);
+        assert_eq!(find_map(&t, &root, &[]), Some(path));
+        t.case.map.hash ^= 1;
+        assert_eq!(find_map(&t, &root, &[]), None);
+    }
+
+    #[test]
+    fn map_search_accepts_extensionless_tmx_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("123_map");
+        let bytes = b"map";
+        std::fs::write(&path, bytes).unwrap();
+        let mut t = trace();
+        t.case.map.tmx = Some(123);
+        t.case.map.len = bytes.len() as u64;
+        t.case.map.hash = crate::file::fnv64(bytes);
+        assert_eq!(find_map(&t, dir.path(), &[dir.path().to_owned()]), Some(path));
+    }
+
+    #[test]
+    fn incomplete_in_memory_traces_are_rejected_before_playback() {
+        let mut t = trace();
+        t.states.clear();
+        assert!(check(&mut Toy(TickState::default()), &t).is_err());
+    }
+
+    #[test]
     fn check_passes_the_same_engine_and_names_the_first_perturbed_word() {
         let t = trace();
         assert_eq!(t.states.len(), 7);
         let fresh = || Box::new(Toy(TickState { race_ms: -20, ..TickState::default() }));
-        assert_eq!(check(&mut *fresh(), &t), Outcome::Exact { states: 7 });
+        assert_eq!(check(&mut *fresh(), &t).unwrap(), Outcome::Exact { states: 7 });
         let names = TickState::names();
         let word = names.iter().position(|(n, _)| n.to_string() == "wheels[1].steer").unwrap();
         let mut p = Perturbed { inner: fresh(), tick: 0, at: 4, word };
-        match check(&mut p, &t) {
+        match check(&mut p, &t).unwrap() {
             Outcome::Diff { tick: 4, race_ms: 20, diff } => assert_eq!(diff.field, "wheels[1].steer"),
             other => panic!("{other:?}"),
         }
         let mut other = t.clone();
         other.case.steps[2].steer = 0.0;
-        match check(&mut *fresh(), &other) {
+        match check(&mut *fresh(), &other).unwrap() {
             Outcome::Diff { tick, diff, .. } => {
                 assert_eq!((tick, diff.field.as_str()), (3, "body.position.x"))
             }

@@ -1,44 +1,17 @@
+mod classes;
+
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 use anyhow::{Context, Result};
 
-use crate::classes::CLASSES;
 use crate::pak::{FileDecoder, Pak};
 use gearbox_gbx::classid;
 
-struct Registry {
-    ids: HashSet<u32>,
-    parent: std::collections::HashMap<u32, u32>,
-}
-
-fn registry() -> &'static Registry {
-    static R: OnceLock<Registry> = OnceLock::new();
-    R.get_or_init(|| {
-        let mut ids: HashSet<u32> = CLASSES.iter().map(|c| c.0).collect();
-        let parent = CLASSES.iter().copied().collect();
-        for id in legacy_ids() {
-            ids.insert(id);
-        }
-        Registry { ids, parent }
-    })
-}
-
-fn legacy_ids() -> Vec<u32> {
-    let mut v = Vec::new();
-    for engine in 0u32..0x40 {
-        for class in 0u32..0x400 {
-            let id = engine << 24 | class << 12;
-            if classid::remap_class_id(id) != id {
-                v.push(id);
-            }
-        }
-    }
-    v
-}
+static PARENTS: LazyLock<HashMap<u32, u32>> = LazyLock::new(|| classes::CLASSES.iter().copied().collect());
 
 pub fn is_class(id: u32) -> bool {
-    id & 0xfff == 0 && registry().ids.contains(&id)
+    id & 0xfff == 0 && (PARENTS.contains_key(&id) || classid::remap_class_id(id) != id)
 }
 
 pub fn is_node_class(id: u32) -> bool {
@@ -52,7 +25,7 @@ fn dummy_id(id: u32) -> u32 {
         0x090bf000 => 0x0804b000,
         0x0917e000 | 0x09184000 => 0x05010000,
         0x09185000 => 0x05002000,
-        _ => match classid::archive_class_id(registry().parent[&id]) {
+        _ => match classid::archive_class_id(PARENTS[&id]) {
             0x07031000 => 0x07001000,
             parent => parent,
         },
@@ -103,7 +76,7 @@ pub fn parse_head(buf: &[u8]) -> Option<Result<GbxHead>> {
     if version != 6 {
         return Some(Err(anyhow::anyhow!("GBX version {version}")));
     }
-    let fmt = t!(r.bytes(4)).to_vec();
+    let fmt = t!(r.bytes(4));
     let class_id = t!(r.u32());
     let user = t!(r.u32()) as usize;
     t!(r.skip(user));
@@ -150,7 +123,11 @@ pub fn parse_head(buf: &[u8]) -> Option<Result<GbxHead>> {
             t!(r.u32());
             if flags & 4 == 0 {
                 let folder = t!(r.u32()) as usize;
-                let dir = folder.checked_sub(1).and_then(|i| folders.get(i)).cloned().unwrap_or_default();
+                let dir = match folder {
+                    0 => "",
+                    i if i <= folders.len() => &folders[i - 1],
+                    _ => return Some(Err(anyhow::anyhow!("GBX folder index {folder} out of range"))),
+                };
                 if let Some(n) = name {
                     ref_files.insert(index, format!("{dir}{n}"));
                 }
@@ -375,20 +352,29 @@ impl NodeScanner {
         while let Some(i) = self.pending.iter().position(|e| e.end <= out.len() && e.end <= self.pos + 8) {
             ev.push(self.pending.remove(i));
         }
+        for event in &ev {
+            if event.raw.is_none() {
+                anyhow::ensure!(
+                    PARENTS.contains_key(&classid::remap_class_id(event.class_id)),
+                    "unsupported node class {:#010x} at {}",
+                    event.class_id,
+                    event.end
+                );
+            }
+        }
         Ok(ev)
     }
 }
 
 pub fn unpack(pak: &Pak, i: usize) -> Result<Vec<u8>> {
-    let f = &pak.files[i];
     let mut d = FileDecoder::new(pak, i)?;
-    if !d.is_encrypted() || f.dont_use_dummy_write() {
+    if !d.is_encrypted() || d.entry.dont_use_dummy_write() {
         while !d.done() {
             d.pull(1 << 20)?;
         }
         return Ok(d.output().to_vec());
     }
-    let compressed = f.is_compressed();
+    let compressed = d.entry.is_compressed();
     let mut s = NodeScanner::new();
     while !d.done() {
         let n = if compressed { 0 } else { 256 - d.delivered() % 256 };

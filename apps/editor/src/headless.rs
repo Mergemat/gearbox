@@ -1,24 +1,16 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::engine::frame::Frame;
-use crate::engine::input::InputFile;
-use crate::engine::session::{Command, Engine, Event, InputSel, Shared, Source};
+use crate::engine::session::{Command, Engine, InputSel, Opened, Shared};
 use crate::{background, doc, optimize, project};
+use gearbox_run::Run as InputFile;
 
 const TICKS: usize = 500;
 const WAIT: Duration = Duration::from_secs(300);
 const SCRUB_TICK: usize = 237;
 const EDIT_TICK: usize = 257;
-
-struct ProjectDir(PathBuf);
-
-impl Drop for ProjectDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 fn wait_for(engine: &Engine, wake: &mpsc::Receiver<()>, ready: impl Fn(&Shared) -> bool) {
     let deadline = Instant::now() + WAIT;
@@ -68,11 +60,9 @@ fn check_frames(frames: &[Frame], origin: &gearbox_engine::Savestate, inputs: &I
 }
 
 #[test]
+#[ignore = "requires a local Trackmania installation and a full editor session"]
 fn project_session_scrub_record_and_search_match_golden_typed_engine() {
-    let Ok(game) = gearbox_packs::install::Game::locate(None) else {
-        eprintln!("skipped headless check: {}", gearbox_packs::install::NOT_FOUND);
-        return;
-    };
+    let game = gearbox_packs::install::Game::locate(None).expect("the editor smoke test needs Trackmania");
     let factory = gearbox_trace::typed::TypedFactory::new(game.packs.clone());
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let map = root.join("tests/golden/maps/pf-364816.Map.Gbx").canonicalize().unwrap();
@@ -83,16 +73,10 @@ fn project_session_scrub_record_and_search_match_golden_typed_engine() {
         actions: Vec::new(),
         t0: trace.case.start_ms,
         seed: trace.case.seed,
-        controls: trace
-            .case
-            .steps
-            .iter()
-            .map(|c| gearbox_engine::Controls { gas: c.gas, brake: c.brake, steer: c.steer })
-            .collect(),
+        controls: trace.case.steps.clone(),
     };
-    let temp =
-        ProjectDir(std::env::temp_dir().join(format!("gearbox-editor-headless-{}", std::process::id())));
-    let home = temp.0.join("editor");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("editor");
     let path = project::new_path(&home, "Typed session");
     let document = doc::Doc::new(inputs, TICKS, doc::Origin::Blank);
     let spec = optimize::Spec {
@@ -118,20 +102,16 @@ fn project_session_scrub_record_and_search_match_golden_typed_engine() {
     let loaded = project::load(&path, &home).unwrap();
     let mut inputs = loaded.doc.inputs.as_ref().clone();
     let (tx, wake) = mpsc::channel();
-    let engine = Engine::spawn(
+    let mut engine = Engine::spawn(
         game.packs.clone(),
         Arc::new(move || {
             let _ = tx.send(());
         }),
+        loaded.map.clone(),
+        InputSel::Memory(inputs.clone(), loaded.name),
+        Some(loaded.doc.len),
     );
-    engine.send(Command::Open {
-        source: Source(loaded.map.clone()),
-        inputs: InputSel::Memory(inputs.clone(), loaded.name),
-        len: Some(loaded.doc.len),
-    });
-    let Event::Opened { origin, world, world_error, .. } = engine.events.recv_timeout(WAIT).unwrap() else {
-        panic!("editor failed to open project map")
-    };
+    let Opened { origin, world, world_error, .. } = engine.events.recv_timeout(WAIT).unwrap().unwrap();
     assert!(world_error.is_none(), "{world_error:?}");
     assert!(!world.tris.is_empty());
     let golden = factory.session(&map, inputs.t0, inputs.seed, None).unwrap().save();
@@ -144,6 +124,15 @@ fn project_session_scrub_record_and_search_match_golden_typed_engine() {
             compare(frame, expected);
         }
     }
+    let generation = engine.shared.lock().unwrap().generation;
+    engine.send(Command::Simulate {
+        inputs: Arc::new(inputs.clone()),
+        from_tick: TICKS,
+        len: TICKS,
+        hold: None,
+    });
+    wait_for(&engine, &wake, |s| s.applied_edit == engine.submitted_edit);
+    assert_eq!(engine.shared.lock().unwrap().generation, generation);
     engine.send(Command::Probe { tick: SCRUB_TICK, branches: true });
     wait_for(&engine, &wake, |s| s.probe.is_some());
     {
@@ -162,12 +151,12 @@ fn project_session_scrub_record_and_search_match_golden_typed_engine() {
             }
         }
     }
-    let mut recorder = crate::engine::record::Recorder::new(EDIT_TICK);
+    let mut recorder = crate::timeline::record::Recorder::new(EDIT_TICK);
     recorder.write(
         &mut inputs,
         trace.case.start_ms,
         EDIT_TICK + 20,
-        crate::engine::record::Keys { brake: true, right: true, ..Default::default() },
+        crate::timeline::record::Keys { brake: true, right: true, ..Default::default() },
     );
     engine.send(Command::Simulate {
         inputs: Arc::new(inputs.clone()),
@@ -176,7 +165,7 @@ fn project_session_scrub_record_and_search_match_golden_typed_engine() {
         hold: None,
     });
     wait_for(&engine, &wake, |s| {
-        s.frames.len() == TICKS + 1 && s.generation > 3 && s.frames[EDIT_TICK + 1].controls.brake == 1.0
+        s.frames.len() == TICKS + 1 && s.frames[EDIT_TICK + 1].controls.brake == 1.0
     });
     check_frames(&engine.shared.lock().unwrap().frames, &golden, &inputs);
     inputs.seed = Some(inputs.seed.unwrap_or(0) ^ 12345);
@@ -216,7 +205,7 @@ fn project_session_scrub_record_and_search_match_golden_typed_engine() {
             origin: origin.clone(),
             inputs: inputs.clone(),
             race_ms0: trace.case.start_ms,
-            spec: loaded.search.unwrap(),
+            spec: loaded.search,
             target: gearbox_search::target::Target::Moment {
                 at_ms: trace.case.start_ms + 3000,
                 aim: gearbox_search::aim::Aim {
@@ -247,7 +236,7 @@ fn project_session_scrub_record_and_search_match_golden_typed_engine() {
             .expect("editor search timed out");
     }
     let live = search.live.lock().unwrap();
-    assert!(live.error.is_none(), "{:?}", live.error);
+    assert!(live.error().is_none(), "{:?}", live.error());
     assert!(live.attempts >= 16);
     assert!(!live.candidates.is_empty(), "search returned no candidates");
     for candidate in &live.candidates {

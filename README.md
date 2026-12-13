@@ -78,6 +78,8 @@ cargo run --release -p gearbox-editor -- bundle --install # install Gearbox.app 
 | `gearbox-world` | builds a session from a map and the game's packs |
 | `gearbox-gbx` | maps, replays, ghosts and their inputs |
 | `gearbox-packs` | the game's packs: blocks, items, materials, cars |
+| `gearbox-run` | input timelines and playback of replays and ghosts |
+| `gearbox-net` | driving network inference and observations |
 | `gearbox-search` | the editor's optimizer and setup sweeps |
 | `gearbox-trace` | reference traces and the per-tick comparison |
 | `gearbox-cli` | the `gearbox` command |

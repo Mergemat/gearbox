@@ -1,6 +1,7 @@
+use crate::engine::session::MAX_TICKS;
 use gearbox_engine::Controls;
 
-use crate::engine::input::InputFile;
+use gearbox_run::Run as InputFile;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Keys {
@@ -12,6 +13,16 @@ pub struct Keys {
 }
 
 impl Keys {
+    pub fn set(&mut self, key: &str, pressed: bool) {
+        match key {
+            "up" | "w" => self.gas = pressed,
+            "down" | "s" => self.brake = pressed,
+            "left" | "a" => self.left = pressed,
+            "right" | "d" => self.right = pressed,
+            _ => {}
+        }
+    }
+
     pub fn controls(self) -> Controls {
         let lock = if self.half { 64.0 / 127.0 } else { 1.0 };
         let steer = match (self.left, self.right) {
@@ -40,6 +51,7 @@ impl Recorder {
         until: usize,
         keys: Keys,
     ) -> Option<usize> {
+        let until = until.min(MAX_TICKS);
         if until <= self.next {
             return None;
         }
@@ -64,6 +76,16 @@ mod tests {
         assert_eq!(k(false, true, true, false, false), Controls { gas: 0.0, brake: 1.0, steer: -1.0 });
         assert_eq!(k(true, false, false, true, true).steer, 64.0 / 127.0);
         assert_eq!(k(false, false, true, true, false).steer, 0.0);
+    }
+
+    #[test]
+    fn recording_stops_at_the_last_input_tick() {
+        let mut inputs = InputFile::blank(0);
+        let mut recorder = Recorder::new(MAX_TICKS - 1);
+        assert_eq!(recorder.write(&mut inputs, 0, usize::MAX, Keys::default()), Some(MAX_TICKS - 1));
+        assert_eq!(recorder.next, MAX_TICKS);
+        assert_eq!(inputs.controls.len(), MAX_TICKS);
+        assert_eq!(recorder.write(&mut inputs, 0, usize::MAX, Keys::default()), None);
     }
 
     #[test]

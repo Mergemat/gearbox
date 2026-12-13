@@ -1,6 +1,6 @@
 use crate::input::Timeline;
 use anyhow::{Context, Result};
-use gearbox_engine::Session;
+use gearbox_engine::{Savestate, Session};
 use std::path::Path;
 
 pub fn open(packs: &Path, map: &Path, inputs: Option<&Timeline>) -> Result<Session> {
@@ -14,4 +14,20 @@ pub fn open(packs: &Path, map: &Path, inputs: Option<&Timeline>) -> Result<Sessi
         },
     )
     .with_context(|| format!("opening {}", map.display()))
+}
+
+pub trait Origin: Sync {
+    fn native(&self) -> Result<Session>;
+}
+
+impl Origin for Session {
+    fn native(&self) -> Result<Session> {
+        Ok(self.clone())
+    }
+}
+
+impl Origin for Savestate {
+    fn native(&self) -> Result<Session> {
+        Ok(self.fork())
+    }
 }

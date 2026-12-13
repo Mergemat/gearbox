@@ -39,7 +39,7 @@ impl Editor {
         if self.camera.mode != camera::Mode::Follow {
             return None;
         }
-        let fraction = if self.playing { self.play_pos.fract() as f32 } else { 0.0 };
+        let fraction = self.transport.fraction();
         Some(Car::from_frame(&car?).chase(self.sim.frames.get(..=self.cursor)?, fraction))
     }
 
@@ -626,7 +626,7 @@ impl Editor {
             return;
         }
         let names = self.aimed_goals().iter().map(|g| g.name.clone()).collect::<Vec<_>>().join(" \u{2192} ");
-        self.job = format!("Search to {names}");
+        self.job = crate::optimize::SearchJob::To(names);
         self.start_search();
     }
 
@@ -773,7 +773,7 @@ impl Editor {
             }
             self.contacts_requested = Some(self.cursor);
         }
-        let animating = self.playing || self.drag.is_some() || moving;
+        let animating = self.transport.playing() || self.drag.is_some() || moving;
         if animating {
             window.request_animation_frame();
         }
@@ -845,7 +845,7 @@ impl Editor {
                 selected_gate: if let Sel::Gate(w) = self.sel { Some(w) } else { None },
                 gizmo: gizmo.as_ref().map(|g| (&g.0, active)),
                 ghosts: if self.show.ghosts {
-                    self.ghosts.iter().filter(|g| g.visible).map(|g| &g.track).collect()
+                    self.ghosts.iter().filter(|g| g.visible).map(|g| g.track.as_ref()).collect()
                 } else {
                     Vec::new()
                 },
@@ -973,18 +973,6 @@ impl Editor {
                     .items_center()
                     .justify_center()
                     .child(muted(l.clone()).text_size(px(theme::FS_EMPH))),
-            );
-        }
-        if let Some(e) = &self.open_error {
-            m = m.child(
-                div()
-                    .absolute()
-                    .size_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .p(px(24.0))
-                    .child(open_error_card(e)),
             );
         }
         m
@@ -1397,7 +1385,7 @@ pub fn wheel_centers(f: &crate::engine::frame::Frame) -> [Vec3; 4] {
     })
 }
 
-fn open_error_card(e: &str) -> impl IntoElement {
+pub(super) fn open_error_card(e: &str) -> impl IntoElement {
     let (head, rest) = e.split_once(": ").unwrap_or((e, ""));
     let lines: Vec<&str> = rest.split("; ").filter(|l| !l.is_empty()).collect();
     div()
@@ -1413,13 +1401,14 @@ fn open_error_card(e: &str) -> impl IntoElement {
         .bg(theme::alpha(theme::PANEL, 0.96))
         .border_1()
         .border_color(c(theme::ERROR))
-        .child(text("Could not open this map").text_color(c(theme::ERROR)).text_size(px(theme::FS_TITLE)))
+        .child(
+            text("Could not open the project or map")
+                .text_color(c(theme::ERROR))
+                .text_size(px(theme::FS_TITLE)),
+        )
         .child(muted(head.to_string()).text_size(px(theme::FS_BODY)))
         .children(lines.into_iter().map(|l| mono(l.to_string(), theme::FS_BODY).text_color(c(theme::TEXT))))
-        .child(
-            muted("The rest of the editor stays usable: open another map with \u{2318}O.")
-                .text_size(px(theme::FS_BODY)),
-        )
+        .child(muted("Open another project with \u{2318}O.").text_size(px(theme::FS_BODY)))
 }
 
 #[cfg(test)]

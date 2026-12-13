@@ -2,11 +2,9 @@ use gearbox_packs::{crystal, embedded, nodes, prefab::Ctx};
 use std::path::PathBuf;
 
 #[test]
+#[ignore = "requires GEARBOX_CRYSTAL_TEST_MAP with DHA deformation items"]
 fn deformation_items_match_the_original_compiler() {
-    let Some(path) = std::env::var_os("GEARBOX_CRYSTAL_TEST_MAP").map(PathBuf::from) else {
-        eprintln!("GEARBOX_CRYSTAL_TEST_MAP unset; skipping local map fixture");
-        return;
-    };
+    let path = PathBuf::from(std::env::var_os("GEARBOX_CRYSTAL_TEST_MAP").expect("GEARBOX_CRYSTAL_TEST_MAP"));
     let map = gearbox_gbx::Map::parse(&std::fs::read(path).unwrap()).unwrap();
     let cases = [
         (
@@ -32,7 +30,12 @@ fn deformation_items_match_the_original_compiler() {
         ),
     ];
     for (name, vertices, faces, face_hash, bounds) in cases {
-        let file = map.embedded.files.iter().find(|f| f.path.ends_with(name)).unwrap();
+        let file = map
+            .embedded
+            .files
+            .iter()
+            .find(|f| f.path.ends_with(name))
+            .unwrap_or_else(|| panic!("GEARBOX_CRYSTAL_TEST_MAP lacks {name}"));
         let buf = embedded::plain_gbx(&file.data).unwrap();
         let layout = nodes::layout(&buf).unwrap();
         let ctx = Ctx { buf: &buf, layout: &layout, path: &file.path };

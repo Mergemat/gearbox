@@ -1,4 +1,4 @@
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use serde::Serialize;
 
 pub const TICK_MS: i32 = 10;
@@ -65,6 +65,37 @@ impl<'a> Bits<'a> {
         Ok(v)
     }
 
+    fn state(&mut self, previous: u64, width: u32) -> Result<Option<u64>, OutOfBits> {
+        let held = previous & 0x07ff_ffef;
+        if self.bit()? {
+            Ok((held != previous).then_some(held))
+        } else if self.bit()? {
+            Ok(Some((held & !(3 << 5)) | self.num(2)? << 5))
+        } else {
+            Ok(Some(self.num(width)?))
+        }
+    }
+
+    fn extra(&mut self) -> Result<Option<u32>, OutOfBits> {
+        if self.bit()? { Ok(None) } else { Ok(Some(self.num(32)? as u32)) }
+    }
+
+    fn controls(&mut self, mode: Mode, previous: TickInput) -> Result<TickInput, OutOfBits> {
+        match mode {
+            Mode::Vehicle if self.bit()? => Ok(previous),
+            Mode::Vehicle => {
+                Ok(TickInput { steer: self.num(8)? as u8 as i8, gas: self.bit()?, brake: self.bit()? })
+            }
+            Mode::Character => {
+                if !self.bit()? {
+                    self.num(8)?;
+                }
+                Ok(TickInput::default())
+            }
+            Mode::NotStarted => Ok(TickInput::default()),
+        }
+    }
+
     fn rest_is_zero(&self) -> bool {
         let total = self.data.len() * 8;
         (self.pos..total).all(|p| self.data[p / 8] & (1 << (p % 8)) == 0)
@@ -78,128 +109,114 @@ enum Mode {
     Vehicle,
 }
 
+enum Incomplete {
+    State,
+    Extra,
+    Controls,
+}
+
+impl DecodedInputs {
+    fn truncate(&mut self, section: Incomplete, total: usize) {
+        let tick = self.ticks.len();
+        self.state_words.push((tick + usize::from(!matches!(section, Incomplete::State)), 0));
+        self.extra_words.push((tick + usize::from(matches!(section, Incomplete::Controls)), 0));
+        self.truncated_at = Some(tick);
+        self.ticks.resize(total, TickInput::default());
+    }
+}
+
 impl PlayerInputs {
     pub fn decode(&self) -> Result<DecodedInputs> {
-        if self.version <= 8 {
-            bail!("input version {} is ShootMania-style and not supported", self.version);
-        }
+        ensure!(self.version > 8, "input version {} is ShootMania-style and not supported", self.version);
+        let start_offset_ms = self.start_offset_ms.unwrap_or(0);
+        let max_ticks = (i64::from(i32::MAX) - i64::from(start_offset_ms)) / i64::from(TICK_MS);
+        ensure!(self.ticks <= max_ticks as usize, "input duration exceeds i32 race time");
         let state_bits = if self.version == 11 { 33 } else { 34 };
         let mut r = Bits { data: &self.data, pos: 0 };
-        let mut mode = Mode::NotStarted;
-        let mut cur = TickInput::default();
         let mut horn = false;
         let mut state = 0;
-        let mut out = Vec::with_capacity(self.ticks);
-        let mut events = Vec::new();
-        let mut truncated_at = None;
-        let mut state_words = Vec::new();
-        let mut extra_words = Vec::new();
+        let mut out = DecodedInputs {
+            start_offset_ms,
+            ticks: Vec::with_capacity(self.ticks),
+            events: Vec::new(),
+            truncated_at: None,
+            state_words: Vec::new(),
+            extra_words: Vec::new(),
+        };
 
         for tick in 0..self.ticks {
-            let mut next = TickInput::default();
-            let mut state_read = false;
-            let mut extra_read = false;
-            let step = (|| -> Result<Result<(), String>, OutOfBits> {
-                let previous_state = state;
-                state &= 0x07ff_ffef;
-                if !r.bit()? {
-                    if r.bit()? {
-                        let states = r.num(2)?;
-                        state = (state & !(3 << 5)) | states << 5;
-                        state_words.push((tick, state));
-                        if mode == Mode::Vehicle {
-                            let h = states & 2 != 0;
-                            if h != horn {
-                                horn = h;
-                                events.push(Event { tick, kind: EventKind::Horn(h) });
-                            }
-                        }
-                    } else {
-                        let states = r.num(state_bits)?;
-                        state = states;
-                        state_words.push((tick, state));
-                        mode = match states & 0xF {
-                            0 => Mode::NotStarted,
-                            2 | 4 => Mode::Vehicle,
-                            k @ (0xC | 0xD) => {
-                                return Ok(Err(format!(
-                                    "input kind 0x{k:X} (float steering) at tick {tick} is not decoded yet"
-                                )));
-                            }
-                            _ => Mode::Character,
-                        };
-                        if mode == Mode::Vehicle {
-                            let h = states & (1 << 6) != 0;
-                            if h != horn {
-                                horn = h;
-                                events.push(Event { tick, kind: EventKind::Horn(h) });
-                            }
-                        }
-                        if states >> 31 & 1 != 0 {
-                            events.push(Event { tick, kind: EventKind::Respawn });
-                        }
-                        if states >> 33 & 1 != 0 {
-                            events.push(Event { tick, kind: EventKind::SecondaryRespawn });
-                        }
-                    }
-                } else if state != previous_state {
-                    state_words.push((tick, state));
-                }
-                state_read = true;
-                if !r.bit()? {
-                    let w = r.num(32)? as u32;
-                    extra_words.push((tick, w));
-                }
-                extra_read = true;
-                match mode {
-                    Mode::Vehicle => {
-                        next = if r.bit()? {
-                            cur
-                        } else {
-                            TickInput { steer: r.num(8)? as u8 as i8, gas: r.bit()?, brake: r.bit()? }
-                        };
-                    }
-                    Mode::Character => {
-                        if !r.bit()? {
-                            r.num(8)?;
-                        }
-                    }
-                    Mode::NotStarted => {}
-                }
-                Ok(Ok(()))
-            })();
-            match step {
-                Ok(Ok(())) => {
-                    cur = next;
-                    out.push(cur);
-                }
-                Ok(Err(msg)) => bail!(msg),
-                Err(OutOfBits) => {
-                    state_words.push((tick + usize::from(state_read), 0));
-                    extra_words.push((tick + usize::from(extra_read), 0));
-                    truncated_at = Some(tick);
-                    out.resize(self.ticks, TickInput::default());
-                    break;
-                }
+            let Ok(update) = r.state(state, state_bits) else {
+                out.truncate(Incomplete::State, self.ticks);
+                break;
+            };
+            if let Some(word) = update {
+                state = word;
+                out.state_words.push((tick, state));
             }
+            let mode = match state & 0xF {
+                0 => Mode::NotStarted,
+                2 | 4 => Mode::Vehicle,
+                k @ (0xC | 0xD) => {
+                    bail!("input kind 0x{k:X} (float steering) at tick {tick} is not decoded yet")
+                }
+                _ => Mode::Character,
+            };
+            let pressed = state & (1 << 6) != 0;
+            if mode == Mode::Vehicle && pressed != horn {
+                horn = pressed;
+                out.events.push(Event { tick, kind: EventKind::Horn(horn) });
+            }
+            if state & (1 << 31) != 0 {
+                out.events.push(Event { tick, kind: EventKind::Respawn });
+            }
+            if state & (1 << 33) != 0 {
+                out.events.push(Event { tick, kind: EventKind::SecondaryRespawn });
+            }
+            let Ok(extra) = r.extra() else {
+                out.truncate(Incomplete::Extra, self.ticks);
+                break;
+            };
+            if let Some(word) = extra {
+                out.extra_words.push((tick, word));
+            }
+            let previous = out.ticks.last().copied().unwrap_or_default();
+            let Ok(controls) = r.controls(mode, previous) else {
+                out.truncate(Incomplete::Controls, self.ticks);
+                break;
+            };
+            out.ticks.push(controls);
         }
-        if truncated_at.is_none() && !r.rest_is_zero() {
+        if out.truncated_at.is_none() && !r.rest_is_zero() {
             bail!("input bitstream has {} unread non-zero bits", self.data.len() * 8 - r.pos);
         }
-        Ok(DecodedInputs {
-            start_offset_ms: self.start_offset_ms.unwrap_or(0),
-            ticks: out,
-            events,
-            truncated_at,
-            state_words,
-            extra_words,
-        })
+        Ok(out)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_ticks_clear_only_the_fields_already_read_on_the_next_tick() {
+        for (data, state_at, extra_at) in [(vec![], 0, 0), (vec![1], 1, 0), (vec![8, 0, 0, 0, 16], 1, 1)] {
+            let decoded =
+                PlayerInputs { version: 12, start_offset_ms: None, ticks: 2, data }.decode().unwrap();
+            assert_eq!(decoded.truncated_at, Some(0));
+            assert_eq!(decoded.ticks, [TickInput::default(); 2]);
+            assert_eq!(decoded.state_words.last(), Some(&(state_at, 0)));
+            assert_eq!(decoded.extra_words.last(), Some(&(extra_at, 0)));
+        }
+    }
+
+    #[test]
+    fn impossible_duration_fails_before_allocating_ticks() {
+        assert!(
+            PlayerInputs { version: 12, start_offset_ms: Some(i32::MAX), ticks: usize::MAX, data: vec![] }
+                .decode()
+                .is_err()
+        );
+    }
 
     #[test]
     fn respawn_flags_clear_when_controls_are_reused() {

@@ -31,7 +31,6 @@ gpui_platform = { version = "=0.3.9", package = "gpui-pre-platform", features = 
 wgpu = { version = "30", default-features = false, features = ["metal", "wgsl"] }
 gearbox-engine = { path = "../../packages/engine" }
 gearbox-world = { path = "../../packages/world" }
-gearbox-trace = { path = "../../packages/trace" }
 gearbox-run = { path = "../../packages/run" }
 gearbox-search = { path = "../../packages/search" }
 gearbox-packs = { path = "../../packages/packs" }
@@ -41,6 +40,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 dirs = "7"
 libc = "0.2"
+tempfile = "3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
@@ -49,6 +49,9 @@ objc2-core-video = { version = "0.3", features = ["CVBuffer", "CVImageBuffer", "
 objc2-io-surface = { version = "0.3", features = ["IOSurfaceRef", "IOSurfaceTypes"] }
 objc2-foundation = { version = "0.3", features = ["NSError", "NSFileManager", "NSString", "NSURL"] }
 objc2-metal = { version = "0.3", features = ["MTLAllocation", "MTLDevice", "MTLPixelFormat", "MTLResource", "MTLTexture", "objc2-io-surface"] }
+
+[dev-dependencies]
+gearbox-trace = { path = "../../packages/trace" }
 
 [lints]
 workspace = true

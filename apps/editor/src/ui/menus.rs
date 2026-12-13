@@ -145,7 +145,8 @@ impl Entry {
 }
 
 fn capital(s: &str) -> String {
-    crate::ui::route::capital(s)
+    let mut c = s.chars();
+    c.next().map_or(String::new(), |f| f.to_uppercase().collect::<String>() + c.as_str())
 }
 
 const PALETTE: &str = "palette";
@@ -249,7 +250,7 @@ impl Editor {
             }
             Sel::Gate(w) => v.extend(self.stop_rows(RouteAt::Gate(w), None)),
             Sel::Route => {
-                v.push(Row::Title(format!("Route {}", crate::ui::route::route_title(self))));
+                v.push(Row::Title(format!("Route {}", self.route_title())));
                 v.push(Row::Item(item("Find the route", "", |e, _| e.find_route())));
                 v.push(Row::Item(item("Frame it", "", |e, _| e.frame_route())));
                 v.push(Row::Item(item("From the race start", "", |e, _| {
@@ -306,7 +307,7 @@ impl Editor {
                         self.sim.frames[k].speed_kmh()
                     )));
                     v.push(Row::Item(item("Put the playhead here", "", move |e, _| {
-                        e.playing = false;
+                        e.pause();
                         e.set_cursor(k);
                     })));
                     v.push(Row::Item(item("Lab car from here", "", move |e, _| {
@@ -504,12 +505,9 @@ impl Editor {
                 ));
                 sel.push(Entry::run("\u{25c6}", format!("Join {n}"), "", move |e, _| e.join_setup(id)));
             }
-            Sel::Route => sel.push(Entry::run(
-                "\u{21a6}",
-                "Find the route",
-                crate::ui::route::route_title(self),
-                |e, _| e.find_route(),
-            )),
+            Sel::Route => {
+                sel.push(Entry::run("\u{21a6}", "Find the route", self.route_title(), |e, _| e.find_route()))
+            }
             Sel::Goal(id) => {
                 let n = self.doc.goal(id).map_or(String::new(), |g| g.name.clone());
                 sel.push(Entry::run(
@@ -525,7 +523,7 @@ impl Editor {
             groups.push(sel);
         }
         let mut doing = vec![
-            Entry::open("\u{21a6}", "Route to", &crate::ui::route::route_title(self), Step::RouteTo),
+            Entry::open("\u{21a6}", "Route to", &self.route_title(), Step::RouteTo),
             Entry::open("\u{21a6}", "Route from", "", Step::RouteFrom),
         ];
         if self.doc.start.is_some() && self.sel != Sel::Start {
@@ -644,12 +642,7 @@ impl Editor {
                 for st in &self.doc.setups {
                     v.push(Entry::run("\u{25c6}", st.name.clone(), "setup", pick(Sel::Setup(st.id))));
                 }
-                v.push(Entry::run(
-                    "\u{21a6}",
-                    "The route",
-                    crate::ui::route::route_title(self),
-                    pick(Sel::Route),
-                ));
+                v.push(Entry::run("\u{21a6}", "The route", self.route_title(), pick(Sel::Route)));
                 for g in &self.doc.goals {
                     v.push(Entry::run("\u{25ce}", g.name.clone(), g.kind_label(), pick(Sel::Goal(g.id))));
                 }
@@ -1025,7 +1018,7 @@ impl Editor {
     pub fn job_pill(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (running, attempts, best) = {
             let l = self.search.live.lock().unwrap();
-            (l.running, l.attempts, l.best.as_ref().map(|b| l.metric(b).text))
+            (l.running(), l.attempts, l.best.as_ref().map(|b| l.metric(b).text))
         };
         if !running {
             return None;
@@ -1047,7 +1040,7 @@ impl Editor {
                 .cursor_pointer()
                 .text_size(px(theme::FS_BODY))
                 .child(div().size(px(6.0)).rounded_full().bg(c(theme::PIN)))
-                .child(div().font_weight(FontWeight::MEDIUM).child(self.job.clone()))
+                .child(div().font_weight(FontWeight::MEDIUM).child(self.job.to_string()))
                 .child(div().text_color(c(theme::MUTED)).child(format!("{attempts} tries")))
                 .children(best.map(|b| div().text_color(c(theme::OK)).child(b)))
                 .child(

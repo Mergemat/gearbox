@@ -1,133 +1,18 @@
 use gpui::StatefulInteractiveElement;
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::Arc;
 
 use gpui::{
     App, Bounds, Context, DispatchPhase, FontWeight, Hitbox, HitboxBehavior, IntoElement, MouseDownEvent,
     ParentElement, Path, PathBuilder, Pixels, Styled, Window, canvas, div, fill, point, px, size,
 };
 
-use crate::engine::frame::Frame;
-use crate::replay::GhostTrack;
-use glam::Vec3;
-
 use crate::app::*;
-use crate::doc::{Goal, GoalKind};
 use crate::fmt::{fmt_delta, fmt_ms};
 use crate::theme::{self, c};
 use crate::ui::widgets::*;
 
-pub type Track = Vec<(i32, Vec3, f32)>;
-
-pub fn frames_track(f: &[Frame]) -> Track {
-    f.iter().map(|f| (f.race_ms, Vec3::from(f.position()), f.speed_kmh())).collect()
-}
-
-pub fn ghost_track(g: &GhostTrack) -> Track {
-    g.samples.iter().map(|s| (s.time_ms, Vec3::from(s.position), s.speed * 3.6)).collect()
-}
-
-pub fn time_delta(a: &Track, b: &Track) -> Vec<Option<f32>> {
-    let mut j = 0usize;
-    a.iter()
-        .map(|&(ta, pa, _)| {
-            if b.len() < 2 {
-                return None;
-            }
-            let lo = j.saturating_sub(40);
-            let hi = (j + 400).min(b.len() - 1);
-            let mut best: Option<(f32, f32, usize)> = None;
-            for i in lo..hi {
-                let (t0, p0, _) = b[i];
-                let (t1, p1, _) = b[i + 1];
-                let ab = p1 - p0;
-                let u = if ab.length_squared() > 0.0 {
-                    ((pa - p0).dot(ab) / ab.length_squared()).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                let d = pa.distance(p0 + ab * u);
-                if best.is_none_or(|b| d < b.0) {
-                    best = Some((d, t0 as f32 + (t1 - t0) as f32 * u, i));
-                }
-            }
-            let (d, tb, i) = best?;
-            j = i;
-            (d <= 25.0).then_some(ta as f32 - tb)
-        })
-        .collect()
-}
-
-pub fn ghost_reach(goals: &[Goal], g: &GhostTrack, race_ms0: i32) -> Vec<Option<i32>> {
-    let end = g.samples.last().map_or(race_ms0, |s| s.time_ms + 50);
-    let mut from = race_ms0;
-    let mut chain = true;
-    goals
-        .iter()
-        .map(|goal| {
-            if !chain {
-                return None;
-            }
-            let hit = (from..end).step_by(10).find(|&t| {
-                let Some((p, q, _)) = g.at(t) else { return false };
-                let p = Vec3::from(p);
-                match &goal.kind {
-                    GoalKind::Point { pos, radius } => p.distance(Vec3::from(*pos)) <= *radius,
-                    GoalKind::Box { pos, size, ypr } => {
-                        crate::doc::trigger_box(*pos, *size, *ypr).contains(p.into())
-                    }
-                    GoalKind::Pose(s) => {
-                        let pose = gearbox_search::pose::Pose {
-                            position: p.into(),
-                            rotation: [q[3], q[0], q[1], q[2]],
-                            velocity: s.velocity,
-                        };
-                        let mut goal = s.goal();
-                        goal.velocity_tolerance = None;
-                        goal.contains(pose)
-                    }
-                    GoalKind::Gate(gate) => {
-                        gate.boxes.iter().any(|b| (0..3).all(|k| b.min[k] <= p[k] && p[k] <= b.max[k]))
-                    }
-                }
-            });
-            match hit {
-                Some(t) => {
-                    from = t;
-                    Some(t)
-                }
-                None => {
-                    chain = false;
-                    None
-                }
-            }
-        })
-        .collect()
-}
-
-#[derive(Clone)]
-pub enum Side {
-    Frames(Arc<Vec<Frame>>),
-    Ghost(usize, usize, String),
-}
-
-impl PartialEq for Side {
-    fn eq(&self, o: &Self) -> bool {
-        match (self, o) {
-            (Side::Frames(a), Side::Frames(b)) => Arc::ptr_eq(a, b),
-            (Side::Ghost(a, n, s), Side::Ghost(b, m, t)) => a == b && n == m && s == t,
-            _ => false,
-        }
-    }
-}
-
-pub struct Compared {
-    a: Track,
-    b: Track,
-    delta: Vec<Option<f32>>,
-    speed_b: Vec<Option<f32>>,
-}
+use super::{Compared, Track};
 
 #[derive(Default)]
 pub struct GraphPaths(RefCell<Option<(Rc<Compared>, Bounds<Pixels>, Vec<(Path<Pixels>, gpui::Hsla)>)>>);
@@ -139,43 +24,6 @@ struct Graph {
 }
 
 impl Editor {
-    fn side(&mut self, r: RunRef) -> Option<Side> {
-        match r {
-            RunRef::Ghost(i) => {
-                let g = &self.ghosts.get(i)?.track;
-                Some(Side::Ghost(g.samples.as_ptr() as usize, g.samples.len(), g.name.clone()))
-            }
-            r => self.ref_frames(r).map(Side::Frames),
-        }
-    }
-
-    fn side_track(&self, s: &Side) -> Option<Track> {
-        match s {
-            Side::Frames(f) => Some(frames_track(f)),
-            Side::Ghost(p, n, _) => self
-                .ghosts
-                .iter()
-                .find(|g| g.track.samples.as_ptr() as usize == *p && g.track.samples.len() == *n)
-                .map(|g| ghost_track(&g.track)),
-        }
-    }
-
-    fn compared(&mut self, a: RunRef, b: RunRef) -> Option<Rc<Compared>> {
-        let (sa, sb) = (self.side(a)?, self.side(b)?);
-        let (ta, tb) = (self.side_track(&sa)?, self.side_track(&sb)?);
-        Some(self.memo.compare.get((sa, sb), || {
-            let delta = time_delta(&ta, &tb);
-            let speed_b = ta
-                .iter()
-                .map(|&(t, _, _)| {
-                    let i = tb.partition_point(|x| x.0 <= t);
-                    (i > 0 && i < tb.len()).then(|| tb[i - 1].2)
-                })
-                .collect();
-            Compared { a: ta, b: tb, delta, speed_b }
-        }))
-    }
-
     fn compare_choices(&self) -> Vec<(String, RunRef)> {
         let mut v = vec![
             (format!("{} (current)", self.doc.run_name), RunRef::Current),
@@ -324,7 +172,7 @@ impl Editor {
                         let ms = t0 + ((t1 - t0) as f32 * f) as i32;
                         t.update(cx, |ed, cx| {
                             let k = ((ms - ed.race_ms0) / 10).max(0) as usize;
-                            ed.playing = false;
+                            ed.pause();
                             ed.set_cursor(k);
                             cx.notify();
                         });

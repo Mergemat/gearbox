@@ -2,18 +2,19 @@ use anyhow::{Context, Result, ensure};
 
 pub fn plain_gbx(buf: &[u8]) -> Result<Vec<u8>> {
     ensure!(buf.starts_with(b"GBX"), "not a GBX file");
-    if buf.get(7) == Some(&b'U') {
-        return Ok(buf.to_vec());
+    let head = crate::unpack::parse_head(buf).context("truncated header")??;
+    match buf[7] {
+        b'U' => return Ok(buf.to_vec()),
+        b'C' => {}
+        c => anyhow::bail!("unknown embedded GBX compression {c:#x}"),
     }
-    let mut tmp = buf.to_vec();
-    tmp[7] = b'U';
-    let head = crate::unpack::parse_head(&tmp).context("truncated header")??;
-    let p = head.body_start;
-    let ulen = u32::from_le_bytes(buf.get(p..p + 4).context("truncated")?.try_into().unwrap()) as usize;
-    let clen = u32::from_le_bytes(buf.get(p + 4..p + 8).context("truncated")?.try_into().unwrap()) as usize;
-    let data = buf.get(p + 8..p + 8 + clen).context("truncated body")?;
+    let mut reader = gearbox_gbx::reader::Reader::new(&buf[head.body_start..]);
+    let ulen = reader.len()?;
+    let data = reader.data()?;
     let body = lzokay_native::decompress_all(data, Some(ulen)).map_err(|e| anyhow::anyhow!("LZO: {e:?}"))?;
-    let mut out = tmp[..p].to_vec();
+    ensure!(body.len() == ulen, "embedded GBX decoded size {} != {ulen}", body.len());
+    let mut out = buf[..head.body_start].to_vec();
+    out[7] = b'U';
     out.extend_from_slice(&body);
     Ok(out)
 }
@@ -24,7 +25,7 @@ pub struct Files<'a> {
 }
 
 fn norm(p: &str) -> String {
-    p.trim_start_matches('\u{feff}').replace('/', "\\").to_lowercase()
+    crate::packs::path_key(p.trim_start_matches('\u{feff}'))
 }
 
 impl<'a> Files<'a> {
@@ -44,10 +45,7 @@ impl crate::catalog::Source for Files<'_> {
         }
     }
     fn class_of(&self, path: &str) -> Option<u32> {
-        let Some(mut b) = self.by_path.get(&norm(path)).cloned() else { return self.packs.class_of(path) };
-        if b.len() > 7 {
-            b[7] = b'U';
-        }
-        crate::unpack::parse_head(&b)?.ok().map(|h| h.class_id)
+        let Some(b) = self.by_path.get(&norm(path)) else { return self.packs.class_of(path) };
+        crate::unpack::parse_head(b)?.ok().map(|h| h.class_id)
     }
 }

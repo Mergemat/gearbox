@@ -1,10 +1,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use gearbox_engine::{
-    Controls, Session,
-    race::replay::{InputBits, InputState},
-};
+use gearbox_engine::{Controls, Session, race::replay::InputState};
 use gearbox_gbx::inputs::{DecodedInputs, EventKind};
 use gearbox_gbx::{Ghost, Map, Replay};
 use gearbox_packs::packs::PackSet;
@@ -25,8 +22,13 @@ pub struct Record {
     pub checkpoints_ms: Vec<i32>,
     pub player: Option<String>,
     pub build: Option<String>,
-    input_states: Vec<InputState>,
-    starting_steer_limit: Option<(usize, f32)>,
+    playback: Playback,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Playback {
+    Controls,
+    Ghost { states: Vec<InputState>, starting_steer_limit: Option<(usize, f32)> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,15 +63,6 @@ impl Record {
     pub fn from_run(run: Run) -> Result<Self> {
         ensure!(!run.controls.is_empty(), "the inputs are empty");
         ensure!(run.actions.iter().all(|&a| a == 0), "the inputs press actions (respawns)");
-        let input_states = run
-            .controls
-            .iter()
-            .map(|c| InputState {
-                bits: InputBits::REPLAY,
-                axes: [c.steer, c.gas, c.brake, 0.0],
-                ..Default::default()
-            })
-            .collect();
         Ok(Self {
             time_ms: run.end_ms(),
             run,
@@ -77,8 +70,7 @@ impl Record {
             checkpoints_ms: Vec::new(),
             player: None,
             build: None,
-            input_states,
-            starting_steer_limit: None,
+            playback: Playback::Controls,
         })
     }
 
@@ -94,53 +86,42 @@ impl Record {
     pub fn from_ghost(ghost: &Ghost) -> Result<Self> {
         let time_ms = ghost.race_time_ms.context("the ghost didn't finish")?;
         let inputs = ghost.inputs.first().context("the ghost has no inputs")?.decode()?;
-        let respawns: Vec<Respawn> = inputs
-            .events
-            .iter()
-            .filter(|e| e.tick != 0)
-            .filter_map(|e| match e.kind {
-                EventKind::Respawn => Some(Respawn { tick: e.tick, standing: false }),
-                EventKind::SecondaryRespawn => Some(Respawn { tick: e.tick, standing: true }),
-                EventKind::Horn(_) => None,
-            })
-            .collect();
         ensure!(!inputs.ticks.is_empty(), "the ghost has no input ticks");
-
         let t0 = if inputs.start_offset_ms >= 0 { COUNTDOWN_MS } else { inputs.start_offset_ms };
-        let countdown = usize::try_from((inputs.start_offset_ms - t0) / 10)?;
-        let respawns = respawns.into_iter().map(|r| Respawn { tick: r.tick + countdown, ..r }).collect();
+        let offset = i64::from(inputs.start_offset_ms);
+        ensure!(
+            offset + 10 * inputs.ticks.len() as i64 <= i64::from(i32::MAX),
+            "ghost inputs exceed race time"
+        );
+        let countdown = ((offset - i64::from(t0)) / 10) as usize;
+        let mut respawns = Vec::new();
         let mut actions = vec![0; countdown + inputs.ticks.len()];
-        for event in &inputs.events {
-            if event.tick != 0
-                && let Some(action) = actions.get_mut(countdown + event.tick)
-            {
-                *action |= match event.kind {
-                    EventKind::Respawn => 0x20,
-                    EventKind::SecondaryRespawn => 0x1000,
-                    EventKind::Horn(_) => 0,
-                };
-            }
+        for event in inputs.events.iter().filter(|e| e.tick != 0) {
+            let (standing, bits) = match event.kind {
+                EventKind::Respawn => (false, 0x20),
+                EventKind::SecondaryRespawn => (true, 0x1000),
+                EventKind::Horn(_) => continue,
+            };
+            let tick = countdown + event.tick;
+            *actions.get_mut(tick).context("respawn outside input coverage")? |= bits;
+            respawns.push(Respawn { tick, standing });
         }
         let mut input_states = input_states(&inputs, countdown);
         let first_tick = if inputs.start_offset_ms > 0 { (-COUNTDOWN_MS / 10) as usize } else { countdown };
         let first = input_states[countdown];
         input_states[first_tick..countdown].fill(first);
         let starting_steer_limit = starting_steer_limit(ghost, &inputs).map(|limit| (first_tick, limit));
-        let driven = inputs.ticks.iter().enumerate().map(|(tick, t)| {
-            let index = countdown + tick;
-            if tick != 0 && input_states[index].bits.0 & 0xf != input_states[index - 1].bits.0 & 0xf {
-                return Controls::default();
-            }
-            Controls {
-                gas: f32::from(u8::from(t.gas)),
-                brake: f32::from(u8::from(t.brake)),
-                steer: f32::from(t.steer) / 127.0,
-            }
-        });
-        let mut controls: Vec<_> =
-            std::iter::repeat_n(Controls::default(), countdown).chain(driven).collect();
-        let first = controls[countdown];
-        controls[first_tick..countdown].fill(first);
+        let controls = input_states
+            .iter()
+            .enumerate()
+            .map(|(index, state)| {
+                if index > countdown && state.bits.0 & 0xf != input_states[index - 1].bits.0 & 0xf {
+                    return Controls::default();
+                }
+                let [steer, gas, brake, _] = state.axes;
+                Controls { gas, brake, steer }
+            })
+            .collect();
         Ok(Self {
             run: Run {
                 t0,
@@ -153,8 +134,7 @@ impl Record {
             checkpoints_ms: ghost.checkpoints_ms.iter().flatten().copied().collect(),
             player: ghost.nickname.clone().or_else(|| ghost.login.clone()),
             build: ghost.exe_version.clone(),
-            input_states,
-            starting_steer_limit,
+            playback: Playback::Ghost { states: input_states, starting_steer_limit },
         })
     }
 
@@ -193,7 +173,7 @@ impl Record {
     pub fn drive_from(&self, mut session: Session) -> Driven {
         self.prepare(&mut session);
         let finish = |s: &Session| s.race().and_then(|r| r.finish).map(|t| t as i32);
-        let ticks = ((self.time_ms - self.run.t0).max(0) as usize).div_ceil(10);
+        let ticks = ((i64::from(self.time_ms) - i64::from(self.run.t0)).max(0) as usize).div_ceil(10);
         for tick in 0..ticks.max(self.run.controls.len()) + OVERRUN_TICKS {
             if !self.step(&mut session, tick) || finish(&session).is_some() {
                 break;
@@ -208,10 +188,10 @@ impl Record {
 
     pub fn step(&self, session: &mut Session, tick: usize) -> bool {
         session.seed = self.run.seed;
-        if let Some((start, limit)) = self.starting_steer_limit
-            && tick == start
+        if let Playback::Ghost { starting_steer_limit: Some((start, limit)), .. } = &self.playback
+            && tick == *start
         {
-            session.vehicle.steer_limit = limit;
+            session.vehicle.steer_limit = *limit;
         }
         for respawn in self.respawns.iter().filter(|r| r.tick == tick) {
             if !session.respawn(respawn.standing) {
@@ -219,8 +199,13 @@ impl Record {
             }
         }
         let controls = self.run.controls.get(tick).or(self.run.controls.last()).copied().unwrap_or_default();
-        let input = self.input_states.get(tick).or(self.input_states.last()).copied().unwrap_or_default();
-        session.step_with_input(controls, input);
+        match &self.playback {
+            Playback::Controls => session.step(controls),
+            Playback::Ghost { states, .. } => {
+                let input = states.get(tick).or(states.last()).copied().unwrap_or_default();
+                session.step_with_input(controls, input);
+            }
+        }
         true
     }
 }
@@ -255,7 +240,7 @@ fn starting_steer_limit(ghost: &Ghost, inputs: &DecodedInputs) -> Option<f32> {
         .samples
         .iter()
         .filter_map(|sample| {
-            let elapsed = sample.time_ms - inputs.start_offset_ms;
+            let elapsed = i64::from(sample.time_ms) - i64::from(inputs.start_offset_ms);
             let tick = usize::try_from(elapsed).ok()? / 10;
             let raw = inputs.ticks.get(tick)?;
             (tick < end).then_some((f32::from(raw.steer) / 127.0, sample.vehicle.as_ref()?.steer))
@@ -314,8 +299,7 @@ mod tests {
             checkpoints_ms: vec![],
             player: None,
             build: Some(build.into()),
-            input_states: Vec::new(),
-            starting_steer_limit: None,
+            playback: Playback::Controls,
         }
     }
 
@@ -341,6 +325,15 @@ mod tests {
             record.respawns,
             vec![Respawn { tick: 151, standing: false }, Respawn { tick: 153, standing: true }]
         );
+    }
+
+    #[test]
+    fn direct_inputs_have_no_ghost_state_and_require_playable_controls() {
+        assert!(Record::from_run(Run::blank(0)).is_err());
+        assert!(Record::from_run(Run::parse("T0 0\n1 0 0 32\n").unwrap()).is_err());
+        let record = Record::from_run(Run::parse("T0 -10\n0 0 0\n1 0 0.5\n").unwrap()).unwrap();
+        assert_eq!(record.playback, Playback::Controls);
+        assert_eq!(record.time_ms, 10);
     }
 
     #[test]

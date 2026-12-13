@@ -15,7 +15,6 @@ anyhow = "1"
 gearbox-engine = { path = "../engine" }
 gearbox-gbx = { path = "../gbx" }
 gearbox-packs = { path = "../packs" }
-gearbox-trace = { path = "../trace" }
 gearbox-world = { path = "../world" }
 
 [lints]

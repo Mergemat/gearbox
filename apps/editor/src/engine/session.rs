@@ -1,5 +1,5 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -8,8 +8,9 @@ use anyhow::Result;
 use gearbox_engine::{Controls, Savestate, Session};
 
 use super::frame::Frame;
+use crate::background::{Wake, panic_message};
 use crate::engine::display::{self, World};
-use crate::engine::input::InputFile;
+use gearbox_run::Run as InputFile;
 
 pub const SAVESTATE_EVERY: usize = 100;
 const CHUNK: usize = 250;
@@ -25,32 +26,13 @@ pub enum InputSel {
 }
 
 impl InputSel {
-    pub fn label(&self) -> String {
+    fn label(&self) -> Option<String> {
         match self {
-            Self::New => "new (empty)".into(),
-            Self::File(p) => p.file_name().unwrap_or_default().to_string_lossy().into_owned(),
-            Self::Memory(_, l) => l.clone(),
+            Self::New => None,
+            Self::File(p) => Some(p.file_name().unwrap_or_default().to_string_lossy().into_owned()),
+            Self::Memory(_, l) => Some(l.clone()),
         }
     }
-}
-
-pub type Notify = Arc<dyn Fn() + Send + Sync>;
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Source(pub PathBuf);
-
-impl Source {
-    pub fn stem(&self) -> String {
-        crate::catalog::map_stem(&self.0)
-            .unwrap_or_else(|| self.0.file_name().unwrap_or_default().to_string_lossy().into_owned())
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct SessionInfo {
-    pub stem: String,
-    pub inputs_label: String,
-    pub race_ms0: i32,
 }
 
 #[derive(Clone, Debug)]
@@ -68,6 +50,7 @@ pub struct Branch {
 
 #[derive(Default)]
 pub struct Shared {
+    pub applied_edit: u64,
     pub generation: u64,
     pub frames: Vec<Frame>,
     pub len: usize,
@@ -79,107 +62,69 @@ pub struct Shared {
 }
 
 pub enum Command {
-    Open { source: Source, inputs: InputSel, len: Option<usize> },
     Simulate { inputs: Arc<InputFile>, from_tick: usize, len: usize, hold: Option<usize> },
     Probe { tick: usize, branches: bool },
     SetStart { start: Option<(usize, gearbox_search::pose::Placement)> },
 }
 
-pub enum Event {
-    Opened {
-        info: SessionInfo,
-        world: Arc<World>,
-        inputs: InputFile,
-        len: usize,
-        world_error: Option<String>,
-        origin: Savestate,
-    },
-    OpenFailed {
-        error: String,
-    },
+pub struct Opened {
+    pub stem: String,
+    pub inputs_label: Option<String>,
+    pub race_ms0: i32,
+    pub world: Arc<World>,
+    pub inputs: InputFile,
+    pub len: usize,
+    pub world_error: Option<String>,
+    pub origin: Savestate,
 }
 
 pub struct Engine {
-    tx: Sender<Command>,
-    pub events: Receiver<Event>,
+    tx: Sender<(u64, Command)>,
+    pub submitted_edit: u64,
+    pub events: Receiver<Result<Opened, String>>,
     pub shared: Arc<Mutex<Shared>>,
 }
 
 impl Engine {
-    pub fn spawn(packs: PathBuf, notify: Notify) -> Self {
+    pub fn spawn(packs: PathBuf, notify: Wake, map: PathBuf, inputs: InputSel, len: Option<usize>) -> Self {
         let (tx, rx) = mpsc::channel();
         let (etx, events) = mpsc::channel();
         let shared = Arc::new(Mutex::new(Shared::default()));
         let w = Worker { packs, rx, events: etx, shared: shared.clone(), notify };
         std::thread::Builder::new()
             .name("sim".into())
-            .spawn(move || w.run())
+            .spawn(move || w.run(&map, inputs, len))
             .expect("spawning the simulation thread");
-        Self { tx, events, shared }
+        Self { tx, events, shared, submitted_edit: 0 }
     }
 
-    pub fn send(&self, c: Command) {
-        let _ = self.tx.send(c);
+    pub fn send(&mut self, command: Command) {
+        let edit = self.submitted_edit + u64::from(!matches!(command, Command::Probe { .. }));
+        if self.tx.send((edit, command)).is_ok() {
+            self.submitted_edit = edit;
+        }
     }
 }
 
 struct Worker {
     packs: PathBuf,
-    rx: Receiver<Command>,
-    events: Sender<Event>,
+    rx: Receiver<(u64, Command)>,
+    events: Sender<Result<Opened, String>>,
     shared: Arc<Mutex<Shared>>,
-    notify: Notify,
-}
-
-enum Exit {
-    Open(Source, InputSel, Option<usize>),
-    Closed,
+    notify: Wake,
 }
 
 fn default_len(inputs: &InputFile, race_ms0: i32) -> usize {
     (((inputs.end_ms() - race_ms0).max(0) / 10) as usize).max(DEFAULT_TICKS)
 }
 
-struct Opened {
-    runner: Session,
-    inputs: InputFile,
-    world: World,
-    world_error: Option<String>,
-    origin: Savestate,
-}
-
-fn panic_message(p: &(dyn std::any::Any + Send)) -> String {
-    if let Some(s) = p.downcast_ref::<&str>() {
-        s.to_string()
-    } else if let Some(s) = p.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "panic".into()
-    }
-}
-
 impl Worker {
-    fn run(mut self) {
-        let mut next = None;
-        loop {
-            let (source, inputs, len) = match next.take() {
-                Some(o) => o,
-                None => match self.rx.recv() {
-                    Ok(Command::Open { source, inputs, len }) => (source, inputs, len),
-                    Ok(_) => continue,
-                    Err(_) => return,
-                },
-            };
-            let r = catch_unwind(AssertUnwindSafe(|| self.open(&source, &inputs, len)));
-            match r.unwrap_or_else(|p| Err(anyhow::anyhow!("{}", panic_message(&*p)))) {
-                Ok(Exit::Open(s, i, l)) => next = Some((s, i, l)),
-                Ok(Exit::Closed) => return,
-                Err(e) => {
-                    self.set_busy(None);
-                    let _ = self.events.send(Event::OpenFailed { error: format!("{e:#}") });
-                    (self.notify)();
-                }
-            }
+    fn run(mut self, map: &Path, inputs: InputSel, len: Option<usize>) {
+        let r = catch_unwind(AssertUnwindSafe(|| self.open(map, inputs, len)));
+        if let Err(e) = r.unwrap_or_else(|p| Err(anyhow::anyhow!("{}", panic_message(&*p)))) {
+            self.set_busy(None);
+            let _ = self.events.send(Err(format!("{e:#}")));
+            (self.notify)();
         }
     }
 
@@ -188,21 +133,18 @@ impl Worker {
         (self.notify)();
     }
 
-    fn open(&mut self, source: &Source, sel: &InputSel, len: Option<usize>) -> Result<Exit> {
-        let stem = source.stem();
+    fn open(&mut self, map: &Path, sel: InputSel, len: Option<usize>) -> Result<()> {
+        let stem = gearbox_world::paths::map_stem(map)
+            .unwrap_or_else(|| map.file_name().unwrap_or_default().to_string_lossy().into_owned());
         self.set_busy(Some(format!("Loading {stem} …")));
-        {
-            let mut s = self.shared.lock().unwrap();
-            *s = Shared { busy: s.busy.take(), ..Default::default() };
-            s.generation += 1;
-        }
+        let inputs_label = sel.label();
         let given = match sel {
             InputSel::New => None,
-            InputSel::File(p) => Some(InputFile::read(p)?),
-            InputSel::Memory(f, _) => Some(f.clone()),
+            InputSel::File(p) => Some(InputFile::read(&p)?),
+            InputSel::Memory(f, _) => Some(f),
         };
         self.set_busy(Some(format!("Building {stem} from the map and packs …")));
-        let session = gearbox_search::session::open(&self.packs, &source.0, given.as_ref())?;
+        let session = gearbox_search::session::open(&self.packs, map, given.as_ref())?;
         let inputs = given.unwrap_or_else(|| InputFile::blank(session.race_ms()));
         self.set_busy(Some(format!("Reading the collision world of {stem} …")));
         let (world, world_error) = match catch_unwind(AssertUnwindSafe(|| display::extract(&session))) {
@@ -210,15 +152,8 @@ impl Worker {
             Err(p) => (World::default(), Some(panic_message(&*p))),
         };
         let origin = session.save();
-        self.start(Opened { runner: session, inputs, world, world_error, origin }, &stem, sel, len)
-    }
-
-    fn start(&mut self, o: Opened, stem: &str, sel: &InputSel, len: Option<usize>) -> Result<Exit> {
-        let Opened { runner, inputs, world, world_error, origin } = o;
-        let race_ms0 = runner.race_ms();
-        let stem = stem.to_string();
+        let race_ms0 = session.race_ms();
         let len = len.unwrap_or_else(|| default_len(&inputs, race_ms0)).clamp(1, MAX_TICKS);
-        let info = SessionInfo { stem, inputs_label: sel.label(), race_ms0 };
         let mut s = Simulation {
             race_ms0,
             inputs: Arc::new(inputs.clone()),
@@ -229,7 +164,7 @@ impl Worker {
             stop_at: None,
             probe: None,
             start: None,
-            runner,
+            runner: session,
         };
         let f0 = Frame::read(&s.runner, Controls::default());
         s.save_state();
@@ -241,38 +176,40 @@ impl Worker {
             sh.busy = None;
             sh.savestates = 1;
         }
-        let _ = self.events.send(Event::Opened {
-            info,
+        let _ = self.events.send(Ok(Opened {
+            stem,
+            inputs_label,
+            race_ms0,
             world: Arc::new(world),
             inputs,
             len,
             world_error,
-            origin: origin.clone(),
-        });
+            origin,
+        }));
         (self.notify)();
         self.session(s)
     }
 
-    fn session(&mut self, mut s: Simulation) -> Result<Exit> {
+    fn session(&mut self, mut s: Simulation) -> Result<()> {
         loop {
             let busy = s.has_work(&self.shared);
             let mut cmds = Vec::new();
             if !busy {
                 match self.rx.recv() {
                     Ok(c) => cmds.push(c),
-                    Err(_) => return Ok(Exit::Closed),
+                    Err(_) => return Ok(()),
                 }
             }
             loop {
                 match self.rx.try_recv() {
                     Ok(c) => cmds.push(c),
                     Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => return Ok(Exit::Closed),
+                    Err(TryRecvError::Disconnected) => return Ok(()),
                 }
             }
-            for c in cmds {
+            let last_edit = cmds.last().map(|(edit, _)| *edit);
+            for (_, c) in cmds {
                 match c {
-                    Command::Open { source, inputs, len } => return Ok(Exit::Open(source, inputs, len)),
                     Command::Simulate { inputs, from_tick, len, hold } => {
                         s.edit(&self.shared, inputs, from_tick, len, hold)
                     }
@@ -280,9 +217,16 @@ impl Worker {
                     Command::SetStart { start } => s.set_start(&self.shared, start),
                 }
             }
+            let edited = last_edit.is_some_and(|edit| {
+                let mut shared = self.shared.lock().unwrap();
+                std::mem::replace(&mut shared.applied_edit, edit) != edit
+            });
             if s.simulate_chunk(&self.shared) {
                 (self.notify)();
                 continue;
+            }
+            if edited {
+                (self.notify)();
             }
             if let Some((tick, branches)) = s.probe.take() {
                 let p = s.run_probe(tick, branches, &self.shared);

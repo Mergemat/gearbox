@@ -4,7 +4,6 @@ pub mod blockinfo;
 mod car_aux;
 pub mod car_model;
 pub mod catalog;
-mod classes;
 pub mod crypto;
 pub mod embedded;
 pub mod install;

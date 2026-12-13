@@ -26,15 +26,8 @@ pub fn new_vehicle(
     dyna: &mut Dyna,
 ) -> Result<Vehicle> {
     ensure!(start.collision_manager < state.collision_world.len(), "missing vehicle collision manager");
-    let template = assets
-        .template
-        .compound()
-        .and_then(|id| state.compound_instance.get(id.index()))
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("missing car compound template"))?;
-    let transforms = template.transforms;
-    let tags = template.tags;
-    let shape = geometry::instance(template.base, transforms, tags, state);
+    let template = assets.collision_template(state)?;
+    let shape = geometry::instance(template.base, template.transforms, template.tags, state);
     let mut vehicle = spawn::constructed(start.entity);
     vehicle.shape = Some(shape);
     vehicle.quat = gearbox_engine::Quat::from_mat3(&start.pose.rot);

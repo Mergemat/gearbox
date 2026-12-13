@@ -464,7 +464,7 @@ impl Editor {
                     "route-row".into(),
                     self.sel == Sel::Route,
                     type_icon("icons/route.svg", theme::PIN),
-                    crate::ui::route::route_title(self),
+                    self.route_title(),
                     String::new(),
                     t,
                     None,

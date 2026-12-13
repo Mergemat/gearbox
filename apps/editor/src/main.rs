@@ -3,6 +3,8 @@ mod background;
 mod bundle;
 mod camera;
 mod catalog;
+mod commands;
+mod compare;
 mod doc;
 mod engine;
 mod first_run;
@@ -12,12 +14,12 @@ mod gizmo;
 #[cfg(test)]
 mod headless;
 mod lab;
-mod mapcards;
 mod materials;
 mod memo;
 #[cfg(feature = "headless")]
 mod offscreen;
 mod optimize;
+mod options;
 mod picker;
 mod project;
 mod replay;
@@ -28,80 +30,18 @@ mod sim;
 mod stats;
 mod theme;
 mod theme_icons;
+mod timeline;
 mod ui;
 mod visual;
 
 use std::path::PathBuf;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result};
 use gpui::{App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 
-use app::{Editor, Options};
+use app::Editor;
 use gfx::renderer::{Composite, Gpu, Renderer};
-
-fn parse() -> Result<Options> {
-    let mut o = Options::default();
-    let mut it = std::env::args().skip(1);
-    while let Some(a) = it.next() {
-        let mut val = || it.next().with_context(|| format!("{a} needs a value"));
-        match a.as_str() {
-            "--inputs" => o.inputs = Some(Some(PathBuf::from(val()?))),
-            "--new" => o.inputs = Some(None),
-            "--project" => o.project = Some(PathBuf::from(val()?)),
-            "--ghost" => o.ghost = Some(PathBuf::from(val()?)),
-            "--composite" => {
-                o.composite = Some(match val()?.as_str() {
-                    "surface" => Composite::Surface,
-                    "image" => Composite::Image,
-                    v => bail!("--composite surface|image, not {v}"),
-                })
-            }
-            "--shot" => o.shot = Some(PathBuf::from(val()?)),
-            "--exit" => o.exit = true,
-            "--size" => {
-                let v = val()?;
-                let (w, h) = v.split_once('x').context("--size WxH")?;
-                o.size = Some([w.parse()?, h.parse()?]);
-            }
-            "--sync" => o.sync = true,
-            "--eye" | "--look" => {
-                let v = val()?;
-                let p: Vec<f32> = v
-                    .split(',')
-                    .map(str::parse)
-                    .collect::<Result<_, _>>()
-                    .with_context(|| format!("{a} x,y,z"))?;
-                let p: [f32; 3] = p.try_into().ok().with_context(|| format!("{a} x,y,z"))?;
-                if a == "--eye" {
-                    o.eye = Some(p);
-                } else {
-                    o.look = Some(p);
-                }
-            }
-            "--follow" => o.follow = true,
-            "--physics" => o.physics = true,
-            "--stadium" => o.stadium = true,
-            "--pick-map" => o.pick_map = true,
-            "--script" => o.script = Some(PathBuf::from(val()?)),
-            "--smoke" => o.smoke = true,
-            "--game" => o.game = Some(PathBuf::from(val()?)),
-            "--record" => o.record = Some(PathBuf::from(val()?)),
-            "--headless" => o.headless = true,
-            s if s.starts_with("--") => bail!("unknown option {s}"),
-            _ => o.map = Some(PathBuf::from(a)),
-        }
-    }
-    if o.script.is_some() && o.map.is_none() && o.project.is_none() {
-        bail!("--script needs a map or --project");
-    }
-    if o.headless && (o.script.is_none() && o.shot.is_none() || o.record.is_some()) {
-        bail!("--headless runs --script or --shot, without --record");
-    }
-    if o.headless && cfg!(not(feature = "headless")) {
-        bail!("--headless needs the editor built with --features headless");
-    }
-    Ok(o)
-}
+use options::Options;
 
 fn window_number(window: &gpui::Window) -> Option<isize> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -136,23 +76,29 @@ fn keep_on_screen(window: &gpui::Window) {
     }
 }
 
+fn script_home(dir: &std::path::Path) -> Result<tempfile::TempDir> {
+    std::fs::create_dir_all(dir).with_context(|| format!("creating script directory {}", dir.display()))?;
+    tempfile::Builder::new()
+        .prefix(".gearbox-")
+        .tempdir_in(std::path::absolute(dir)?)
+        .context("creating isolated script home")
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|a| a == "bundle") {
         return bundle::run(&args[1..]);
     }
-    let opts = parse()?;
+    let opts = options::parse(args)?;
     let game = match gearbox_packs::install::Game::locate(opts.game.as_deref()) {
         Ok(game) => Some(game),
-        Err(e) if opts.game.is_some() || opts.script.is_some() || opts.headless => return Err(e),
+        Err(e) if opts.game.is_some() || opts.scenario.is_some() || opts.headless => return Err(e),
         Err(_) => None,
     };
-    let home = match &opts.script {
-        Some(dir) => {
-            let home = std::path::absolute(dir)?.join("editor");
-            let _ = std::fs::remove_dir_all(&home);
-            home
-        }
+    let script_dir = opts.scenario.as_ref().and_then(options::Scenario::script_dir);
+    let scratch = script_dir.map(script_home).transpose()?;
+    let home = match &scratch {
+        Some(dir) => dir.path().join("editor"),
         None => gearbox_packs::install::data_dir().join("editor"),
     };
     let composite = opts.composite.unwrap_or(Composite::Surface);
@@ -178,7 +124,7 @@ fn main() -> Result<()> {
         if let Err(e) = theme::load_fonts(cx) {
             eprintln!("fonts: {e:#}");
         }
-        app::bind_keys(cx);
+        commands::bind_keys(cx);
         let start = move |game, cx: &mut App| open_editor(opts, game, home, scene, opened_rx, cx);
         match game {
             Some(game) => start(game, cx),
@@ -199,7 +145,7 @@ fn open_editor(
 ) {
     let [w, h] = opts.size.unwrap_or([1600.0, 980.0]);
     let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
-    let scripted = opts.script.is_some() || opts.record.is_some() || opts.shot.is_some();
+    let scripted = opts.automated();
     let handle = cx
         .open_window(
             WindowOptions {
@@ -258,4 +204,20 @@ fn percent_decoded(text: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn scripts_leave_existing_editor_directories_alone() {
+        let output = tempfile::tempdir().unwrap();
+        let editor = output.path().join("editor");
+        std::fs::create_dir(&editor).unwrap();
+        let first = super::script_home(output.path()).unwrap();
+        let second = super::script_home(output.path()).unwrap();
+        assert_ne!(first.path(), second.path());
+        assert_ne!(first.path(), editor);
+        drop((first, second));
+        assert!(editor.exists());
+    }
 }

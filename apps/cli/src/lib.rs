@@ -6,48 +6,47 @@ pub mod sandbox;
 pub mod setup;
 
 use std::path::PathBuf;
-use std::sync::OnceLock;
 
-use anyhow::Result;
-use gearbox_packs::install::Game;
-
-static GIVEN: OnceLock<Option<PathBuf>> = OnceLock::new();
-static FOUND: OnceLock<Game> = OnceLock::new();
+use anyhow::{Context, Result, ensure};
 
 pub fn take_game(args: &mut Vec<String>) -> Result<Option<PathBuf>> {
-    let mut given = None;
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == "--game" {
-            args.remove(i);
-            anyhow::ensure!(i < args.len(), "--game needs the Trackmania folder");
-            given = Some(PathBuf::from(args.remove(i)));
-        } else if let Some(dir) = args[i].strip_prefix("--game=") {
-            given = Some(PathBuf::from(dir));
-            args.remove(i);
+    let mut game = None;
+    let mut rest = Vec::with_capacity(args.len());
+    let mut it = std::mem::take(args).into_iter();
+    while let Some(arg) = it.next() {
+        let dir = if arg == "--game" {
+            it.next().context("--game needs the Trackmania folder")?
+        } else if let Some(dir) = arg.strip_prefix("--game=") {
+            dir.to_owned()
         } else {
-            i += 1;
+            rest.push(arg);
+            continue;
+        };
+        ensure!(game.is_none(), "specify --game only once");
+        ensure!(!dir.is_empty() && !dir.starts_with("--"), "--game needs the Trackmania folder");
+        game = Some(PathBuf::from(dir));
+    }
+    *args = rest;
+    Ok(game)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn game_selection_is_local_to_each_invocation() {
+        for (args, dir) in [
+            (vec!["--game", "one", "golden", "list"], Some("one")),
+            (vec!["golden", "list", "--game=two"], Some("two")),
+            (vec!["golden", "list"], None),
+        ] {
+            let mut args = args.into_iter().map(String::from).collect();
+            assert_eq!(take_game(&mut args).unwrap(), dir.map(PathBuf::from));
+            assert_eq!(args, ["golden", "list"]);
+        }
+        for args in [vec!["--game"], vec!["--game="], vec!["--game", "--dir"], vec!["--game=a", "--game=b"]] {
+            assert!(take_game(&mut args.into_iter().map(String::from).collect()).is_err());
         }
     }
-    Ok(given)
-}
-
-pub fn select_game(given: Option<PathBuf>) {
-    let _ = GIVEN.set(given);
-}
-
-pub fn given_game() -> Option<&'static std::path::Path> {
-    GIVEN.get().and_then(Option::as_deref)
-}
-
-pub fn game() -> Result<&'static Game> {
-    if let Some(game) = FOUND.get() {
-        return Ok(game);
-    }
-    let game = Game::locate(given_game())?;
-    Ok(FOUND.get_or_init(|| game))
-}
-
-pub fn packs() -> Result<PathBuf> {
-    Ok(game()?.packs.clone())
 }

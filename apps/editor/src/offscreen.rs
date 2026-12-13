@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use gpui::{AppContext, HeadlessAppContext, px, size};
 
-use crate::app::{self, Editor, Options};
+use crate::app::{self, Editor};
+use crate::options::Options;
 use crate::scene::Scene;
 
 const FRAME: Duration = Duration::from_micros(8_333);
@@ -20,7 +21,7 @@ pub fn run(opts: Options, game: gearbox_packs::install::Game, home: PathBuf, sce
     cx.allow_parking();
     cx.update(|cx| {
         crate::theme::load_fonts(cx)?;
-        app::bind_keys(cx);
+        crate::commands::bind_keys(cx);
         anyhow::Ok(())
     })?;
     let [w, h] = opts.size.unwrap_or([1600.0, 980.0]);
@@ -38,6 +39,14 @@ pub fn run(opts: Options, game: gearbox_packs::install::Game, home: PathBuf, sce
         })?;
         std::thread::sleep((now + FRAME).saturating_duration_since(Instant::now()));
     }
-    window.update(&mut cx, |e, _, _| e.quit_script())?;
-    Ok(())
+    window.update(&mut cx, |e, _, _| {
+        e.quit_script();
+        if let Some(error) = &e.open_error {
+            anyhow::bail!("{error}");
+        }
+        if let Some(script) = &e.script {
+            anyhow::ensure!(script.ctl.fails.is_empty(), "{}", script.ctl.fails.join("\n"));
+        }
+        Ok(())
+    })?
 }

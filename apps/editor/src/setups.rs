@@ -129,6 +129,9 @@ impl Editor {
     }
 
     pub fn find_setups(&mut self) {
+        if !self.document_open() {
+            return;
+        }
         let Some(origin) = self.origin.clone() else { return self.error("setups", "nothing open") };
         let Some((spot, from)) = self.setup_spot() else {
             return self.error("setups", "the run isn't simulated at the playhead yet");
@@ -148,7 +151,7 @@ impl Editor {
         let at = spot.tick;
         let need = at + ask.ticks + 100;
         if self.doc.len < need {
-            self.edit("setups: extend run", None, |d| d.len = need);
+            self.edit("setups: extend run", None, |d| d.set_len(need));
         }
         let state = match crate::background::reach(&origin, &self.doc.inputs, at, None) {
             Ok(s) => s,
@@ -228,7 +231,7 @@ impl Editor {
         let need = at + cell.controls.len() + 100;
         self.edit("try entry", None, |d| {
             d.remember("trying an entry");
-            d.len = d.len.max(need);
+            d.set_len(d.len.max(need));
         });
         self.place_start(StartState::from_placement(at, &cell.placement));
         self.set_ticks(

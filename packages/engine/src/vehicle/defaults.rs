@@ -127,7 +127,7 @@ pub fn reset_full_state(v: &mut Vehicle) {
     v.key = UNSET_KEY;
     v.model_key = UNSET_KEY;
     v.control_flags = 0;
-    v.model_choice = 0;
+    v.model_choice = ModelChoice::Start;
     v.control_entity = 0xffffffff;
     v.race_start = 0xffffffff;
     v.frozen_until = 0xffffffff;

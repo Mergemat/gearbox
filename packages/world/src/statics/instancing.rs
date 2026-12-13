@@ -1,4 +1,4 @@
-use crate::statics::model::{BlockKey, ModelSource};
+use crate::statics::model::{BlockKey, Catalog};
 pub mod clips;
 use anyhow::{Result, bail};
 
@@ -15,13 +15,13 @@ pub fn unit_coord(coord: [i32; 3], unit: [i32; 3], dir: u8, size: [u32; 3]) -> R
     Ok([coord[0] + x, coord[1] + y, coord[2] + z])
 }
 
-pub fn hidden_terrain(map: &gearbox_gbx::Map, src: &dyn ModelSource) -> Result<[Vec<bool>; 2]> {
+pub fn hidden_terrain(map: &gearbox_gbx::Map, src: &Catalog) -> Result<[Vec<bool>; 2]> {
     let mut columns = std::collections::HashMap::<_, Vec<_>>::new();
     for block in &map.blocks {
         if block.free.is_some() || !block.is_ground() {
             continue;
         }
-        let Some(geometry) = src.block_geometry(&BlockKey::of(block)) else { continue };
+        let Some(geometry) = src.geometry(&BlockKey::of(block)) else { continue };
         for &unit in &geometry.units {
             let coord = unit_coord(block.coord, unit, block.dir, geometry.size)?;
             if (0..3).any(|axis| coord[axis] < 0 || coord[axis] >= map.size[axis]) {
@@ -35,7 +35,7 @@ pub fn hidden_terrain(map: &gearbox_gbx::Map, src: &dyn ModelSource) -> Result<[
             .iter()
             .map(|block| {
                 if block.free.is_some()
-                    || !src.block_geometry(&BlockKey::of(block)).is_some_and(|geometry| geometry.terrain())
+                    || !src.geometry(&BlockKey::of(block)).is_some_and(|geometry| geometry.terrain())
                 {
                     return Ok(false);
                 }
@@ -73,14 +73,14 @@ pub struct Grid {
 }
 
 impl Grid {
-    pub fn new(map: &gearbox_gbx::Map, src: &dyn ModelSource) -> Result<Self> {
+    pub fn new(map: &gearbox_gbx::Map, src: &Catalog) -> Result<Self> {
         let mut cells: std::collections::HashMap<[i32; 3], Vec<(usize, usize)>> =
             std::collections::HashMap::new();
 
         let mut block_geometry = std::collections::HashMap::new();
         for (list, blocks) in [&map.blocks, &map.baked_blocks].into_iter().enumerate() {
             for (i, block) in blocks.iter().enumerate() {
-                let Some(geometry) = src.block_geometry(&BlockKey::of(block)) else { continue };
+                let Some(geometry) = src.geometry(&BlockKey::of(block)) else { continue };
                 if geometry.kind == crate::statics::model::catalog::GeometrySource::Clip {
                     continue;
                 }
@@ -108,7 +108,7 @@ impl Grid {
     ) -> Option<&'m gearbox_gbx::map::Block> {
         cell.iter().find_map(|&key| {
             let block = Grid::block(map, key);
-            (block.flags & 0x1000_0000 == 0 && !self.geometry[&key].terrain()).then_some(block)
+            (!block.is_ghost() && !self.geometry[&key].terrain()).then_some(block)
         })
     }
 }
@@ -137,7 +137,7 @@ pub fn clip_parent<'m>(
     };
     let c = neighbour(block.coord, dir);
     let cell = grid.cells.get(&c).map(|v| v.as_slice()).unwrap_or(&[]);
-    if block.flags & 0x1000_0000 != 0 {
+    if block.is_ghost() {
         let face = match geometry.clip_type {
             2 => 4,
             3 => 5,
@@ -145,7 +145,7 @@ pub fn clip_parent<'m>(
         };
         for &k in cell {
             let parent = Grid::block(map, k);
-            if parent.flags & 0x1000_0000 == 0 {
+            if !parent.is_ghost() {
                 continue;
             }
             let Some(parent_geometry) = grid.geometry.get(&k) else { continue };

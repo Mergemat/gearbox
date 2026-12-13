@@ -1,15 +1,10 @@
-pub mod aim;
 pub mod car;
-pub mod compare;
 pub mod console;
-pub mod dopesheet;
 pub mod inspector;
 pub mod menus;
 pub mod outliner;
 pub mod panes;
-pub mod projects;
 pub mod route;
-pub mod search;
 pub mod setups;
 pub mod solve;
 pub mod viewport;
@@ -25,6 +20,7 @@ use gpui::{
 };
 
 use crate::app::*;
+use crate::commands::*;
 use crate::theme::{self, c};
 use widgets::{muted, tip};
 
@@ -37,7 +33,7 @@ impl Render for Editor {
         self.automate(window, cx);
         self.ui_frame_start = Some(crate::stats::thread_cpu_ms());
         self.begin_pane(panes::PaneKind::Root);
-        if self.playing || self.drag.is_some() || self.camera_moving() {
+        if self.transport.playing() || self.drag.is_some() || self.camera_moving() {
             self.animate(window, cx);
         }
         if self.status.as_ref().is_some_and(|s| s.2.elapsed() > Duration::from_secs(6)) {
@@ -51,7 +47,7 @@ impl Render for Editor {
         if matches!(self.drag, Some(Drag::Fly { .. })) {
             ctx += " Fly";
         }
-        if self.record_mode && self.playing {
+        if self.transport.recording() {
             ctx += " Drive";
         }
         let root = div()
@@ -91,6 +87,13 @@ impl Render for Editor {
             .child(panes::cached(&title, StyleRefinement::default().h(px(40.0)).w_full().flex_none()));
         let root = if self.projects_open {
             root.child(self.projects_screen(window, cx))
+        } else if !self.document_open() {
+            let panel = div().flex_1().flex().items_center().justify_center().p(px(24.0));
+            root.child(if let Some(error) = &self.open_error {
+                panel.child(viewport::open_error_card(error))
+            } else {
+                panel.child(muted(self.loading.clone().unwrap_or_default()).text_size(px(theme::FS_EMPH)))
+            })
         } else {
             let (left, rw, bh) = (self.layout.left, self.layout.right, self.layout.bottom);
             root.child(
@@ -180,6 +183,37 @@ impl Editor {
                 ))
             };
         }
+        let d = on!(d, OpenMap, |e, _, _| e.show_maps(None));
+        let d = on!(d, PmUp, |e, _, _| e.pm_step(-1, true));
+        let d = on!(d, PmDown, |e, _, _| e.pm_step(1, true));
+        let d = on!(d, PmLeft, |e, _, _| e.pm_step(-1, false));
+        let d = on!(d, PmRight, |e, _, _| e.pm_step(1, false));
+        let d = on!(d, PmOpen, |e, _, cx| e.pm_open_selected(cx));
+        let d = on!(d, PmRename, |e, _, _| e.pm_rename_selected());
+        let d = on!(d, PmDuplicate, |e, _, _| {
+            if let Some(p) = e.pm.selected.clone().filter(|_| !e.pm.picking_map) {
+                e.duplicate_project(&p);
+            }
+        });
+        let d = on!(d, PmTrash, |e, _, _| {
+            if let Some(p) = e.pm.selected.clone().filter(|_| !e.pm.picking_map) {
+                e.trash_project(&p);
+            }
+        });
+        let d = on!(d, PmUndo, |e, _, _| e.untrash_project());
+        let d = on!(d, PmFind, |e, _, _| e.begin_edit("pm.filter"));
+        let d = on!(d, PmBack, |e, _, _| e.pm_back());
+        let d = on!(d, PmBrowse, |e, _, cx| e.prompt_map_file(cx));
+        let d = on!(d, PmShow, |e, _, _| {
+            if let Some(p) = e.pm_selected_path() {
+                crate::project::browser::reveal(&p);
+            }
+        });
+        let d = on!(d, OpenProject, |e, _, _| e.show_projects());
+        let d = d.on_action(|_: &Quit, _: &mut Window, cx: &mut gpui::App| quit(cx));
+        if self.projects_open || !self.document_open() {
+            return d;
+        }
         let d = on!(d, TogglePlay, |e, _, _| e.toggle_play());
         let d = on!(d, StepBack, |e, _, _| e.step(-1));
         let d = on!(d, StepForward, |e, _, _| e.step(1));
@@ -188,14 +222,14 @@ impl Editor {
         let d = on!(d, PrevMarker, |e, _, _| {
             let c = e.cursor;
             if let Some(k) = e.markers().into_iter().rev().find(|k| *k < c) {
-                e.playing = false;
+                e.pause();
                 e.set_cursor(k);
             }
         });
         let d = on!(d, NextMarker, |e, _, _| {
             let c = e.cursor;
             if let Some(k) = e.markers().into_iter().find(|k| *k > c) {
-                e.playing = false;
+                e.pause();
                 e.set_cursor(k);
             }
         });
@@ -252,51 +286,15 @@ impl Editor {
         let d = on!(d, TogglePhysics, |e, _, _| e.show.physics = !e.show.physics);
         let d = on!(d, ToggleStadium, |e, _, _| e.show.stadium = !e.show.stadium);
         let d = on!(d, ToggleContacts, |e, _, _| e.show.contacts = !e.show.contacts);
-        let d = on!(d, ToggleRecord, |e, _, _| {
-            e.record_mode = !e.record_mode;
-            if !e.record_mode {
-                e.stop_recording();
-            }
-            let m = if e.record_mode {
-                "record mode: Space records from the cursor; arrows/WASD drive, Shift half steer"
-            } else {
-                "record mode off"
-            };
-            e.info("edit", m);
-        });
+        let d = on!(d, ToggleRecord, |e, _, _| e.toggle_record_mode());
         let d = on!(d, RunSearch, |e, _, _| {
-            e.job = "Search".into();
+            e.job = crate::optimize::SearchJob::Search;
             e.start_search();
         });
         let d = on!(d, StopSearch, |e, _, _| e.search.stop());
-        let d = on!(d, OpenMap, |e, _, _| e.show_maps(None));
-        let d = on!(d, PmUp, |e, _, _| e.pm_step(-1, true));
-        let d = on!(d, PmDown, |e, _, _| e.pm_step(1, true));
-        let d = on!(d, PmLeft, |e, _, _| e.pm_step(-1, false));
-        let d = on!(d, PmRight, |e, _, _| e.pm_step(1, false));
-        let d = on!(d, PmOpen, |e, _, cx| e.pm_open_selected(cx));
-        let d = on!(d, PmRename, |e, _, _| e.pm_rename_selected());
-        let d = on!(d, PmDuplicate, |e, _, _| {
-            if let Some(p) = e.pm.selected.clone().filter(|_| !e.pm.picking_map) {
-                e.duplicate_project(&p);
-            }
+        let d = on!(d, SaveProject, |e, _, _| {
+            e.save_project();
         });
-        let d = on!(d, PmTrash, |e, _, _| {
-            if let Some(p) = e.pm.selected.clone().filter(|_| !e.pm.picking_map) {
-                e.trash_project(&p);
-            }
-        });
-        let d = on!(d, PmUndo, |e, _, _| e.untrash_project());
-        let d = on!(d, PmFind, |e, _, _| e.begin_edit("pm.filter"));
-        let d = on!(d, PmBack, |e, _, _| e.pm_back());
-        let d = on!(d, PmBrowse, |e, _, cx| e.prompt_map_file(cx));
-        let d = on!(d, PmShow, |e, _, _| {
-            if let Some(p) = e.pm_selected_path() {
-                projects::reveal(&p);
-            }
-        });
-        let d = on!(d, OpenProject, |e, _, _| e.show_projects());
-        let d = on!(d, SaveProject, |e, _, _| e.save_project(None));
         let d = on!(d, SaveProjectAs, |e, _, _| {
             if let Some(p) = e.project_path.clone() {
                 e.duplicate_project(&p);
@@ -317,12 +315,11 @@ impl Editor {
         });
         let d = on!(d, CommandPalette, |e, _, _| e.open_palette());
         let d = on!(d, SimulateFromHere, |e, _, _| e.simulate_from_start());
-        let d = on!(d, UseSelectionAsWindow, |e, _, _| {
+        on!(d, UseSelectionAsWindow, |e, _, _| {
             if let Some(r) = e.tick_sel.clone() {
                 e.spec.from = r.start;
             }
-        });
-        d.on_action(|_: &Quit, _: &mut Window, cx: &mut gpui::App| quit(cx))
+        })
     }
 
     pub fn escape(&mut self) {
@@ -365,7 +362,7 @@ impl Editor {
         match self.start_tick() {
             Some(t) => {
                 self.set_cursor(t);
-                self.playing = false;
+                self.pause();
                 self.toggle_play();
                 self.info("sim", format!("simulating from the start state (tick {t})"));
             }
@@ -403,18 +400,13 @@ impl Editor {
             }
             return;
         }
-        if self.record_mode && self.playing {
+        if self.transport.recording() {
             if key == "space" {
                 self.toggle_play();
-            } else if let Some(k) = drive_key(key) {
-                match k {
-                    0 => self.drive.gas = true,
-                    1 => self.drive.brake = true,
-                    2 => self.drive.left = true,
-                    _ => self.drive.right = true,
-                }
+            } else if let Some(drive) = self.transport.drive() {
+                drive.set(key, true);
+                drive.half = e.keystroke.modifiers.shift;
             }
-            self.drive.half = e.keystroke.modifiers.shift;
             cx.stop_propagation();
             cx.notify();
         }
@@ -434,13 +426,9 @@ impl Editor {
         if let Some(k) = k {
             self.fly_keys[k] = false;
         }
-        if let Some(k) = drive_key(key) {
-            match k {
-                0 => self.drive.gas = false,
-                1 => self.drive.brake = false,
-                2 => self.drive.left = false,
-                _ => self.drive.right = false,
-            }
+        if let Some(drive) = self.transport.drive() {
+            drive.set(key, false);
+            drive.half = e.keystroke.modifiers.shift;
         }
         if matches!(self.drag, Some(Drag::Fly { .. })) {
             self.redraw_view(cx);
@@ -696,8 +684,8 @@ impl Editor {
     }
 
     pub fn title_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let name = match (&self.sim.info, &self.map) {
-            (Some(i), _) => i.stem.clone(),
+        let name = match (&self.sim.stem, &self.map) {
+            (Some(stem), _) => stem.clone(),
             (None, Some(m)) if self.open_error.is_some() => crate::catalog::map_stem(m).unwrap_or_default(),
             _ => "Opening\u{2026}".to_string(),
         };
@@ -708,7 +696,7 @@ impl Editor {
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
         };
         let dirty = self.dirty_doc();
-        let in_editor = !self.projects_open && self.map.is_some();
+        let in_editor = !self.projects_open && self.document_open();
         let icon_btn = |id: String, icon: &'static str, on: bool| {
             div()
                 .id(gpui::ElementId::Name(id.clone().into()))
@@ -814,7 +802,9 @@ impl Editor {
                             None,
                             std::rc::Rc::new(|e: &mut Editor, _: &mut Context<Editor>| e.show_maps(None)),
                         ));
-                        if let Some(p) = this.project_path.clone().filter(|p| p.exists()) {
+                        if let Some(p) =
+                            this.project_path.clone().filter(|p| this.document_open() && p.exists())
+                        {
                             let (p1, p2, p3) = (p.clone(), p.clone(), p);
                             items.push((
                                 "-".into(),
@@ -841,7 +831,7 @@ impl Editor {
                                 "Show in Finder".into(),
                                 None,
                                 std::rc::Rc::new(move |_: &mut Editor, _: &mut Context<Editor>| {
-                                    projects::reveal(&p3)
+                                    crate::project::browser::reveal(&p3)
                                 }),
                             ));
                         }
@@ -867,7 +857,7 @@ impl Editor {
                                     label,
                                     None,
                                     std::rc::Rc::new(move |e: &mut Editor, cx: &mut Context<Editor>| {
-                                        e.open_listed(&x.path, cx)
+                                        e.open_project(&x.path, cx)
                                     }),
                                 ));
                             }
@@ -899,7 +889,7 @@ impl Editor {
         };
         let search = {
             let l = self.search.live.lock().unwrap();
-            if l.running { format!("searching \u{00b7} {} tries", l.attempts) } else { String::new() }
+            if l.running() { format!("searching \u{00b7} {} tries", l.attempts) } else { String::new() }
         };
         let fps = {
             let i = self.stats.interval.pct(0.5);
@@ -921,10 +911,14 @@ impl Editor {
             .border_color(c(theme::HAIRLINE))
             .when(!sim.is_empty(), |d| d.child(cell(sim)))
             .when(!search.is_empty(), |d| d.child(cell(search).text_color(c(theme::PIN))))
-            .when(self.record_mode, |d| {
+            .when(self.transport.armed(), |d| {
                 d.child(
-                    cell(if self.playing { "\u{25cf} REC".into() } else { "record mode".into() })
-                        .text_color(c(theme::ERROR)),
+                    cell(if self.transport.recording() {
+                        "\u{25cf} REC".into()
+                    } else {
+                        "record mode".into()
+                    })
+                    .text_color(c(theme::ERROR)),
                 )
             })
             .child(div().flex_1().min_w_0().truncate().children(status.map(|(t, l)| {
@@ -1132,7 +1126,8 @@ impl Editor {
                 })
                 .collect();
         let browse: std::rc::Rc<dyn Fn(&mut Editor, &mut Context<Editor>)> =
-            std::rc::Rc::new(move |_: &mut Editor, cx: &mut Context<Editor>| {
+            std::rc::Rc::new(move |app: &mut Editor, cx: &mut Context<Editor>| {
+                let Some(world) = app.world.as_ref().map(std::sync::Arc::downgrade) else { return };
                 let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
                     files: true,
                     directories: false,
@@ -1144,7 +1139,20 @@ impl Editor {
                         && let Some(p) = paths.into_iter().next()
                     {
                         let _ = this.update(cx, |app, cx| {
-                            if ghost { app.add_ghost(&p) } else { app.import_replay(&p, cx) }
+                            if !app.document_open()
+                                || app.projects_open
+                                || app
+                                    .world
+                                    .as_ref()
+                                    .is_none_or(|current| !world.ptr_eq(&std::sync::Arc::downgrade(current)))
+                            {
+                                return;
+                            }
+                            if ghost {
+                                app.add_ghost(&p);
+                            } else {
+                                app.import_replay(&p, cx)
+                            }
                         });
                     }
                 })

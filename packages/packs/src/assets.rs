@@ -132,30 +132,7 @@ pub struct ModifierRef<'a> {
 
 pub const TRACK_WALL: &str = "Stadium\\Media\\Material\\TrackWall.Material.Gbx";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Car {
-    Sport,
-    Snow,
-    Rally,
-    Desert,
-}
-
-impl Car {
-    pub const ALL: [Car; 4] = [Car::Sport, Car::Snow, Car::Rally, Car::Desert];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Car::Sport => "CarSport",
-            Car::Snow => "CarSnow",
-            Car::Rally => "CarRally",
-            Car::Desert => "CarDesert",
-        }
-    }
-
-    pub fn from_name(name: &str) -> Option<Car> {
-        Car::ALL.into_iter().find(|c| c.name().eq_ignore_ascii_case(name))
-    }
-}
+pub use gearbox_engine::vehicle::Car;
 
 #[derive(Clone)]
 pub struct Assets {
@@ -195,10 +172,7 @@ fn item_files(index: &Index) -> HashMap<String, Vec<String>> {
     files
 }
 
-pub fn block_name(path: &str) -> &str {
-    let f = path.rsplit(['\\', '/']).next().unwrap_or(path);
-    f.split('.').next().unwrap_or(f)
-}
+pub use crate::packs::block_name;
 
 impl Assets {
     pub fn from_packs(set: &crate::packs::PackSet, filters: &[&str]) -> Result<Self> {
@@ -243,36 +217,19 @@ impl Assets {
         let index: Index =
             serde_json::from_slice(&std::fs::read(dir.join("index.json")).context("index.json")?)?;
         let b = std::fs::read(dir.join("surfaces.bin")).context("surfaces.bin")?;
-        ensure!(b.starts_with(MAGIC), "surfaces.bin: bad magic");
-        let n = u32::from_le_bytes(b[8..12].try_into().unwrap()) as usize;
+        let mut reader = gearbox_gbx::reader::Reader::new(&b);
+        ensure!(reader.bytes(MAGIC.len())? == MAGIC, "surfaces.bin: bad magic");
+        let n = reader.u32()? as usize;
+        ensure!(n == index.surfaces.len(), "surfaces.bin: {n} surfaces, index has {}", index.surfaces.len());
         let mut surfaces = Vec::with_capacity(n);
-        let mut p = 12;
         for i in 0..n {
-            let len = u32::from_le_bytes(b.get(p..p + 4).context("truncated")?.try_into().unwrap()) as usize;
-            surfaces.push(
-                crate::surface::decode(b.get(p + 4..p + 4 + len).context("truncated")?)
-                    .with_context(|| format!("surface {i}"))?,
-            );
-            p += 4 + len;
+            let len = reader.u32()? as usize;
+            surfaces
+                .push(crate::surface::decode(reader.bytes(len)?).with_context(|| format!("surface {i}"))?);
         }
-        let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
-        for (path, block) in &index.blocks {
-            by_name
-                .entry(block.name.as_deref().unwrap_or_else(|| block_name(path)).to_ascii_lowercase())
-                .or_default()
-                .push(path.clone());
-        }
-        for v in by_name.values_mut() {
-            v.sort_by_key(|p| (p.contains("\\Deprecated\\"), !p.starts_with("Stadium\\"), p.clone()));
-        }
-        Ok(Assets {
-            dir: dir.to_owned(),
-            item_files: item_files(&index),
-            index,
-            surfaces: Arc::new(surfaces),
-            extra_surfaces: Vec::new(),
-            by_name,
-        })
+        let mut assets = Self::from_catalog(Catalog { index, surfaces });
+        assets.dir = dir.to_owned();
+        Ok(assets)
     }
 
     pub fn surface(&self, id: usize) -> &Surface {

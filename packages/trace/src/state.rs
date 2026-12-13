@@ -28,21 +28,7 @@ impl fmt::Debug for F32 {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct Controls {
-    pub gas: f32,
-    pub brake: f32,
-    pub steer: f32,
-}
-
-impl Controls {
-    pub fn bits(self) -> [u32; 3] {
-        [self.gas.to_bits(), self.brake.to_bits(), self.steer.to_bits()]
-    }
-    pub fn from_bits(b: [u32; 3]) -> Self {
-        Self { gas: f32::from_bits(b[0]), brake: f32::from_bits(b[1]), steer: f32::from_bits(b[2]) }
-    }
-}
+pub use gearbox_engine::Controls;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Body {

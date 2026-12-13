@@ -52,7 +52,7 @@ impl Editor {
             Sel::Setup(id) => {
                 (self.doc.setup(id).map_or("Setup".into(), |s| s.name.clone()), self.setup_props(id, cx))
             }
-            Sel::Route => (format!("Route  {}", crate::ui::route::route_title(self)), self.route_props(cx)),
+            Sel::Route => (format!("Route  {}", self.route_title()), self.route_props(cx)),
             Sel::Candidate(id) => (format!("Candidate #{id}"), self.candidate_props(id, cx)),
             Sel::Current => (self.doc.run_name.clone(), self.current_run_props(cx)),
             Sel::None => ("Playhead".into(), self.car_props(cx)),
@@ -763,7 +763,7 @@ impl Editor {
                                     this.edit("make run current", None, |d| {
                                         d.remember("switching runs");
                                         d.inputs = r.inputs.clone();
-                                        d.len = r.len;
+                                        d.set_len(r.len);
                                         d.start = r.start.clone();
                                         d.run_origin = r.origin.clone();
                                         d.run_name = r.name.clone();

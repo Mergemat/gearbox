@@ -76,12 +76,3 @@ impl Editor {
         v
     }
 }
-
-pub fn capital(s: &str) -> String {
-    let mut c = s.chars();
-    c.next().map_or(String::new(), |f| f.to_uppercase().collect::<String>() + c.as_str())
-}
-
-pub fn route_title(e: &Editor) -> String {
-    format!("{} \u{2192} {}", e.route_from_name(), e.route_to_name())
-}

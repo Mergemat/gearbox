@@ -13,10 +13,26 @@ use crate::{
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Controls {
     pub gas: f32,
     pub brake: f32,
     pub steer: f32,
+}
+
+impl From<Controls> for InputState {
+    fn from(c: Controls) -> Self {
+        Self { bits: InputBits::REPLAY, axes: [c.steer, c.gas, c.brake, 0.0], ..Default::default() }
+    }
+}
+
+impl Controls {
+    pub fn bits(self) -> [u32; 3] {
+        [self.gas.to_bits(), self.brake.to_bits(), self.steer.to_bits()]
+    }
+    pub fn from_bits(b: [u32; 3]) -> Self {
+        Self { gas: f32::from_bits(b[0]), brake: f32::from_bits(b[1]), steer: f32::from_bits(b[2]) }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,7 +64,7 @@ pub struct VehicleAssets {
 
 #[derive(Clone, Debug)]
 pub struct VehicleModel {
-    pub car: u8,
+    pub car: crate::vehicle::Car,
     pub assets: VehicleAssets,
     pub spawn: spawn::Assets,
     pub body: crate::dyna::DynaModel,
@@ -81,7 +97,7 @@ pub struct SessionConfig {
 }
 
 impl SessionConfig {
-    pub fn model(&self, choice: u8) -> &VehicleModel {
+    pub fn model(&self, choice: crate::vehicle::ModelChoice) -> &VehicleModel {
         self.models[choice as usize].as_ref().expect("session car model")
     }
 }
@@ -112,25 +128,15 @@ const STEER_LIMIT_EPSILON: f32 = 0.00001;
 
 impl Session {
     pub fn step(&mut self, controls: Controls) {
-        let input = InputState {
-            bits: InputBits::REPLAY,
-            axes: [controls.steer, controls.gas, controls.brake, 0.0],
-            ..Default::default()
-        };
-        self.step_with_input(controls, input);
+        self.step_with_input(controls, controls.into());
     }
 
     pub fn step_applied(&mut self, controls: Controls) {
-        let input = InputState {
-            bits: InputBits::REPLAY,
-            axes: [controls.steer, controls.gas, controls.brake, 0.0],
-            ..Default::default()
-        };
-        self.advance(controls, input);
+        self.advance(controls, controls.into());
     }
 
     pub fn step_with_input(&mut self, mut controls: Controls, input: InputState) {
-        let previous = std::mem::replace(&mut self.input, input);
+        let previous = self.input;
         let tuning = &self.config.model(self.vehicle.model_choice).assets.tuning;
         if tuning.action_key_steer_limits != 0 {
             let limit = &mut self.vehicle.steer_limit;

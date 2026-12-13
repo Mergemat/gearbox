@@ -1,5 +1,7 @@
 pub mod absorb;
 pub mod before;
+mod car;
+pub use car::{Car, ModelChoice};
 pub mod contact_response;
 pub mod contacts;
 pub mod effects;
@@ -217,8 +219,8 @@ pub struct Vehicle {
     pub key: u32,
     pub model_key: u32,
     pub control_flags: u32,
-    pub model_choice: u8,
-    pub pending_car_changes: Vec<u8>,
+    pub model_choice: ModelChoice,
+    pub pending_car_changes: Vec<ModelChoice>,
     pub control_entity: u32,
     pub race_start: u32,
     pub frozen_until: u32,

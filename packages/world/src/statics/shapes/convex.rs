@@ -1,3 +1,4 @@
+use super::cross;
 use anyhow::{Result, ensure};
 use gearbox_engine::{
     Aabb, Vec3,
@@ -95,8 +96,4 @@ pub(super) fn read(raw: &[u8], material: u16) -> Result<Convex> {
         e[2] = axis(&mut hull.directions, d);
     }
     Ok(hull)
-}
-
-fn cross(a: Vec3, b: Vec3) -> Vec3 {
-    Vec3::new(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
 }

@@ -9,26 +9,23 @@ mod convex;
 pub fn mesh_create(
     shapes: &mut Vec<Shape>,
     vertices: &[[f32; 3]],
-    triangles: &[[u8; 16]],
+    triangles: Vec<Triangle>,
     main_dir: [f32; 3],
+    scale: f32,
 ) -> Result<u32, String> {
     let id = shapes.len() as u32;
-    let triangles = triangles
-        .iter()
-        .map(|t| Triangle {
-            verts: std::array::from_fn(|i| u32::from_le_bytes(std::array::from_fn(|byte| t[i * 4 + byte]))),
-            surface: t[12],
-            gameplay: t[13],
-            tie_break: u16::from_le_bytes([t[14], t[15]]),
-        })
-        .collect::<Vec<_>>();
     if triangles.iter().any(|triangle| triangle.verts.iter().any(|&i| i as usize >= vertices.len())) {
         return Err("mesh triangle vertex index out of bounds".into());
     }
     shapes.push(Shape {
         main_dir: Vec3::from_array(main_dir),
         geometry: Geometry::Mesh(Mesh {
-            vertices: vertices.iter().copied().map(Vec3::from_array).collect(),
+            vertices: vertices
+                .iter()
+                .copied()
+                .map(Vec3::from_array)
+                .map(|v| if scale == 1.0 { v } else { v * scale })
+                .collect(),
             triangles,
             cooked: Vec::new(),
             tree: Tree { bounds: Aabb::default(), ..Tree::default() },

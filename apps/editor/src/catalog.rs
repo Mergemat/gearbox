@@ -36,7 +36,7 @@ pub fn scan_maps(game: &gearbox_packs::install::Game) -> Vec<PathBuf> {
     maps
 }
 
-pub fn inputs_for_map(home: &Path, map: &Path) -> Option<PathBuf> {
+fn inputs_for_map(home: &Path, map: &Path) -> Option<PathBuf> {
     let stem = map_stem(map)?;
     let dir = home.join("inputs");
     let exact = dir.join(format!("{stem}.txt.in"));
@@ -64,4 +64,10 @@ pub fn inputs_for_map(home: &Path, map: &Path) -> Option<PathBuf> {
         .collect();
     found.sort();
     found.into_iter().next()
+}
+
+impl crate::engine::session::InputSel {
+    pub fn for_map(home: &Path, map: &Path) -> Self {
+        inputs_for_map(home, map).map_or(Self::New, Self::File)
+    }
 }

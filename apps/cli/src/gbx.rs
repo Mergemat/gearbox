@@ -15,7 +15,7 @@ pub const USAGE: &str = "usage:
   gearbox replay-inputs <file.Replay.Gbx> <out> [map]   first ghost's applied controls as an inputs file
   gearbox body <file.Gbx> <out>                 write the decompressed body";
 
-pub fn main(args: Vec<String>) -> Result<()> {
+pub fn main(args: Vec<String>, game: Option<&std::path::Path>) -> Result<()> {
     match args.first().map(String::as_str) {
         Some("replay") if args.len() > 1 => {
             for path in &args[1..] {
@@ -52,9 +52,12 @@ pub fn main(args: Vec<String>) -> Result<()> {
             }
             Ok(())
         }
-        Some("replay-inputs") if args.len() == 3 || args.len() == 4 => {
-            replay_inputs(args[1].clone().into(), args[2].clone().into(), args.get(3).map(PathBuf::from))
-        }
+        Some("replay-inputs") if args.len() == 3 || args.len() == 4 => replay_inputs(
+            game,
+            args[1].clone().into(),
+            args[2].clone().into(),
+            args.get(3).map(PathBuf::from),
+        ),
         Some("body") if args.len() == 3 => {
             let bytes = std::fs::read(&args[1])?;
             let c = gearbox_gbx::Container::parse(&bytes)?;
@@ -199,7 +202,12 @@ fn summary(path: PathBuf) -> Result<()> {
     Ok(())
 }
 
-fn replay_inputs(path: PathBuf, out: PathBuf, map: Option<PathBuf>) -> Result<()> {
+fn replay_inputs(
+    game: Option<&std::path::Path>,
+    path: PathBuf,
+    out: PathBuf,
+    map: Option<PathBuf>,
+) -> Result<()> {
     let replay = load(&path)?;
     let record = gearbox_run::Record::from_replay(&replay)?;
     let map = match (map, replay.map_gbx.as_deref()) {
@@ -207,7 +215,7 @@ fn replay_inputs(path: PathBuf, out: PathBuf, map: Option<PathBuf>) -> Result<()
         (None, Some(embedded)) => Map::parse(embedded)?,
         (None, None) => bail!("{} has no embedded map; pass the map", path.display()),
     };
-    let packs = crate::game()?.open()?;
+    let packs = gearbox_packs::install::Game::locate(game)?.open()?;
     let run = record.applied(&map, &packs)?;
     run.write(&out)?;
     println!("wrote {} ticks from {} ms, start seed {:?}", run.controls.len(), run.t0, run.seed);

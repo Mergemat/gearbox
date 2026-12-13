@@ -1,12 +1,18 @@
+mod aim;
+mod editor;
+pub mod panel;
+
+pub use editor::SearchJob;
+
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use crate::engine::input::InputFile;
 use anyhow::{Result, bail, ensure};
 use gearbox_engine::Savestate;
+use gearbox_run::Run as InputFile;
 use gearbox_search::Body;
 use gearbox_search::optimize::{Move, MoveStats};
 use gearbox_search::pose::Placement;
@@ -23,22 +29,9 @@ pub enum ObjKind {
     Moment,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Aim {
-    Goals,
-    Moment,
-}
-
 impl ObjKind {
-    pub fn aim(self) -> Aim {
-        match self {
-            Self::ReachGoals => Aim::Goals,
-            Self::Moment => Aim::Moment,
-        }
-    }
-
     pub fn goals(self) -> bool {
-        self.aim() == Aim::Goals
+        self == Self::ReachGoals
     }
 
     pub fn about(self) -> &'static str {
@@ -449,14 +442,7 @@ impl Spec {
                     None => (c.waypoints_at)(self.from) + 1 + before,
                 },
             };
-            Ok((
-                ordinal,
-                gearbox_search::gate::Gate {
-                    waypoint: gate.waypoint,
-                    kind: gate.kind,
-                    boxes: gate.boxes.clone(),
-                },
-            ))
+            Ok((ordinal, gate.gate()))
         };
         let goal = |g: &Goal, before: usize| -> Result<gearbox_search::goal::Goal> {
             Ok(match &g.kind {
@@ -591,15 +577,13 @@ impl Mark {
 
 #[derive(Default)]
 pub struct Live {
-    pub running: bool,
+    pub state: SearchState,
     pub attempts: usize,
     pub elapsed: f32,
     pub base: Option<Score>,
     pub best: Option<Score>,
     pub series: Vec<(usize, Metric)>,
     pub candidates: Vec<Candidate>,
-    pub message: String,
-    pub error: Option<String>,
     pub until_tick: usize,
     pub tries: std::collections::VecDeque<(Vec<[f32; 3]>, Mark)>,
     pub tries_gen: u64,
@@ -608,7 +592,48 @@ pub struct Live {
     pub moves: Vec<(Move, MoveStats)>,
 }
 
+#[derive(Default, Debug, PartialEq, Eq)]
+pub enum SearchState {
+    #[default]
+    Idle,
+    Running,
+    Completed,
+    Cancelled,
+    Missed,
+    Failed(String),
+}
+
 impl Live {
+    pub fn running(&self) -> bool {
+        self.state == SearchState::Running
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        match &self.state {
+            SearchState::Failed(reason) => Some(reason),
+            _ => None,
+        }
+    }
+
+    fn finish(&self, cancelled: bool) -> SearchState {
+        if cancelled {
+            SearchState::Cancelled
+        } else if self.best.as_ref().is_some_and(|b| !b.reached()) {
+            SearchState::Missed
+        } else {
+            SearchState::Completed
+        }
+    }
+
+    fn improved_candidate(&self) -> Option<u64> {
+        if self.state != SearchState::Completed
+            || !self.best.as_ref()?.quality_cmp(self.base.as_ref()?).is_gt()
+        {
+            return None;
+        }
+        Some(self.candidates.last()?.id)
+    }
+
     pub fn metric(&self, s: &Score) -> Metric {
         let mut m = metric(s);
         match (s, &self.aim, self.judge) {
@@ -706,8 +731,6 @@ fn track_fields(
     f
 }
 
-struct Cancelled;
-
 pub struct Search {
     pub live: Arc<Mutex<Live>>,
     pub cancel: Arc<AtomicBool>,
@@ -722,7 +745,7 @@ impl Default for Search {
 
 impl Search {
     pub fn running(&self) -> bool {
-        self.live.lock().unwrap().running
+        self.live.lock().unwrap().running()
     }
 
     pub fn stop(&self) {
@@ -733,8 +756,7 @@ impl Search {
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::new(AtomicBool::new(false));
         self.live = Arc::new(Mutex::new(Live {
-            running: true,
-            message: "starting \u{2026}".into(),
+            state: SearchState::Running,
             until_tick: ((req.until_ms - req.race_ms0) / 10).max(0) as usize,
             aim: match &req.target {
                 Target::Moment { aim, .. } => Some(aim.clone()),
@@ -752,15 +774,11 @@ impl Search {
             .spawn(move || {
                 let r = catch_unwind(AssertUnwindSafe(|| run(&req, &live, &cancel, &ids, &wake)));
                 let mut l = live.lock().unwrap();
-                l.running = false;
-                match r {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => l.error = Some(format!("{e:#}")),
-                    Err(p) if p.is::<Cancelled>() => {
-                        l.message = format!("stopped after {} attempts", l.attempts)
-                    }
-                    Err(p) => l.error = Some(format!("search panicked: {}", panic_message(&*p))),
-                }
+                l.state = match r {
+                    Ok(Ok(())) => l.finish(cancel.load(Ordering::Relaxed)),
+                    Ok(Err(e)) => SearchState::Failed(format!("{e:#}")),
+                    Err(p) => SearchState::Failed(format!("search panicked: {}", panic_message(&*p))),
+                };
                 drop(l);
                 wake();
             })
@@ -797,13 +815,8 @@ fn run(
     if let Target::Route(r) = &mut target
         && let Some((world, min, max)) = &req.world
     {
-        live.lock().unwrap().message = "measuring the track to the goals \u{2026}".into();
-        wake();
-        let t = Instant::now();
         let goals: Vec<_> = r.goals.iter().chain(&r.exit).cloned().collect();
         r.fields = Some(track_fields(world, *min, *max, &goals));
-        live.lock().unwrap().message = format!("track measured in {:.1} s", t.elapsed().as_secs_f32());
-        wake();
     }
     let t0 = req.inputs.t0;
     let at = |k: usize| ((req.race_ms0 + 10 * k as i32 - t0).max(0) / 10) as usize;
@@ -825,12 +838,7 @@ fn run(
     let until = ((req.until_ms - t0).max(0) / 10) as usize;
     ensure!(at(s.from) < until, "From must come before the goal");
     let range = at(s.from)..until;
-    let mut start = gearbox_search::input::Timeline {
-        actions: req.inputs.actions.clone(),
-        t0,
-        seed: req.inputs.seed,
-        controls: req.inputs.controls.clone(),
-    };
+    let mut start = req.inputs.clone();
     if let (Some(points), None) = (&req.start_line, &car) {
         ensure!(points.len() >= 2, "the line to start from needs at least two points");
         start = drive_along(&origin, &start, range.clone(), points)?;
@@ -871,12 +879,7 @@ fn run(
                     .map(|(tick, p)| crate::doc::StartState::from_placement(tick, p)),
                 attempts: p.tries,
                 score: x.score.clone(),
-                inputs: Arc::new(InputFile {
-                    actions: x.inputs.actions.clone(),
-                    t0: x.inputs.t0,
-                    seed: x.inputs.seed,
-                    controls: x.inputs.controls.clone(),
-                }),
+                inputs: Arc::new(x.inputs.clone()),
                 elapsed,
             })
             .collect();
@@ -890,26 +893,11 @@ fn run(
         l.attempts = p.tries;
         l.elapsed = elapsed;
         l.tries_gen += 1;
-        l.message = format!("{} tries \u{00b7} {} lines", p.tries, l.candidates.len());
         drop(l);
         wake();
         let spent = s.by_time && s.seconds > 0.0 && elapsed >= s.seconds;
         !cancel.load(Ordering::Relaxed) && !spent
     })?;
-    let mut l = live.lock().unwrap();
-    let short = l.best.as_ref().is_some_and(|b| !b.reached());
-    l.message = if cancel.load(Ordering::Relaxed) {
-        format!("stopped after {} tries", l.attempts)
-    } else if short {
-        "stopped: time's up and no line gets there yet".into()
-    } else {
-        format!(
-            "done \u{00b7} {} tries in {:.1} s \u{00b7} {} lines",
-            l.attempts,
-            began.elapsed().as_secs_f32(),
-            l.candidates.len()
-        )
-    };
     Ok(())
 }
 

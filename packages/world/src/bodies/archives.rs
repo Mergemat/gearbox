@@ -126,9 +126,10 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires GBX_ITEM_MAPS and GBX_TEST_DATA/game"]
     fn shared_dynamic_models_keep_each_entitys_parameters() {
-        let Some(root) = std::env::var_os("GBX_ITEM_MAPS") else { return };
-        let Some(game) = std::env::var_os("GBX_TEST_DATA") else { return };
+        let root = std::env::var_os("GBX_ITEM_MAPS").expect("GBX_ITEM_MAPS");
+        let game = std::env::var_os("GBX_TEST_DATA").expect("GBX_TEST_DATA");
         let path = std::path::PathBuf::from(root).join("juxzJrfRESL1DHrYxULYVVjPKT2.Map.Gbx");
         let map = gearbox_gbx::Map::parse(&std::fs::read(path).unwrap()).unwrap();
         let packs = gearbox_packs::install::Game::locate(Some(&std::path::PathBuf::from(game).join("game")))

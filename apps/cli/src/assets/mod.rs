@@ -3,8 +3,10 @@ use std::path::{Path, PathBuf};
 mod extract;
 mod visual;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
 use gearbox_packs::pak::Pak;
+use gearbox_packs::{assets::Car, install::Game};
 
 pub const USAGE: &str = "usage: gearbox assets <command>   (on the packs of `gearbox setup` or --game)
 
@@ -21,16 +23,84 @@ pub const USAGE: &str = "usage: gearbox assets <command>   (on the packs of `gea
   list <pak> [key]                         file table
   info <pak>...                            pack headers";
 
-pub fn main(args: Vec<String>) -> Result<()> {
-    if args.is_empty() || args[0] == "help" || args[0] == "--help" {
+#[derive(Parser)]
+#[command(name = "gearbox assets")]
+struct Args {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    Gltf {
+        map: PathBuf,
+        out: PathBuf,
+    },
+    GltfCar {
+        #[arg(value_parser=parse_car)]
+        car: Car,
+        out: PathBuf,
+    },
+    Extract {
+        out: PathBuf,
+        filters: Vec<String>,
+    },
+    Verify {
+        gamedata: PathBuf,
+    },
+    Check {
+        filter: Option<String>,
+    },
+    Find {
+        path: String,
+    },
+    Paths {
+        substring: Option<String>,
+    },
+    Cat {
+        path: String,
+        out: PathBuf,
+    },
+    Unpack {
+        pak: PathBuf,
+        #[arg(value_parser=parse_key)]
+        key: [u8; 16],
+        index: usize,
+        out: PathBuf,
+        reference: Option<PathBuf>,
+    },
+    Embedded {
+        map: PathBuf,
+        substring: String,
+        out: PathBuf,
+    },
+    List {
+        pak: PathBuf,
+        #[arg(value_parser=parse_key)]
+        key: Option<[u8; 16]>,
+    },
+    Info {
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
+}
+
+fn parse_car(name: &str) -> Result<Car> {
+    Car::from_name(name).context("unknown car")
+}
+
+pub fn main(args: Vec<String>, game: Option<&Path>) -> Result<()> {
+    if args.is_empty() || matches!(args[0].as_str(), "help" | "--help" | "-h") {
         println!("{USAGE}");
         return Ok(());
     }
-    let cmd = &args[0];
-    match cmd.as_str() {
-        "gltf" | "gltf-car" => return visual::run(&args),
-        "info" => {
-            for p in &args[1..] {
+    let args = Args::try_parse_from(std::iter::once("gearbox assets".to_string()).chain(args))?;
+    let locate = || Game::locate(game);
+    match args.command {
+        Command::Gltf { map, out } => visual::export(locate()?.open()?, visual::Model::Map(&map), &out)?,
+        Command::GltfCar { car, out } => visual::export(locate()?.open()?, visual::Model::Car(car), &out)?,
+        Command::Info { paths } => {
+            for p in &paths {
                 let pak = Pak::open(Path::new(p), None)?;
                 println!(
                     "{p}: v{} flags {:#x} header max {:#x} title {:?} subdir {:?} build {:?} checksum {}",
@@ -44,9 +114,8 @@ pub fn main(args: Vec<String>) -> Result<()> {
                 );
             }
         }
-        "list" => {
-            let key = args.get(2).map(|k| parse_key(k)).transpose()?.unwrap_or([0; 16]);
-            let pak = Pak::open(Path::new(&args[1]), Some(key))?;
+        Command::List { pak, key } => {
+            let pak = Pak::open(&pak, Some(key.unwrap_or_default()))?;
             println!("{} folders, {} files, flags {:#x}", pak.folders.len(), pak.files.len(), pak.flags);
             for (i, f) in pak.files.iter().enumerate() {
                 println!(
@@ -61,34 +130,32 @@ pub fn main(args: Vec<String>) -> Result<()> {
                 );
             }
         }
-        "unpack" => {
-            let pak = Pak::open(Path::new(&args[1]), Some(parse_key(&args[2])?))?;
-            let i: usize = args[3].parse()?;
-            let out = gearbox_packs::unpack::unpack(&pak, i)?;
-            std::fs::write(&args[4], &out)?;
-            println!("{} bytes", out.len());
-            if let Some(r) = args.get(5) {
+        Command::Unpack { pak, key, index, out, reference } => {
+            let pak = Pak::open(&pak, Some(key))?;
+            let bytes = gearbox_packs::unpack::unpack(&pak, index)?;
+            std::fs::write(out, &bytes)?;
+            println!("{} bytes", bytes.len());
+            if let Some(r) = reference {
                 let r = std::fs::read(r)?;
-                let m = out.iter().zip(&r).position(|(a, b)| a != b);
+                let m = bytes.iter().zip(&r).position(|(a, b)| a != b);
                 println!("reference {} bytes, first mismatch {:?}", r.len(), m);
             }
         }
-        "find" => {
-            let set = crate::game()?.open()?;
-            let r =
-                set.find(arg(&args, 1, "find <game path>")?).ok_or_else(|| anyhow::anyhow!("not found"))?;
+        Command::Find { path } => {
+            let set = locate()?.open()?;
+            let r = set.find(&path).context("not found")?;
             let pak = &set.paks[r.pak];
             println!(
                 "{} {} {}",
                 pak.path.file_name().unwrap().to_string_lossy(),
-                hex(&pak.key().unwrap()),
+                hex(&pak.key().context("pack has no key")?),
                 r.file
             );
         }
-        "check" => {
+        Command::Check { filter } => {
             use std::collections::BTreeMap;
-            let set = crate::game()?.open()?;
-            let filter = args.get(1).map(|s| s.to_lowercase());
+            let set = locate()?.open()?;
+            let filter = filter.map(|s| s.to_lowercase());
             let mut stats: BTreeMap<(String, u32), [usize; 3]> = BTreeMap::new();
             for (r, f) in set.files() {
                 let pak = set.paks[r.pak].path.file_name().unwrap().to_string_lossy().into_owned();
@@ -119,9 +186,9 @@ pub fn main(args: Vec<String>) -> Result<()> {
             println!("total: {decoded} decoded, {failed} failures");
             anyhow::ensure!(failed == 0, "{failed} pack files failed to decode");
         }
-        "paths" => {
-            let set = crate::game()?.open()?;
-            let sub = args.get(1).map(|s| s.to_lowercase());
+        Command::Paths { substring } => {
+            let set = locate()?.open()?;
+            let sub = substring.map(|s| s.to_lowercase());
             for (r, f) in set.files() {
                 let p = set.paks[r.pak].file_path(r.file);
                 if sub.as_ref().is_none_or(|s| p.to_lowercase().contains(s)) {
@@ -129,49 +196,42 @@ pub fn main(args: Vec<String>) -> Result<()> {
                 }
             }
         }
-        "cat" => {
-            let set = crate::game()?.open()?;
-            let r = set
-                .find(arg(&args, 1, "cat <game path> <out>")?)
-                .ok_or_else(|| anyhow::anyhow!("not found"))?;
+        Command::Cat { path, out } => {
+            let set = locate()?.open()?;
+            let r = set.find(&path).context("not found")?;
             let b = set.read(r)?;
-            let b = if b.starts_with(b"GBX") { gearbox_packs::embedded::plain_gbx(&b)? } else { b };
-            std::fs::write(arg(&args, 2, "cat <game path> <out>")?, &b)?;
-            println!("{} bytes", b.len());
+            println!("{} bytes", write_asset(&out, &b)?);
         }
-        "embedded" => {
-            let map = gearbox_gbx::Map::parse(&std::fs::read(&args[1])?)?;
+        Command::Embedded { map, substring, out } => {
+            let map = gearbox_gbx::Map::parse(&std::fs::read(map)?)?;
             let f = map
                 .embedded
                 .files
                 .iter()
-                .find(|f| f.path.contains(args[2].as_str()))
+                .find(|f| f.path.contains(substring.as_str()))
                 .ok_or_else(|| anyhow::anyhow!("not found"))?;
-            let b = if f.data.starts_with(b"GBX") {
-                gearbox_packs::embedded::plain_gbx(&f.data)?
-            } else {
-                f.data.clone()
-            };
-            std::fs::write(&args[3], &b)?;
-            println!("{} {} bytes", f.path, b.len());
+            println!("{} {} bytes", f.path, write_asset(&out, &f.data)?);
         }
-        "extract" => extract::extract(
-            &crate::game()?.packs,
-            Path::new(arg(&args, 1, "extract <out> [pak filter...]")?),
-            &args[2..],
-        )?,
-        "verify" => verify(&crate::game()?.packs, Path::new(arg(&args, 1, "verify <extract/GameData>")?))?,
-        _ => bail!("unknown command {cmd}"),
+        Command::Extract { out, filters } => extract::extract(&locate()?.packs, &out, &filters)?,
+        Command::Verify { gamedata } => verify(&locate()?.packs, &gamedata)?,
     }
     Ok(())
 }
 
-fn arg<'a>(args: &'a [String], i: usize, usage: &str) -> Result<&'a str> {
-    args.get(i).map(String::as_str).ok_or_else(|| anyhow::anyhow!("usage: gearbox assets {usage}"))
+fn write_asset(path: &Path, bytes: &[u8]) -> Result<usize> {
+    let plain;
+    let bytes = if bytes.starts_with(b"GBX") {
+        plain = gearbox_packs::embedded::plain_gbx(bytes)?;
+        &plain[..]
+    } else {
+        bytes
+    };
+    std::fs::write(path, bytes)?;
+    Ok(bytes.len())
 }
 
 fn parse_key(s: &str) -> Result<[u8; 16]> {
-    if s.len() != 32 {
+    if s.len() != 32 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         bail!("key must be 32 hex digits");
     }
     let mut k = [0u8; 16];
@@ -185,24 +245,24 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-    if let Ok(rd) = std::fs::read_dir(dir) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                walk(&p, out);
-            } else {
-                out.push(p);
-            }
+fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            walk(&entry.path(), out)?;
+        } else if kind.is_file() {
+            out.push(entry.path());
         }
     }
+    Ok(())
 }
 
 fn verify(packs: &Path, gamedata: &Path) -> Result<()> {
     use std::collections::BTreeMap;
     let set = gearbox_packs::packs::PackSet::open(packs)?;
     let mut files = Vec::new();
-    walk(gamedata, &mut files);
+    walk(gamedata, &mut files)?;
     files.sort();
     let mut stats: BTreeMap<String, [usize; 4]> = BTreeMap::new();
     let mut missing = 0;

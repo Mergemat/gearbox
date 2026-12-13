@@ -1,17 +1,21 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::Result;
 use gearbox_packs::assets::{Assets, Car};
+use gearbox_packs::packs::PackSet;
 use gearbox_packs::visual::{self, Scene, VisualCache};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-pub fn run(args: &[String]) -> Result<()> {
-    let set = crate::game()?.open()?;
+pub(super) enum Model<'a> {
+    Map(&'a Path),
+    Car(Car),
+}
+
+pub(super) fn export(set: PackSet, model: Model<'_>, out: &Path) -> Result<()> {
     let assets = Assets::from_catalog(gearbox_packs::catalog::cached(&set)?);
     let mut cache = VisualCache::new(set);
-    match args[0].as_str() {
-        "gltf" => {
-            ensure!(args.len() == 3, "gltf <map> <out.glb>");
-            let map = gearbox_gbx::Map::parse(&std::fs::read(&args[1])?)?;
+    match model {
+        Model::Map(path) => {
+            let map = gearbox_gbx::Map::parse(&std::fs::read(path)?)?;
             let mut scene = visual::visual_scene(&map, &assets, &mut cache)?;
             match cache.car(Car::Sport) {
                 Ok(car) => {
@@ -32,20 +36,17 @@ pub fn run(args: &[String]) -> Result<()> {
                 }
                 Err(e) => eprintln!("car: {e:#}"),
             };
-            visual::gltf::export(Path::new(&args[2]), &scene, &cache)?;
-            println!("{}", serde_json::to_string_pretty(&stats(&args[1], &scene, &cache))?);
+            visual::gltf::export(out, &scene, &cache)?;
+            println!("{}", serde_json::to_string_pretty(&stats(&path.to_string_lossy(), &scene, &cache))?);
         }
-        "gltf-car" => {
-            ensure!(args.len() == 3, "gltf-car <CarSport|CarSnow|CarRally|CarDesert> <out.glb>");
-            let car = Car::from_name(&args[1]).context("unknown car")?;
+        Model::Car(car) => {
             let car = cache.car(car)?;
             visual::gltf::export(
-                Path::new(&args[2]),
+                out,
                 &Scene { instances: car.instances, diagnostics: car.diagnostics, ..Default::default() },
                 &cache,
             )?;
         }
-        _ => anyhow::bail!("unknown visual command"),
     }
     Ok(())
 }

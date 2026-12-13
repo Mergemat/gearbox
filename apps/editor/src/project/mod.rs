@@ -1,11 +1,17 @@
+pub mod browser;
+pub mod manager;
+mod mapcards;
+
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::engine::input::InputFile;
 use anyhow::{Context as _, Result, ensure};
+use gearbox_run::Run as InputFile;
 use serde::{Deserialize, Serialize};
 
-use crate::doc::{Bookmark, Doc, Goal, Origin, Run, StartState};
+use crate::doc::{Bookmark, Doc, Goal, GoalKind, Id, Origin, Run, StartState};
+use crate::engine::session::MAX_TICKS;
 use crate::optimize::Spec;
 
 #[derive(Serialize, Deserialize)]
@@ -77,6 +83,26 @@ pub fn abs(home: &Path, s: &str) -> PathBuf {
     if p.is_absolute() { p } else { home.join(p) }
 }
 
+struct PendingFile {
+    path: PathBuf,
+    file: tempfile::NamedTempFile,
+}
+
+impl PendingFile {
+    fn stage(path: &Path, text: &str) -> Result<Self> {
+        let dir = path.parent().context("project path has no directory")?;
+        ensure!(!path.is_dir(), "{} is a directory", path.display());
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        file.write_all(text.as_bytes()).with_context(|| format!("writing {}", path.display()))?;
+        Ok(Self { path: path.to_path_buf(), file })
+    }
+
+    fn commit(self) -> Result<PathBuf> {
+        self.file.persist(&self.path).with_context(|| format!("saving {}", self.path.display()))?;
+        Ok(self.path)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn save(
     path: &Path,
@@ -97,7 +123,7 @@ pub fn save(
         .and_then(|n| n.strip_suffix(".tmproj.json"))
         .context("project files end in .tmproj.json")?
         .to_string();
-    let mut written = Vec::new();
+    let mut pending = Vec::new();
     let mut used = std::collections::HashSet::new();
     let mut write_run = |name: &str,
                          inputs: &InputFile,
@@ -112,9 +138,7 @@ pub fn save(
             s.push('_');
         }
         let file = format!("{stem}.{s}.txt.in");
-        let p = dir.join(&file);
-        inputs.trimmed().write(&p)?;
-        written.push(p);
+        pending.push(PendingFile::stage(&dir.join(&file), &inputs.trimmed().to_text())?);
         Ok(RunJson {
             name: name.into(),
             inputs: file,
@@ -159,41 +183,70 @@ pub fn save(
         route: Some(route.clone()),
         ghosts: ghosts.iter().map(|g| rel(home, g)).collect(),
     };
-    std::fs::write(path, serde_json::to_string_pretty(&j)?)
-        .with_context(|| format!("writing {}", path.display()))?;
-    written.insert(0, path.to_path_buf());
+    j.validate()?;
+    let manifest = PendingFile::stage(path, &serde_json::to_string_pretty(&j)?)?;
+    let mut written = pending.into_iter().map(PendingFile::commit).collect::<Result<Vec<_>>>()?;
+    written.insert(0, manifest.commit()?);
     Ok(written)
 }
 
 pub struct Loaded {
     pub map: PathBuf,
     pub doc: Doc,
-    pub search: Option<Spec>,
-    pub route: Option<crate::lab::RouteSpec>,
+    pub search: Spec,
+    pub route: crate::lab::RouteSpec,
     pub ghosts: Vec<PathBuf>,
     pub name: String,
     pub finishes: Finishes,
+}
+
+impl ProjectJson {
+    fn validate(&self) -> Result<Id> {
+        ensure!(self.version == 1, "project version {} (this editor reads 1)", self.version);
+        ensure!(!self.map.is_empty(), "project has no map");
+        for run in std::iter::once(&self.run).chain(&self.runs) {
+            ensure!((1..=MAX_TICKS).contains(&run.len), "run {} must have 1..={MAX_TICKS} ticks", run.name);
+        }
+        ensure!(self.locks.iter().all(|[a, b]| a < b), "invalid input lock range");
+        for goal in &self.goals {
+            if let GoalKind::Gate(gate) = &goal.kind {
+                gate.validate().with_context(|| format!("invalid gate goal {}", goal.name))?;
+            }
+        }
+        let mut ids = std::collections::HashSet::new();
+        for id in self
+            .goals
+            .iter()
+            .map(|g| g.id)
+            .chain(self.guides.iter().map(|g| g.id))
+            .chain(self.setups.iter().map(|s| s.id))
+        {
+            ensure!(id != 0 && ids.insert(id), "invalid or duplicate object id {id}");
+        }
+        let last = ids.into_iter().max().unwrap_or(0);
+        let next = last.checked_add(1).context("object id overflow")?;
+        ensure!((Id::MAX - next) as usize > self.runs.len(), "no object ids available");
+        Ok(next)
+    }
 }
 
 pub fn load(path: &Path, home: &Path) -> Result<Loaded> {
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let j: ProjectJson =
         serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-    ensure!(j.version == 1, "project version {} (this editor reads 1)", j.version);
+    let next = j.validate().with_context(|| format!("loading {}", path.display()))?;
     let dir = path.parent().unwrap_or(Path::new("."));
     let read = |r: &RunJson| InputFile::read(&dir.join(&r.inputs));
     let inputs = read(&j.run)?;
     let mut doc = Doc::new(inputs, j.run.len, j.run.origin.clone());
     doc.run_name = j.run.name.clone();
     doc.goals = j.goals;
-    doc.next_id = doc.goals.iter().map(|g| g.id + 1).max().unwrap_or(1);
+    doc.next_id = next;
     doc.start = j.start;
     doc.locks = j.locks.iter().map(|l| l[0]..l[1]).collect();
     doc.bookmarks = j.bookmarks;
     doc.guides = j.guides;
-    doc.next_id = doc.next_id.max(doc.guides.iter().map(|g| g.id + 1).max().unwrap_or(1));
     doc.setups = j.setups;
-    doc.next_id = doc.next_id.max(doc.setups.iter().map(|g| g.id + 1).max().unwrap_or(1));
     for r in &j.runs {
         let id = doc.id();
         doc.runs.push(Run {
@@ -214,8 +267,8 @@ pub fn load(path: &Path, home: &Path) -> Result<Loaded> {
     Ok(Loaded {
         map: abs(home, &j.map),
         doc,
-        search,
-        route: j.route,
+        search: search.unwrap_or_default(),
+        route: j.route.unwrap_or_default(),
         ghosts: j.ghosts.iter().map(|g| abs(home, g)).collect(),
         name,
         finishes,
@@ -317,8 +370,9 @@ pub fn new_path(home: &Path, name: &str) -> PathBuf {
 
 pub fn rename(path: &Path, name: &str) -> Result<()> {
     let mut j: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path)?)?;
-    j["name"] = serde_json::Value::String(name.to_string());
-    std::fs::write(path, serde_json::to_string_pretty(&j)?)?;
+    let fields = j.as_object_mut().context("project must be a JSON object")?;
+    fields.insert("name".into(), serde_json::Value::String(name.to_string()));
+    PendingFile::stage(path, &serde_json::to_string_pretty(&j)?)?.commit()?;
     Ok(())
 }
 
@@ -326,17 +380,7 @@ pub fn duplicate(path: &Path, home: &Path) -> Result<PathBuf> {
     let l = load(path, home)?;
     let name = format!("{} copy", l.name);
     let to = new_path(home, &name);
-    save(
-        &to,
-        home,
-        &name,
-        &l.finishes,
-        &l.map,
-        &l.doc,
-        &l.search.unwrap_or_default(),
-        &l.route.unwrap_or_default(),
-        &l.ghosts,
-    )?;
+    save(&to, home, &name, &l.finishes, &l.map, &l.doc, &l.search, &l.route, &l.ghosts)?;
     Ok(to)
 }
 
@@ -432,7 +476,7 @@ impl Layout {
     pub fn save(&self, home: &Path) -> Result<()> {
         let p = Self::path(home);
         std::fs::create_dir_all(p.parent().unwrap())?;
-        std::fs::write(&p, serde_json::to_string_pretty(self)?)?;
+        PendingFile::stage(&p, &serde_json::to_string_pretty(self)?)?.commit()?;
         Ok(())
     }
 }
@@ -440,11 +484,60 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::doc::{GoalKind, PoseSpec, When};
+    use crate::doc::{PoseSpec, When};
+
+    #[test]
+    fn rejects_ambiguous_ids_empty_gates_and_bad_locks_before_reading_inputs() {
+        let mut project: ProjectJson = serde_json::from_value(serde_json::json!({
+            "version":1, "map":"map", "run":{"name":"test", "inputs":"missing", "len":600, "origin":"Blank"}
+        }))
+        .unwrap();
+        assert_eq!(project.validate().unwrap(), 1);
+        project.locks = vec![[21, 20]];
+        assert!(project.validate().is_err());
+        project.locks.clear();
+        project.guides = vec![crate::doc::Guide { id: Id::MAX, name: "path".into(), points: vec![] }];
+        assert!(project.validate().is_err());
+        project.guides[0].id = 1;
+        project.guides.push(project.guides[0].clone());
+        assert!(project.validate().is_err());
+        project.guides.clear();
+        project.goals = vec![Goal {
+            id: 1,
+            name: "CP".into(),
+            visible: true,
+            when: Default::default(),
+            kind: GoalKind::Gate(crate::doc::GateGoal {
+                waypoint: 1,
+                kind: 0,
+                boxes: vec![],
+                ordinal: None,
+                also: vec![],
+                parts: vec![],
+            }),
+        }];
+        assert!(project.validate().is_err());
+    }
+
+    #[test]
+    fn bounds_all_run_lengths_before_reading_inputs() {
+        let run = serde_json::json!({"name":"run", "inputs":"missing", "len":MAX_TICKS, "origin":"Blank"});
+        let mut project: ProjectJson = serde_json::from_value(serde_json::json!({
+            "version":1, "map":"map", "run":run, "runs":[run]
+        }))
+        .unwrap();
+        assert!(project.validate().is_ok());
+        project.run.len = 0;
+        assert!(project.validate().is_err());
+        project.run.len = 1;
+        project.runs[0].len = usize::MAX;
+        assert!(project.validate().is_err());
+    }
 
     #[test]
     fn only_library_folders_go_whole() {
-        let root = std::env::temp_dir().join(format!("tmproj-del-{}", std::process::id()));
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
         let inputs = root.join("inputs");
         std::fs::create_dir_all(&inputs).unwrap();
         std::fs::write(inputs.join("project.tmproj.json"), "{}").unwrap();
@@ -457,13 +550,12 @@ mod tests {
         std::fs::create_dir_all(&lib).unwrap();
         std::fs::write(lib.join("project.tmproj.json"), "{}").unwrap();
         assert_eq!(files(&lib.join("project.tmproj.json")).unwrap(), vec![lib.clone()]);
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
     fn a_project_round_trips_with_its_runs() {
-        let dir = std::env::temp_dir().join(format!("tmproj-{}", std::process::id()));
-        let data = dir.join("editor");
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("editor");
         std::fs::create_dir_all(data.join("inputs")).unwrap();
         let map = data.join("tmx/x/1_Map.Map.Gbx");
         let mut doc = Doc::new(InputFile::parse("T0 -1500\n1 0 0.5\n1 1 -1\n").unwrap(), 600, Origin::Blank);
@@ -538,17 +630,22 @@ mod tests {
         assert_eq!(back.doc.bookmarks, doc.bookmarks);
         assert_eq!(back.doc.guides, doc.guides);
         assert_eq!(back.doc.setups, doc.setups);
-        assert_eq!(back.route, Some(route));
+        assert_eq!(back.route, route);
         assert!(back.doc.next_id > 90);
         assert_eq!(back.doc.inputs.to_text(), doc.inputs.to_text());
         assert_eq!(back.doc.run_name, "Main line");
         assert_eq!(back.doc.runs.len(), 1);
         assert_eq!(back.doc.runs[0].name, "Alt");
-        assert_eq!(back.search.unwrap().seed, 7);
+        assert_eq!(back.search.seed, 7);
         assert_eq!(back.ghosts, vec![data.join("tmx/x/1_a.Replay.Gbx")]);
         assert_eq!(back.finishes, fin);
         let e = list(&data).into_iter().find(|e| e.path == p).unwrap();
         assert_eq!((e.runs.len(), e.best_ms(), e.goals, e.setups), (2, Some(12_340), 2, 1));
-        let _ = std::fs::remove_dir_all(&dir);
+        doc.inputs = Arc::new(InputFile::blank(-1500));
+        doc.runs[0].len = 0;
+        assert!(save(&p, &data, "invalid", &fin, &map, &doc, &spec, &route, &[]).is_err());
+        let kept = load(&p, &data).unwrap();
+        assert_eq!(kept.doc.inputs, back.doc.inputs);
+        assert_eq!(kept.name, "test");
     }
 }

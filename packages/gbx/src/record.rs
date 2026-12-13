@@ -103,8 +103,11 @@ pub fn parse_node_chunks(r: &mut Reader) -> Result<RecordData> {
         ensure!(version >= 5, "record data version {version} is pre-TM2020 and not supported");
         let uncompressed = r.len()?;
         let compressed = r.data()?;
-        let mut payload = Vec::with_capacity(uncompressed);
-        flate2::read::ZlibDecoder::new(compressed).read_to_end(&mut payload).context("zlib")?;
+        let mut payload = Vec::new();
+        flate2::read::ZlibDecoder::new(compressed)
+            .take(uncompressed as u64 + 1)
+            .read_to_end(&mut payload)
+            .context("zlib")?;
         ensure!(payload.len() == uncompressed, "zlib size mismatch");
         out = Some(parse_payload(&payload, version).context("record payload")?);
         Ok(true)
@@ -117,7 +120,7 @@ fn parse_payload(buf: &[u8], version: u32) -> Result<RecordData> {
     let start_ms = r.i32()?;
     let end_ms = r.i32()?;
 
-    let n = r.len()?;
+    let n = r.count(24)?;
     let mut descs = Vec::with_capacity(n);
     for _ in 0..n {
         descs.push(r.u32()?);
@@ -179,15 +182,16 @@ fn read_deltas(r: &mut Reader) -> Result<Vec<(i32, Vec<u8>)>> {
 }
 
 fn read_columnar(r: &mut Reader) -> Result<Vec<(i32, Vec<u8>)>> {
-    let count = r.len()?;
+    let count = r.count(4)?;
     if count == 0 {
         return Ok(Vec::new());
     }
     let size = r.len()?;
-    let mut time = 0;
+    ensure!(size + 4 <= r.remaining() / count, "truncated sample columns");
+    let mut time = 0i32;
     let mut out: Vec<(i32, Vec<u8>)> = Vec::with_capacity(count);
     for _ in 0..count {
-        time += r.i32()?;
+        time = time.checked_add(r.i32()?).context("sample time overflow")?;
         out.push((time, vec![0; size]));
     }
     for col in 0..size {
@@ -255,4 +259,24 @@ fn decode_vehicle(d: &[u8]) -> Option<VehicleSample> {
         reactor_flags: u8_at(89) & !0x1,
         sim_time_coef: unit(u8_at(102)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn columnar_samples_reject_truncation_and_time_overflow() {
+        for words in [[2, 1, 10, 20], [2, 0, i32::MAX, 1], [2, 0, i32::MIN, -1]] {
+            let data: Vec<_> = words.into_iter().flat_map(i32::to_le_bytes).collect();
+            assert!(read_columnar(&mut Reader::new(&data)).is_err());
+        }
+    }
+
+    #[test]
+    fn sample_bytes_wrap_but_timestamps_accumulate() {
+        let mut data: Vec<_> = [2, 2, 10, 20].into_iter().flat_map(i32::to_le_bytes).collect();
+        data.extend([255, 2, 3, 4]);
+        assert_eq!(read_columnar(&mut Reader::new(&data)).unwrap(), [(10, vec![255, 3]), (30, vec![1, 7])]);
+    }
 }

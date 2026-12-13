@@ -62,7 +62,7 @@ impl Flags {
 }
 
 pub fn vehicle_vis_fast(vehicle: &mut Vehicle) {
-    vehicle.visual[1].state = vehicle.model_choice;
+    vehicle.visual[1].state = vehicle.model_choice as u8;
 }
 
 pub fn vis_state(vehicle: &Vehicle, config: &Config<'_>, velocity: Vec3, visual: &mut VisualState) {
@@ -71,7 +71,7 @@ pub fn vis_state(vehicle: &Vehicle, config: &Config<'_>, velocity: Vec3, visual:
     visual.tick = tick;
     visual.key = vehicle.key;
     visual.model_key = vehicle.model_key;
-    visual.state = vehicle.model_choice;
+    visual.state = vehicle.model_choice as u8;
     visual.previous_angular_freeze = vehicle.visual_angular_freeze;
     visual.drift_direction = vehicle.visual_drift_direction;
     visual.previous_race_start = vehicle.visual_race_start;

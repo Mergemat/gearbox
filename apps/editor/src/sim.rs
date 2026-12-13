@@ -1,19 +1,22 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::engine::display::World;
+use crate::background::Wake;
 use crate::engine::frame::Frame;
-use crate::engine::input::InputFile;
-use crate::engine::session::{Command, Engine, Event, InputSel, Probe, SessionInfo, Source};
+use crate::engine::session::{Command, Engine, InputSel, Opened, Probe};
 use crate::memo::Memo;
-use gearbox_engine::Savestate;
+use gearbox_run::Run as InputFile;
 
 pub struct Sim {
-    engine: Engine,
+    engine: Option<Engine>,
+    packs: PathBuf,
+    wake: Wake,
     pub frames: Arc<Vec<Frame>>,
     generation: u64,
+    applied_edit: u64,
     rev: u64,
     crossings: Memo<u64, HashMap<u32, usize>>,
     pub len: usize,
@@ -22,34 +25,27 @@ pub struct Sim {
     pub rate: f64,
     pub savestates: usize,
     pub probe: Option<Probe>,
-    pub info: Option<SessionInfo>,
-    pub error: Option<String>,
+    pub stem: Option<String>,
 }
 
 #[derive(Default)]
 pub struct Changes {
-    pub opened: Option<Opened>,
-    pub failed: Option<String>,
+    pub opened: Option<Result<Opened, String>>,
     pub frames: bool,
+    pub edited: bool,
     pub probe: bool,
     pub errors: Vec<String>,
 }
 
-pub struct Opened {
-    pub world: Arc<World>,
-    pub origin: Savestate,
-    pub inputs: InputFile,
-    pub len: usize,
-    pub world_error: Option<String>,
-}
-
 impl Sim {
-    pub fn spawn(packs: std::path::PathBuf, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
-        let engine = Engine::spawn(packs, wake);
+    pub fn new(packs: PathBuf, wake: Wake) -> Self {
         Self {
-            engine,
+            engine: None,
+            packs,
+            wake,
             frames: Arc::default(),
             generation: 0,
+            applied_edit: 0,
             rev: 0,
             crossings: Memo::default(),
             len: 0,
@@ -58,48 +54,51 @@ impl Sim {
             rate: 0.0,
             savestates: 0,
             probe: None,
-            info: None,
-            error: None,
+            stem: None,
         }
     }
 
-    pub fn open(&mut self, source: Source, inputs: InputSel, len: Option<usize>) {
-        self.frames = Arc::default();
-        self.rev += 1;
-        self.info = None;
-        self.error = None;
-        self.engine.send(Command::Open { source, inputs, len });
+    pub fn open(&mut self, map: PathBuf, inputs: InputSel, len: Option<usize>) {
+        let mut next = Self::new(self.packs.clone(), self.wake.clone());
+        next.rev = self.rev + 1;
+        next.engine = Some(Engine::spawn(next.packs.clone(), next.wake.clone(), map, inputs, len));
+        *self = next;
     }
 
-    pub fn simulate(&self, inputs: Arc<InputFile>, from: usize, len: usize, hold: Option<usize>) {
-        self.engine.send(Command::Simulate { inputs, from_tick: from, len, hold });
+    fn send(&mut self, command: Command) {
+        if self.stem.is_some()
+            && let Some(engine) = &mut self.engine
+        {
+            engine.send(command);
+        }
     }
 
-    pub fn set_start(&self, start: Option<(usize, gearbox_search::pose::Placement)>) {
-        self.engine.send(Command::SetStart { start });
+    pub fn simulate(&mut self, inputs: Arc<InputFile>, from: usize, len: usize, hold: Option<usize>) {
+        self.send(Command::Simulate { inputs, from_tick: from, len, hold });
     }
 
-    pub fn probe(&self, tick: usize, branches: bool) {
-        self.engine.send(Command::Probe { tick, branches });
+    pub fn set_start(&mut self, start: Option<(usize, gearbox_search::pose::Placement)>) {
+        self.send(Command::SetStart { start });
+    }
+
+    pub fn probe(&mut self, tick: usize, branches: bool) {
+        self.send(Command::Probe { tick, branches });
     }
 
     pub fn poll(&mut self) -> Changes {
         let mut ch = Changes::default();
-        while let Ok(e) = self.engine.events.try_recv() {
-            match e {
-                Event::Opened { info, world, inputs, len, world_error, origin } => {
-                    self.info = Some(info);
-                    self.len = len;
-                    self.error = None;
-                    ch.opened = Some(Opened { world, origin, inputs, len, world_error });
-                }
-                Event::OpenFailed { error, .. } => {
-                    self.error = Some(error.clone());
-                    ch.failed = Some(error);
-                }
-            }
+        let Some(engine) = &self.engine else { return ch };
+        while let Ok(event) = engine.events.try_recv() {
+            self.stem = event.as_ref().ok().map(|o| o.stem.clone());
+            ch.opened = Some(event);
         }
-        let s = self.engine.shared.lock().unwrap();
+        let s = engine.shared.lock().unwrap();
+        self.busy = s.busy.clone();
+        if self.stem.is_none() {
+            return ch;
+        }
+        ch.edited = self.applied_edit != s.applied_edit;
+        self.applied_edit = s.applied_edit;
         if s.generation != self.generation {
             self.generation = s.generation;
             self.frames = Arc::new(s.frames.clone());
@@ -107,7 +106,6 @@ impl Sim {
             ch.frames = true;
         }
         self.len = s.len;
-        self.busy = s.busy.clone();
         if self.stop != s.stop {
             if let Some((t, m)) = &s.stop {
                 ch.errors.push(format!("simulation stopped at tick {t}: {m}"));
@@ -143,6 +141,7 @@ impl Sim {
 
     pub fn done(&self) -> bool {
         self.busy.is_none()
+            && self.engine.as_ref().is_some_and(|e| e.submitted_edit == self.applied_edit)
             && !self.frames.is_empty()
             && (self.frames.len() > self.len || self.stop.is_some())
     }

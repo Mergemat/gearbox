@@ -101,7 +101,7 @@ pub fn visual_scene(map: &gearbox_gbx::Map, assets: &Assets, cache: &mut VisualC
                         crate::custom_block::mobil_key(m.id)
                             == (
                                 b.is_ground(),
-                                ((b.flags >> 21) & 127) as usize,
+                                usize::from(gearbox_gbx::map::block_variant(b.flags)),
                                 b.variant as usize,
                                 b.sub_variant as usize,
                             )
@@ -146,7 +146,7 @@ pub fn visual_scene(map: &gearbox_gbx::Map, assets: &Assets, cache: &mut VisualC
                     assets.block_model(
                         &b.name,
                         b.is_ground(),
-                        ((b.flags >> 21) & 127) as usize,
+                        usize::from(gearbox_gbx::map::block_variant(b.flags)),
                         b.variant as usize,
                         b.sub_variant as usize,
                     ),
@@ -291,7 +291,9 @@ fn selection<'a>(
     let v = info
         .variants
         .iter()
-        .find(|v| v.ground == b.is_ground() && v.index == ((b.flags >> 21) & 127) as usize)
+        .find(|v| {
+            v.ground == b.is_ground() && v.index == usize::from(gearbox_gbx::map::block_variant(b.flags))
+        })
         .context("block variant absent")?;
     let group = v.mobils.get(b.variant as usize).context("mobil group absent")?;
     let m = group.get(b.sub_variant as usize).or_else(|| group.first()).context("mobil absent")?;
@@ -407,7 +409,7 @@ impl VisualCache {
             crate::custom_block::mobil_key(m.id)
                 == (
                     b.is_ground(),
-                    ((b.flags >> 21) & 127) as usize,
+                    usize::from(gearbox_gbx::map::block_variant(b.flags)),
                     b.variant as usize,
                     b.sub_variant as usize,
                 )

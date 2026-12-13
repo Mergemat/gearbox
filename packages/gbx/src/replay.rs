@@ -144,112 +144,110 @@ pub(crate) fn ghost(r: &mut Reader) -> Result<Ghost> {
     let mut g = Ghost::default();
     r.chunks("CGameCtnGhost", |r, id, skippable| {
         let start = r.pos();
-        let handled = (|| -> Result<bool> {
-            match id {
-                0x0309_2000 => {
-                    let version = r.u32()?;
-                    let appearance = if version >= 9 { r.i32()? } else { 0 };
-                    g.player_model = r.ident()?[0].clone();
-                    r.vec3()?;
-                    let skins = r.len()?;
-                    for _ in 0..skins {
-                        r.pack_desc()?;
-                    }
-                    if r.bool32()? {
-                        skip_badge(r)?;
-                    }
-                    if appearance >= 1 {
-                        r.string()?;
-                    }
-                    g.nickname = Some(r.string()?);
-                    r.string()?;
-                    if version >= 2 {
-                        r.string()?;
-                    }
-                    if version >= 4 {
-                        r.i32()?;
-                    }
-                    if version >= 5 {
-                        if let Some(Node::Record(rec)) = read_node(r)? {
-                            g.record = Some(rec);
-                        }
-                        let n = r.len()?;
-                        g.record_entity_indices = (0..n).map(|_| r.u32()).collect::<Result<_>>()?;
-                    }
-                    return Ok(true);
-                }
-                0x0309_2005 => g.race_time_ms = r.opt_i32()?,
-                0x0309_2008 => g.respawns = r.opt_i32()?,
-                0x0309_200A => {
-                    r.i32()?;
-                }
-                0x0309_200B => {
-                    let n = r.len()?;
-                    for _ in 0..n {
-                        g.checkpoints_ms.push(r.opt_i32()?);
-                        r.i32()?;
-                    }
-                }
-                0x0309_200C => {
-                    r.i32()?;
-                }
-                0x0309_200E => {
-                    r.id()?;
-                }
-                0x0309_200F => g.login = Some(r.string()?),
-                0x0309_2010 => g.validate_map_uid = r.id()?,
-                0x0309_201C => r.skip(32)?,
-                0x0309_201D => {
-                    let version = r.u32()?;
-                    let n = r.len()?;
-                    for _ in 0..n {
-                        let input_version = r.i32()?;
-                        r.i32()?;
-                        let start_offset_ms = if version >= 4 { r.opt_i32()? } else { None };
-                        let ticks = r.len()?;
-                        let data = r.data()?.to_vec();
-                        g.inputs.push(PlayerInputs { version: input_version, start_offset_ms, ticks, data });
-                    }
-                }
-                0x0309_2025 => {
-                    if r.u32()? == 0 {
-                        return Ok(false);
-                    }
-                    let _events_duration = r.i32()?;
-                    r.i32()?;
-                    let names = r.len()?;
-                    for _ in 0..names {
-                        r.id()?;
-                    }
-                    let events = r.len()?;
-                    r.i32()?;
-                    r.skip(events * 9)?;
-                    g.exe_version = Some(r.string()?);
-                    g.exe_checksum = Some(r.u32()?);
-                    r.i32()?;
-                    r.i32()?;
-                    g.race_settings = Some(r.string()?);
-                    g.validation_seed = Some(r.i32()?);
-                    r.bool32()?;
-                }
-                0x0303_F006 => {
-                    r.bool32()?;
-                    r.len()?;
-                    r.data()?;
-                }
-                _ => return Ok(false),
-            }
-            Ok(true)
-        })()?;
-        let end = if skippable {
-            start + u32::from_le_bytes(r.buf()[start - 4..start].try_into().unwrap()) as usize
-        } else {
-            r.pos()
-        };
+        let handled = ghost_chunk(r, id, &mut g)?;
+        let end = if skippable { r.buf().len() } else { r.pos() };
         g.chunks.push((id, start..end));
         Ok(handled)
     })?;
     Ok(g)
+}
+
+fn ghost_chunk(r: &mut Reader, id: u32, g: &mut Ghost) -> Result<bool> {
+    match id {
+        0x0309_2000 => {
+            let version = r.u32()?;
+            let appearance = if version >= 9 { r.i32()? } else { 0 };
+            g.player_model = r.ident()?[0].clone();
+            r.vec3()?;
+            let skins = r.len()?;
+            for _ in 0..skins {
+                r.pack_desc()?;
+            }
+            if r.bool32()? {
+                skip_badge(r)?;
+            }
+            if appearance >= 1 {
+                r.string()?;
+            }
+            g.nickname = Some(r.string()?);
+            r.string()?;
+            if version >= 2 {
+                r.string()?;
+            }
+            if version >= 4 {
+                r.i32()?;
+            }
+            if version >= 5 {
+                if let Some(Node::Record(rec)) = read_node(r)? {
+                    g.record = Some(rec);
+                }
+                let n = r.len()?;
+                g.record_entity_indices = (0..n).map(|_| r.u32()).collect::<Result<_>>()?;
+            }
+            return Ok(true);
+        }
+        0x0309_2005 => g.race_time_ms = r.opt_i32()?,
+        0x0309_2008 => g.respawns = r.opt_i32()?,
+        0x0309_200A => {
+            r.i32()?;
+        }
+        0x0309_200B => {
+            let n = r.len()?;
+            for _ in 0..n {
+                g.checkpoints_ms.push(r.opt_i32()?);
+                r.i32()?;
+            }
+        }
+        0x0309_200C => {
+            r.i32()?;
+        }
+        0x0309_200E => {
+            r.id()?;
+        }
+        0x0309_200F => g.login = Some(r.string()?),
+        0x0309_2010 => g.validate_map_uid = r.id()?,
+        0x0309_201C => r.skip(32)?,
+        0x0309_201D => {
+            let version = r.u32()?;
+            let n = r.len()?;
+            for _ in 0..n {
+                let input_version = r.i32()?;
+                r.i32()?;
+                let start_offset_ms = if version >= 4 { r.opt_i32()? } else { None };
+                let ticks = r.len()?;
+                let data = r.data()?.to_vec();
+                g.inputs.push(PlayerInputs { version: input_version, start_offset_ms, ticks, data });
+            }
+        }
+        0x0309_2025 => {
+            if r.u32()? == 0 {
+                return Ok(false);
+            }
+            let _events_duration = r.i32()?;
+            r.i32()?;
+            let names = r.len()?;
+            for _ in 0..names {
+                r.id()?;
+            }
+            let events = r.len()?;
+            r.i32()?;
+            r.skip(events * 9)?;
+            g.exe_version = Some(r.string()?);
+            g.exe_checksum = Some(r.u32()?);
+            r.i32()?;
+            r.i32()?;
+            g.race_settings = Some(r.string()?);
+            g.validation_seed = Some(r.i32()?);
+            r.bool32()?;
+        }
+        0x0303_F006 => {
+            r.bool32()?;
+            r.len()?;
+            r.data()?;
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
 }
 
 pub(crate) fn skip_badge(r: &mut Reader) -> Result<()> {
@@ -269,4 +267,25 @@ pub(crate) fn skip_badge(r: &mut Reader) -> Result<()> {
         r.string()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reader::{FACADE, SKIP};
+
+    #[test]
+    fn ghost_ranges_include_skipped_bytes_and_keep_absolute_offsets() {
+        let bytes: Vec<_> =
+            [0, 0x0309_2005, SKIP, 8, 123, 7, 0x0309_201F, SKIP, 4, 42, 0x0309_2008, 3, FACADE]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect();
+        let mut reader = Reader::new(&bytes);
+        reader.skip(4).unwrap();
+        let ghost = ghost(&mut reader).unwrap();
+        assert_eq!(ghost.race_time_ms, Some(123));
+        assert_eq!(ghost.respawns, Some(3));
+        assert_eq!(ghost.chunks, [(0x0309_2005, 16..24), (0x0309_201F, 36..40), (0x0309_2008, 44..48)]);
+    }
 }

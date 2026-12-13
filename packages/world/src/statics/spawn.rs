@@ -66,8 +66,7 @@ fn nadeo_item_spawn(assets: &Assets, files: &PackSet, name: &str) -> Result<[u32
             spawns.extend(prefab_spawns(assets, files, path, &mut Vec::new())?);
         }
     }
-    let (r, p) = spawns.first().copied().unwrap_or((IDENTITY, [0.0; 3]));
-    Ok(std::array::from_fn(|i| if i < 9 { r[i] } else { p[i - 9] }.to_bits()))
+    Ok(pose_bits(spawns.first().copied().unwrap_or((IDENTITY, [0.0; 3]))))
 }
 
 pub fn block_pose(
@@ -81,8 +80,11 @@ pub fn block_pose(
     let mut custom = None;
     if let Some(name) = block.name.strip_suffix("_CustomBlock") {
         let file = map.embedded.item_file(name)?;
-        let mobil =
-            [((block.flags >> 21) & 0x7f) as usize, block.variant as usize, block.sub_variant as usize];
+        let mobil = [
+            usize::from(gearbox_gbx::map::block_variant(block.flags)),
+            block.variant as usize,
+            block.sub_variant as usize,
+        ];
         let (name, pose) = gearbox_packs::spawn::block_item_waypoint(&file.data, block.is_ground(), mobil)?;
         model.name = name;
         custom = pose;
@@ -98,7 +100,7 @@ pub fn block_pose(
                 &model_file(files, path)?,
                 path,
                 model.is_ground(),
-                ((model.flags >> 21) & 0x7f) as usize,
+                usize::from(gearbox_gbx::map::block_variant(model.flags)),
             )?;
             let angles = local.yaw_pitch_roll;
             (quat_matrix(place::angles_quat(angles[0], angles[1], angles[2])), local.position)
@@ -115,7 +117,7 @@ pub fn block_pose(
     } else {
         frame
     };
-    pose_bits(place::compose_iso(local, frame))
+    Ok(pose_bits(place::compose_iso(local, frame)))
 }
 
 pub fn item_waypoint_tags(
@@ -172,7 +174,7 @@ pub fn item_poses(
     };
     let local = pose_transform(local);
     let frame = item_location(item);
-    let pose = pose_bits(place::compose_iso(local, frame))?;
+    let pose = pose_bits(place::compose_iso(local, frame));
     let environment = super::packs::environment(map).map_err(anyhow::Error::msg)?;
     let path = assets
         .find_anchored_item(item, environment)
@@ -183,7 +185,7 @@ pub fn item_poses(
     }
     let rotation = gearbox_engine::Mat3::from_array(frame.0);
     let respawn_frame = (gearbox_engine::Quat::from_mat3(&rotation).to_mat3().to_array(), frame.1);
-    Ok((pose, pose_bits(place::compose_iso(local, respawn_frame))?))
+    Ok((pose, pose_bits(place::compose_iso(local, respawn_frame))))
 }
 
 fn pose_transform(bits: [u32; 12]) -> Transform {
@@ -191,8 +193,8 @@ fn pose_transform(bits: [u32; 12]) -> Transform {
     (std::array::from_fn(|i| pose[i]), std::array::from_fn(|i| pose[i + 9]))
 }
 
-fn pose_bits((r, p): Transform) -> Result<[u32; 12]> {
-    Ok(std::array::from_fn(|i| if i < 9 { r[i] } else { p[i - 9] }.to_bits()))
+fn pose_bits((r, p): Transform) -> [u32; 12] {
+    std::array::from_fn(|i| if i < 9 { r[i] } else { p[i - 9] }.to_bits())
 }
 
 fn quat_matrix(q: [f32; 4]) -> [f32; 9] {
@@ -206,10 +208,8 @@ mod tests {
 
     #[test]
     fn official_waypoints_ignore_embedded_items_with_the_same_basename() {
-        let Some(root) = std::env::var_os("GBX_TEST_DATA") else { return };
-        let game =
-            gearbox_packs::install::Game::locate(Some(&std::path::PathBuf::from(root).join("game"))).unwrap();
-        let packs = game.open().unwrap();
+        let packs =
+            PackSet::open(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").as_path()).unwrap();
         let mut index = Index::default();
         let official = "Stadium\\Items\\Gate.Item.Gbx";
         index.items.insert(official.into(), Item::default());

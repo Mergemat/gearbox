@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::engine::frame::Frame;
-use crate::engine::input::InputFile;
 use anyhow::Result;
 use gearbox_engine::{Controls, Savestate, Session};
+use gearbox_run::Run as InputFile;
 use gearbox_search::pose::Placement;
 
 pub type Wake = Arc<dyn Fn() + Send + Sync>;

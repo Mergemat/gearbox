@@ -26,3 +26,7 @@ impl Body {
         self.0[19..22].try_into().unwrap()
     }
 }
+
+pub fn distance(a: [f32; 3], b: [f32; 3]) -> f64 {
+    (0..3).map(|k| (f64::from(a[k]) - f64::from(b[k])).powi(2)).sum::<f64>().sqrt()
+}

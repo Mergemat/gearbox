@@ -1,7 +1,27 @@
-use super::{CLASS_WAYPOINT, Item, waypoint_property};
+use super::{CLASS_WAYPOINT, Waypoint, waypoint_property};
 use crate::reader::Reader;
 use anyhow::{Result, bail, ensure};
+use serde::Serialize;
 const CLASS_ITEM: u32 = 0x0310_1000;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Item {
+    pub model: Option<String>,
+    pub collection: Option<String>,
+    pub author: Option<String>,
+    pub yaw_pitch_roll: [f32; 3],
+    pub block_coord: [u8; 3],
+    pub position: [f32; 3],
+    pub pivot: [f32; 3],
+    pub scale: f32,
+    pub flags: u16,
+    pub anim_phase: u8,
+    pub waypoint: Option<Waypoint>,
+    pub placed_on_item: Option<usize>,
+    pub snapped_on_block: Option<usize>,
+    pub snapped_on_item: Option<usize>,
+    pub snapped_on_group: Option<i32>,
+}
 
 pub(super) fn read(r: &mut Reader, block_count: usize) -> Result<Vec<Item>> {
     let version = r.u32()?;

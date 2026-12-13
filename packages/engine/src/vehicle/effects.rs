@@ -265,11 +265,12 @@ pub fn surface_effects(
     let start = turbo_pads(vehicle, tuning, tick, power, &mut changes, &mut events);
     let mut bits = vehicle.effect_flags;
     reactor(vehicle, tick, power, &mut bits, &mut changes);
-    for effect in gameplay::VEHICLE_TRANSFORM_RESET..=gameplay::VEHICLE_TRANSFORM_CAR_DESERT {
+    for choice in super::ModelChoice::ALL {
+        let effect = choice.effect();
         if vehicle.find_surface_contact(effect, &[], &mut SurfaceContact::default())
             && ControlFlags(vehicle.control_flags).phase() == ControlPhase::Racing
         {
-            vehicle.pending_car_changes.push(effect - gameplay::VEHICLE_TRANSFORM_RESET);
+            vehicle.pending_car_changes.push(choice);
         }
     }
     if vehicle.level_power_scale == 1.0 {

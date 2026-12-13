@@ -81,8 +81,9 @@ fn bad(what: &str) -> io::Error {
 
 impl R<'_> {
     fn take(&mut self, n: usize) -> io::Result<&[u8]> {
-        let s = self.b.get(self.i..self.i + n).ok_or_else(|| bad("truncated"))?;
-        self.i += n;
+        let end = self.i.checked_add(n).ok_or_else(|| bad("invalid length"))?;
+        let s = self.b.get(self.i..end).ok_or_else(|| bad("truncated"))?;
+        self.i = end;
         Ok(s)
     }
     fn u8(&mut self) -> io::Result<u8> {
@@ -95,16 +96,28 @@ impl R<'_> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
     }
     fn opt(&mut self) -> io::Result<Option<u32>> {
-        let some = self.u8()? != 0;
-        let x = self.u32()?;
-        Ok(some.then_some(x))
+        match self.u8()? {
+            0 => {
+                self.u32()?;
+                Ok(None)
+            }
+            1 => self.u32().map(Some),
+            _ => Err(bad("invalid optional value tag")),
+        }
     }
     fn str(&mut self) -> io::Result<String> {
         let n = self.u32()? as usize;
         String::from_utf8(self.take(n)?.to_vec()).map_err(|_| bad("string is not UTF-8"))
     }
-    fn list(&mut self) -> io::Result<Vec<u32>> {
+    fn count(&mut self, minimum_bytes: usize) -> io::Result<usize> {
         let n = self.u32()? as usize;
+        if n > (self.b.len() - self.i) / minimum_bytes {
+            return Err(bad("count exceeds remaining data"));
+        }
+        Ok(n)
+    }
+    fn list(&mut self) -> io::Result<Vec<u32>> {
+        let n = self.count(4)?;
         (0..n).map(|_| self.u32()).collect()
     }
 }
@@ -135,10 +148,19 @@ fn get_case(r: &mut R) -> io::Result<Case> {
     let t0 = r.u32()? as i32;
     let seed = r.opt()?;
     let start_ms = r.u32()? as i32;
-    let n = r.u32()? as usize;
+    let n = r.count(12)?;
     let steps =
         (0..n).map(|_| Ok(Controls::from_bits([r.u32()?, r.u32()?, r.u32()?]))).collect::<io::Result<_>>()?;
     Ok(Case { id, map, source, t0, seed, start_ms, steps })
+}
+
+impl Case {
+    pub(crate) fn validate_state_count(&self, count: usize) -> io::Result<()> {
+        if count.checked_sub(1) != Some(self.steps.len()) {
+            return Err(bad("expected one initial state and one state per step"));
+        }
+        Ok(())
+    }
 }
 
 impl Trace {
@@ -188,8 +210,9 @@ impl Trace {
         }
         let case = get_case(&mut r)?;
         let engine = r.str()?;
-        let n = r.u32()? as usize;
-        let mut states: Vec<TickState> = Vec::with_capacity(n.min(1 << 20));
+        let n = r.count(4 * WORDS + 1)?;
+        case.validate_state_count(n)?;
+        let mut states: Vec<TickState> = Vec::with_capacity(n);
         let mut prev = [0u32; WORDS];
         for _ in 0..n {
             for p in prev.iter_mut() {
@@ -215,14 +238,13 @@ impl Trace {
     }
 
     pub fn write(&self, path: &Path) -> io::Result<u64> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let z = zstd::encode_all(&self.encode()[..], 12)?;
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, &z)?;
-        std::fs::rename(&tmp, path)?;
-        Ok(z.len() as u64)
+        self.case.validate_state_count(self.states.len())?;
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        std::fs::create_dir_all(dir)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        zstd::stream::copy_encode(&self.encode()[..], &mut tmp, 12)?;
+        let file = tmp.persist(path)?;
+        Ok(file.metadata()?.len())
     }
 
     pub fn read(path: &Path) -> io::Result<Self> {
@@ -236,8 +258,7 @@ mod tests {
     use super::*;
     use crate::state::F32;
 
-    #[test]
-    fn trace_round_trips_with_nan_bits_and_race_changes() {
+    fn fixture() -> Trace {
         let mut states = Vec::new();
         for k in 0..5 {
             let mut s = TickState { race_ms: -20 + 10 * k, ..TickState::default() };
@@ -256,7 +277,7 @@ mod tests {
             };
             states.push(s);
         }
-        let t = Trace {
+        Trace {
             case: Case {
                 id: "m/rand-1".into(),
                 map: MapRef {
@@ -274,7 +295,30 @@ mod tests {
             },
             engine: "test".into(),
             states,
-        };
+        }
+    }
+
+    #[test]
+    fn reject_incomplete_or_extra_states_before_playback() {
+        for n in [0, 4, 6] {
+            let mut t = fixture();
+            t.states.resize(n, TickState::default());
+            let error = Trace::decode(&t.encode()).unwrap_err();
+            assert!(error.to_string().contains("one state per step"));
+        }
+    }
+
+    #[test]
+    fn reject_invalid_tags_and_counts_before_allocation() {
+        let mut r = R { b: &[2, 0, 0, 0, 0], i: 0 };
+        assert!(r.opt().is_err());
+        let mut r = R { b: &[255; 4], i: 0 };
+        assert!(r.list().is_err());
+    }
+
+    #[test]
+    fn trace_round_trips_with_nan_bits_and_race_changes() {
+        let t = fixture();
         let bytes = t.encode();
         assert_eq!(Trace::decode(&bytes).unwrap(), t);
         assert!(Trace::decode(&bytes[..bytes.len() - 1]).is_err());

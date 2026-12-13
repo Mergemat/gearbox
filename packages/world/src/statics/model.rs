@@ -13,6 +13,36 @@ pub struct BlockKey {
 }
 
 impl BlockKey {
+    pub(super) fn catalog_key(&self) -> (String, bool, u8) {
+        (self.name.to_ascii_lowercase(), self.ground(), self.index())
+    }
+
+    fn ground(&self) -> bool {
+        self.flags & 0x1000 != 0
+    }
+
+    fn index(&self) -> u8 {
+        gearbox_gbx::map::block_variant(self.flags)
+    }
+
+    pub(crate) fn resolve<'a>(
+        &self,
+        block: &'a gearbox_packs::catalog::Block,
+    ) -> Result<(&'a gearbox_packs::catalog::Variant, Option<&'a str>), String> {
+        let variant = block
+            .variants
+            .iter()
+            .find(|v| v.ground == self.ground() && v.index == usize::from(self.index()))
+            .ok_or_else(|| format!("missing variant {} (ground: {})", self.index(), self.ground()))?;
+        let prefab = self.mobil(&variant.mobils).and_then(|mobil| mobil.prefab.as_deref());
+        Ok((variant, prefab))
+    }
+
+    fn mobil<'a, T>(&self, mobils: &'a [Vec<T>]) -> Option<&'a T> {
+        let group = mobils.get(self.variant as usize)?;
+        group.get(self.sub_variant as usize).or_else(|| group.first())
+    }
+
     pub fn of(block: &gearbox_gbx::map::Block) -> Self {
         Self {
             name: block.name.clone(),
@@ -35,35 +65,13 @@ pub enum PartLocation {
 pub struct Part {
     pub shape: u32,
     pub location: PartLocation,
-    pub layer: u8,
-    pub entity: gearbox_engine::static_world::Entity,
+    pub kind: super::items::Kind,
 }
 
 #[derive(Clone, Debug)]
 pub struct BlockModel {
     pub geometry: Geometry,
     pub parts: Vec<Part>,
-}
-
-pub trait ModelSource {
-    fn block_geometry(&self, key: &BlockKey) -> Option<Geometry>;
-    fn block_model(&mut self, key: &BlockKey) -> Option<BlockModel>;
-    fn null_block(&self, block: &gearbox_gbx::map::Block) -> bool;
-    fn covers_terrain(
-        &self,
-        block: &gearbox_gbx::map::Block,
-        unit: [i32; 3],
-        terrain: &gearbox_gbx::map::Block,
-    ) -> anyhow::Result<bool>;
-    fn block_model_at(
-        &mut self,
-        map: &gearbox_gbx::Map,
-        grid: &crate::statics::instancing::Grid,
-        block: &gearbox_gbx::map::Block,
-    ) -> Option<BlockModel> {
-        let _ = (map, grid);
-        self.block_model(&BlockKey::of(block))
-    }
 }
 
 pub fn block_location_with(block: &gearbox_gbx::map::Block, geometry: &Geometry) -> ([f32; 9], [f32; 3]) {

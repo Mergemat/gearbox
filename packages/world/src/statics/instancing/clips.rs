@@ -1,5 +1,5 @@
 use crate::statics::{
-    model::{BlockKey, ModelSource, catalog::GeometrySource},
+    model::{BlockKey, Catalog, catalog::GeometrySource},
     place,
 };
 use anyhow::{Context, Result};
@@ -88,10 +88,7 @@ fn bucket_at(
         .find(|&i| distance(buckets[i].point, point) < tolerance)
 }
 
-pub(super) fn free_parents(
-    map: &gearbox_gbx::Map,
-    src: &dyn ModelSource,
-) -> Result<HashMap<usize, (usize, usize)>> {
+pub(super) fn free_parents(map: &gearbox_gbx::Map, src: &Catalog) -> Result<HashMap<usize, (usize, usize)>> {
     let mut entries = Vec::new();
     let mut buckets: Vec<Bucket> = Vec::new();
     let mut tolerance = 0.;
@@ -99,7 +96,7 @@ pub(super) fn free_parents(
     let mut bins: HashMap<[i32; 3], Vec<usize>> = HashMap::new();
     for (index, block) in map.baked_blocks.iter().enumerate() {
         let Some((position, angles)) = block.free else { continue };
-        let Some(geometry) = src.block_geometry(&BlockKey::of(block)) else { continue };
+        let Some(geometry) = src.geometry(&BlockKey::of(block)) else { continue };
         if geometry.kind != GeometrySource::Clip {
             continue;
         }
@@ -130,7 +127,7 @@ pub(super) fn free_parents(
     }
     for (i, block) in map.blocks.iter().enumerate() {
         let Some((position, angles)) = block.free else { continue };
-        let Some(geometry) = src.block_geometry(&BlockKey::of(block)) else { continue };
+        let Some(geometry) = src.geometry(&BlockKey::of(block)) else { continue };
         let parent_location = place::free_location_variant(position, angles, Default::default());
         for (unit, clips) in geometry.units.iter().zip(geometry.clip_faces.iter()) {
             for (face, names) in clips.faces.iter().enumerate() {
@@ -155,7 +152,7 @@ pub(super) fn free_parents(
                         flags: 0,
                         has_waypoint: false,
                     };
-                    let Some(clip_geometry) = src.block_geometry(&key) else {
+                    let Some(clip_geometry) = src.geometry(&key) else {
                         continue;
                     };
                     let expected = contact(placed, clip_geometry.clip_type, geometry.cell);

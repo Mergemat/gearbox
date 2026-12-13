@@ -164,7 +164,7 @@ impl Editor {
             self.rev += 1;
             self.notify_pane(PaneKind::Bottom, cx);
         }
-        if self.playing || self.drag.is_some() || self.camera_moving() {
+        if self.transport.playing() || self.drag.is_some() || self.camera_moving() {
             self.animate(window, cx);
         }
     }

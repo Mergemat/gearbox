@@ -346,7 +346,7 @@ impl Editor {
         let lf = self.duration_field(
             "run.len",
             len,
-            |e, n, _| e.edit("run length", Some("run.len"), |d| d.len = n),
+            |e, n, _| e.edit("run length", Some("run.len"), |d| d.set_len(n)),
             cx,
         );
         v.push(prop("Length", lf).into_any_element());
@@ -408,7 +408,7 @@ impl Editor {
                             let ms0 = this.race_ms0;
                             this.replace_run(
                                 "clear run",
-                                crate::engine::input::InputFile::blank(ms0),
+                                gearbox_run::Run::blank(ms0),
                                 crate::doc::Origin::Blank,
                             );
                             cx.notify();

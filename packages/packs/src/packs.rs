@@ -61,7 +61,12 @@ pub fn key(pack: &str) -> Option<[u8; 16]> {
     keys().get(&pack.to_lowercase()).copied()
 }
 
-fn norm(p: &str) -> String {
+pub fn block_name(path: &str) -> &str {
+    let f = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    f.split('.').next().unwrap_or(f)
+}
+
+pub(crate) fn path_key(p: &str) -> String {
     p.replace('/', "\\").to_lowercase()
 }
 
@@ -89,7 +94,8 @@ impl PackSet {
         entries.sort();
         let mut paks = Vec::new();
         for p in entries {
-            let fname = p.file_name().unwrap().to_str().unwrap().to_lowercase();
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
+            let fname = name.to_lowercase();
             let stem = fname.trim_end_matches(".pak").trim_end_matches(".gbx").to_string();
             let mut pak = Pak::open(&p, None)?;
             match keys().get(&stem) {
@@ -107,14 +113,14 @@ impl PackSet {
         let mut index = HashMap::new();
         for (pi, pak) in paks.iter().enumerate() {
             for fi in 0..pak.files.len() {
-                index.entry(norm(&pak.file_path(fi))).or_insert(FileRef { pak: pi, file: fi });
+                index.entry(path_key(&pak.file_path(fi))).or_insert(FileRef { pak: pi, file: fi });
             }
         }
         Ok(PackSet { paks, index })
     }
 
     pub fn find(&self, path: &str) -> Option<FileRef> {
-        let p = norm(path);
+        let p = path_key(path);
         if let Some(r) = self.index.get(&p) {
             return Some(*r);
         }
@@ -130,7 +136,8 @@ impl PackSet {
     }
 
     pub fn read(&self, r: FileRef) -> Result<Vec<u8>> {
-        crate::unpack::unpack(&self.paks[r.pak], r.file)
+        let pak = self.paks.get(r.pak).with_context(|| format!("pack index {} out of range", r.pak))?;
+        crate::unpack::unpack(pak, r.file)
     }
 
     pub fn read_path(&self, path: &str) -> Result<Vec<u8>> {

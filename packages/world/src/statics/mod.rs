@@ -14,7 +14,7 @@ mod veget;
 use anyhow::{Result, ensure};
 use gearbox_engine::{
     Iso, World,
-    static_world::{Entity, Geometry, Item, StaticWorld, Surface},
+    static_world::{Geometry, Item, StaticWorld, Surface},
 };
 pub use gearbox_packs::placement as place;
 use gearbox_packs::{assets::Assets, packs::PackSet};
@@ -68,53 +68,36 @@ fn surfaces(
     }
 }
 
-#[derive(Default)]
-struct GateIds(u32);
-
-impl GateIds {
-    fn assign(&mut self, entity: Entity) -> Entity {
-        if !matches!(entity, Entity::Gate(_)) {
-            return entity;
-        }
-        let id = self.0;
-        self.0 += 1;
-        Entity::Gate(id)
-    }
-}
-
 pub fn build(map: &gearbox_gbx::Map, assets: &MapAssets<'_>, selection: &Selection) -> Result<StaticWorld> {
-    let mut source =
-        packs::PackSource::for_map(&assets.assets, map, assets.packs).map_err(anyhow::Error::msg)?;
-    let built = build::static_items(map, &mut source, assets.packs)?;
-    ensure!(built.gaps.is_empty(), "static world incomplete: {}", built.gaps.join("; "));
-    finish(map, source, built, selection)
+    let (source, items) = build::static_items(map, assets)?;
+    finish(map, source, items, selection)
 }
 
 pub(crate) fn finish(
     map: &gearbox_gbx::Map,
     mut source: packs::PackSource<'_>,
-    built: build::Built,
+    items: Vec<items::ItemSpec>,
     selection: &Selection,
 ) -> Result<StaticWorld> {
-    ensure!(selection.omitted_items.iter().all(|&i| i < built.items.len()), "static selection out of range");
+    ensure!(selection.omitted_items.iter().all(|&i| i < items.len()), "static selection out of range");
     let material14_alias = mapworld::runtime_flags(map) & mapworld::FLAG_MATERIAL14_ALIAS != 0;
     let mut world = StaticWorld { material14_alias, ..StaticWorld::default() };
-    let mut gates = GateIds::default();
+    let mut next_gate = 0;
     let mut prepared = HashSet::new();
     let omitted: HashSet<usize> = selection.omitted_items.iter().copied().collect();
-    for (i, spec) in built.items.into_iter().enumerate() {
+    for (i, spec) in items.into_iter().enumerate() {
         if omitted.contains(&i) {
             continue;
         }
-        let entity = gates.assign(spec.entity);
+        let (entity, layer, flags) = spec.kind.attributes(&mut next_gate);
         shapes::prepare(&mut source.shapes, spec.shape, &mut prepared);
         let index = world.items.len() as u32;
         world.items.push(Item {
             entity,
             shape: spec.shape,
             iso: spec.transform,
-            layer: spec.layer,
-            flags: gearbox_engine::collision::ItemEvents::from_bits(spec.flags),
+            layer,
+            flags,
             query_flags: gearbox_engine::collision::ItemFlags::NONE,
             id: index,
             index,

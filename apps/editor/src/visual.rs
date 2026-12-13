@@ -312,7 +312,7 @@ fn speed_display(cv: &tv::CarVisual, cache: &VisualCache) -> [Vec<Vec3>; 24] {
             }
             let transform = mat4(&inst.transform);
             let first = sm.first_index as usize;
-            for tri in mesh.indices[first..first + sm.index_count as usize].chunks_exact(3) {
+            for tri in mesh.indices[first..first + sm.index_count as usize].as_chunks::<3>().0 {
                 let [u, v] = uv[tri[0] as usize];
                 if (2.0..3.0).contains(&v) && (0.0..24.0).contains(&u) {
                     segments[u as usize].extend(tri.iter().map(|&i| {
@@ -522,13 +522,10 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires GBX_TEST_DATA with the 179381 No Grip Dirt map and local game packs"]
     fn gates_have_no_opaque_placeholders() {
-        let (Some(data), Ok(game)) =
-            (std::env::var_os("GBX_TEST_DATA"), gearbox_packs::install::Game::locate(None))
-        else {
-            eprintln!("skipped: needs the game and GBX_TEST_DATA");
-            return;
-        };
+        let data = std::env::var_os("GBX_TEST_DATA").expect("GBX_TEST_DATA");
+        let game = gearbox_packs::install::Game::locate(None).unwrap();
         let map = Path::new(&data).join("tmx/effects/179381_No_Grip_Dirt.Map.Gbx");
         let set = game.open().unwrap();
         let assets =
