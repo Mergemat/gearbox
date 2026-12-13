@@ -68,7 +68,9 @@ fn four_cars_have_textures_and_independently_movable_wheels() {
                     w.physics_transform[axis].is_sign_positive()
                 );
             }
-            for &i in &w.instances {
+            assert!(!w.hubs.is_empty(), "missing hub on {} {}", car.car, w.name);
+            assert!(w.hubs.iter().all(|i| !w.instances.contains(i)));
+            for &i in w.instances.iter().chain(&w.hubs) {
                 let mesh = &cache.meshes[car.instances[i].mesh_id];
                 assert!(
                     mesh.positions.iter().flatten().all(|v| v.abs() < 2.0),

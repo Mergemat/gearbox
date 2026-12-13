@@ -77,6 +77,7 @@ fn parse() -> Result<Options> {
                     o.look = Some(p);
                 }
             }
+            "--follow" => o.follow = true,
             "--physics" => o.physics = true,
             "--stadium" => o.stadium = true,
             "--pick-map" => o.pick_map = true,

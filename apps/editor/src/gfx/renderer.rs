@@ -67,7 +67,7 @@ pub struct View {
     pub view_proj: Mat4,
     pub eye: glam::DVec3,
     pub fog: [f32; 2],
-    pub exposure: f32,
+    pub realistic: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -86,6 +86,7 @@ pub struct FrameTimes {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Globals {
     view_proj: [[f32; 4]; 4],
+    inverse_vp: [[f32; 4]; 4],
     eye: [f32; 4],
     light: [f32; 4],
     fog: [f32; 4],
@@ -162,6 +163,8 @@ struct Timestamps {
 pub struct Renderer {
     pub gpu: Gpu,
     mesh: wgpu::RenderPipeline,
+    paint: wgpu::RenderPipeline,
+    daylight: wgpu::RenderPipeline,
     cutout: wgpu::RenderPipeline,
     decal: wgpu::RenderPipeline,
     glass: wgpu::RenderPipeline,
@@ -308,7 +311,9 @@ impl Renderer {
                            fs_entry: &str,
                            bias: wgpu::DepthBiasState| {
             let (layout, vs, fs, buffers, topology): (_, _, _, &[Option<wgpu::VertexBufferLayout>], _) =
-                if line {
+                if fs_entry == "fs_sky" {
+                    (&line_layout, "vs_sky", fs_entry, &[], wgpu::PrimitiveTopology::TriangleList)
+                } else if line {
                     (&line_layout, "vs_line", "fs_line", &line_buffers, wgpu::PrimitiveTopology::LineList)
                 } else {
                     (&mesh_layout, "vs_mesh", fs_entry, &mesh_buffers, wgpu::PrimitiveTopology::TriangleList)
@@ -419,6 +424,24 @@ impl Renderer {
             holo: pipeline_ex("holo", false, false, true, additive, "fs_holo", Default::default()),
             glow: pipeline_ex("glow", false, false, true, additive, "fs_glow", Default::default()),
             mesh: pipeline("mesh", false, true, true, false),
+            paint: pipeline_ex(
+                "paint",
+                false,
+                true,
+                true,
+                wgpu::BlendState::REPLACE,
+                "fs_paint",
+                Default::default(),
+            ),
+            daylight: pipeline_ex(
+                "daylight",
+                false,
+                false,
+                true,
+                wgpu::BlendState::REPLACE,
+                "fs_sky",
+                Default::default(),
+            ),
             glass: pipeline("glass", false, false, true, true),
             overlay: pipeline("overlay", false, false, false, true),
             lines: pipeline("lines", true, true, true, true),
@@ -703,10 +726,18 @@ impl Renderer {
         let lin = |c: u8| (c as f32 / 255.0).powf(2.2);
         let g = Globals {
             view_proj: view.view_proj.to_cols_array_2d(),
+            inverse_vp: view.view_proj.inverse().to_cols_array_2d(),
             eye: [0.0, 0.0, 0.0, 1.0],
-            light: Vec3::new(0.38, 0.82, 0.30).normalize().extend(view.exposure).into(),
+            light: Vec3::new(0.38, 0.82, 0.30)
+                .normalize()
+                .extend(if view.realistic { 0.94 } else { 1.0 })
+                .into(),
             fog: [view.fog[0], view.fog[1], 0.85, self.started.elapsed().as_secs_f32() % 3600.0],
-            sky: [lin(self.sky[0]), lin(self.sky[1]), lin(self.sky[2]), 1.0],
+            sky: if view.realistic {
+                [0.69, 0.82, 0.96, 1.0]
+            } else {
+                [lin(self.sky[0]), lin(self.sky[1]), lin(self.sky[2]), 1.0]
+            },
             origin: [view.eye.x as f32, view.eye.y as f32, view.eye.z as f32, 0.0],
         };
         q.write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));
@@ -771,6 +802,7 @@ impl Renderer {
         for &((kind, m, tex), k, e) in &groups {
             let Some(Some(gm)) = self.meshes.get(m.0 as usize) else { continue };
             let pipe = match kind {
+                Pass::Paint => &self.paint,
                 Pass::Cutout => &self.cutout,
                 Pass::Decal => &self.decal,
                 Pass::Glass => &self.glass,
@@ -825,6 +857,7 @@ impl Renderer {
             resolve: t.resolve_view.clone(),
             depth: t.depth.clone(),
             globals: self.globals_bind.clone(),
+            daylight: view.realistic.then(|| self.daylight.clone()),
             sky: wgpu::Color {
                 r: lin(self.sky[0]) as f64,
                 g: lin(self.sky[1]) as f64,
@@ -962,6 +995,7 @@ struct Job {
     depth: wgpu::TextureView,
     globals: wgpu::BindGroup,
     sky: wgpu::Color,
+    daylight: Option<wgpu::RenderPipeline>,
     draws: Vec<Draw>,
 }
 
@@ -991,6 +1025,10 @@ fn record(enc: &mut wgpu::CommandEncoder, job: &Job, timestamps: Option<&wgpu::Q
         multiview_mask: None,
     });
     pass.set_bind_group(0, &job.globals, &[]);
+    if let Some(sky) = &job.daylight {
+        pass.set_pipeline(sky);
+        pass.draw(0..3, 0..1);
+    }
     for d in &job.draws {
         match d {
             Draw::Indexed { pipe, tex, vb, ib, idx, inst } => {

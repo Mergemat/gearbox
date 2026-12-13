@@ -35,12 +35,12 @@ impl Editor {
         Vec2::new(f32::from(self.viewport.size.width), f32::from(self.viewport.size.height))
     }
 
-    fn car_focus(&self) -> Option<Car> {
-        self.display_frame().map(|f| Car {
-            pos: Vec3::from(f.position()),
-            forward: Vec3::from(f.axis(2)),
-            vel: Vec3::from(f.velocity()),
-        })
+    fn car_focus(&self, car: Option<crate::engine::frame::Frame>) -> Option<Car> {
+        if self.camera.mode != camera::Mode::Follow {
+            return None;
+        }
+        let fraction = if self.playing { self.play_pos.fract() as f32 } else { 0.0 };
+        Some(Car::from_frame(&car?).chase(self.sim.frames.get(..=self.cursor)?, fraction))
     }
 
     pub fn gizmo(&self) -> Option<(Gizmo, GizmoTarget)> {
@@ -744,7 +744,7 @@ impl Editor {
         let dt = self.last_paint.map_or(1.0 / 120.0, |t| (now - t).as_secs_f32());
         self.last_paint = Some(now);
         self.playback();
-        self.camera.update(dt, self.car_focus(), self.fly_input());
+        self.camera.update(dt, self.car_focus(self.display_frame()), self.fly_input());
     }
 
     fn paint_viewport(
@@ -762,7 +762,7 @@ impl Editor {
         let dt = self.last_paint.map_or(1.0 / 120.0, |t| (now - t).as_secs_f32());
         self.last_paint = Some(now);
         let car = self.display_frame();
-        let moving = self.camera.update(dt, self.car_focus(), self.fly_input());
+        let moving = self.camera.update(dt, self.car_focus(car), self.fly_input());
         let aspect = size.x / size.y.max(1.0);
         let vp = self.camera.view_proj(aspect);
         let (eye, vp_rel) = self.camera.view_proj_rel(aspect);
@@ -887,8 +887,8 @@ impl Editor {
             let view = View {
                 view_proj: vp_rel,
                 eye,
-                fog: [900.0, 4200.0],
-                exposure: if realistic { 0.66 } else { 1.0 },
+                fog: if realistic { [80.0, 1100.0] } else { [900.0, 4200.0] },
+                realistic,
             };
             match scene.renderer.render(dev, &view, &draw) {
                 Ok((out, times)) => {
@@ -1264,9 +1264,10 @@ impl Editor {
         let cam = div()
             .flex()
             .gap(px(2.0))
-            .child(chip("c-follow", follow, "Follow").tooltip(tip("Follow the car (\u{21e7}F)", Some("Orbit around it with a middle drag or \u{2325}+swipe; zoom with the wheel or a pinch. Panning leaves follow."))).on_click(cx.listener(|e, _, _, cx| {
+            .child(chip("c-follow", follow, "Cam 1").tooltip(tip("Cam 1 · Follow the car (\u{21e7}F)", Some("Follows momentum. Orbit with a middle drag or \u{2325}+swipe; zoom with the wheel or a pinch. Panning leaves follow."))).on_click(cx.listener(|e, _, _, cx| {
                 let on = e.camera.mode != crate::camera::Mode::Follow;
                 e.camera.set_follow(on);
+                e.dirty = true;
                 cx.notify();
             })))
             .child(btn("c-view", "View \u{25be}", Btn::Quiet).on_click(cx.listener(|e, ev: &gpui::ClickEvent, _, cx| {
@@ -1319,7 +1320,7 @@ impl Editor {
         let speed = f.map_or(0.0, |f| f.speed_kmh());
         let t = f.map_or(self.race_ms0, |f| f.race_ms);
         let cam = match self.camera.mode {
-            crate::camera::Mode::Follow => "follow".to_string(),
+            crate::camera::Mode::Follow => "Cam 1".to_string(),
             _ if matches!(self.drag, Some(Drag::Fly { .. })) => {
                 format!("fly {:.1} m/s", self.camera.fly_speed)
             }
@@ -1341,6 +1342,9 @@ impl Editor {
                     .flex()
                     .items_baseline()
                     .gap(px(theme::SP1))
+                    .px(px(theme::SP2))
+                    .rounded(px(theme::R_CTL))
+                    .bg(theme::alpha(theme::PANEL, 0.85))
                     .child(mono(format!("{speed:>3.0}"), theme::FS_DISPLAY))
                     .child(muted("km/h"))
                     .child(mono(format!("  {} s", fmt_ms(t)), theme::FS_BODY).text_color(c(theme::MUTED))),
@@ -1357,7 +1361,13 @@ impl Editor {
                     .font_weight(FontWeight::MEDIUM)
                     .child(h)
             })))
-            .child(mono(perf, theme::FS_SMALL).text_color(c(theme::MUTED)))
+            .child(
+                div()
+                    .px(px(theme::SP2))
+                    .rounded(px(theme::R_CTL))
+                    .bg(theme::alpha(theme::PANEL, 0.85))
+                    .child(mono(perf, theme::FS_SMALL)),
+            )
     }
 }
 

@@ -86,6 +86,7 @@ pub struct TextureId(pub u32);
 pub enum Pass {
     Auto,
     Opaque,
+    Paint,
     Cutout,
     Decal,
     Glass,

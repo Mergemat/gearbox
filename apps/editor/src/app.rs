@@ -266,7 +266,7 @@ pub const SHORTCUTS: &[(&str, &str, &str)] = &[
     ("Double-click", "Move the orbit centre to that surface", "Camera"),
     ("F", "Focus the selection", "Camera"),
     ("Home", "Frame the track", "Camera"),
-    ("\u{21e7}F", "Follow the car", "Camera"),
+    ("\u{21e7}F", "Cam 1 · Follow the car", "Camera"),
     ("\u{2325}1 \u{2325}2 \u{2325}3", "Top / front / right view", "Camera"),
     ("\u{2303}1\u{2026}5 / \u{2303}\u{21e7}1\u{2026}5", "Recall / save camera bookmark", "Camera"),
     ("Q W E S", "Select / Move / Rotate / Scale", "Tools"),
@@ -565,6 +565,7 @@ pub struct Options {
     pub eye: Option<[f32; 3]>,
     pub look: Option<[f32; 3]>,
     pub headless: bool,
+    pub follow: bool,
 }
 
 #[derive(Default)]
@@ -1031,6 +1032,7 @@ impl Editor {
             let _ = this.update(cx, |app, cx| {
                 match r {
                     Ok(v) => {
+                        app.camera.cam1 = v.cam1;
                         let g = crate::scene::VisualGpu::upload(&mut scene.borrow_mut().renderer, &v);
                         scene.borrow_mut().visual = Some(g);
                         app.visual_state = None;
@@ -1563,6 +1565,8 @@ impl Editor {
         }
         if let (Some(eye), Some(look)) = (self.opts.eye, self.opts.look) {
             self.camera.look_at(Vec3::from(eye), Vec3::from(look));
+        } else if self.opts.follow {
+            self.camera.set_follow(true);
         }
     }
 

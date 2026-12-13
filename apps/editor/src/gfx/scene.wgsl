@@ -1,5 +1,6 @@
 struct Globals {
     view_proj: mat4x4<f32>,
+    inverse_vp: mat4x4<f32>,
     eye: vec4<f32>,
     light: vec4<f32>,
     fog: vec4<f32>,
@@ -31,6 +32,7 @@ struct VOut {
     @location(1) normal: vec4<f32>,
     @location(2) world: vec3<f32>,
     @location(3) uv: vec2<f32>,
+    @location(4) local: vec3<f32>,
 };
 
 fn to_linear(c: vec3<f32>) -> vec3<f32> {
@@ -49,6 +51,7 @@ fn vs_mesh(v: VIn, @builtin(instance_index) ii: u32) -> VOut {
     o.normal = vec4<f32>((m * vec4<f32>(v.normal.xyz, 0.0)).xyz, v.normal.w);
     o.world = w.xyz;
     o.uv = v.uv;
+    o.local = v.pos;
     return o;
 }
 
@@ -75,6 +78,51 @@ fn fog(i: VOut, c: vec3<f32>) -> vec3<f32> {
     let d = length(i.world - g.eye.xyz);
     let f = clamp((d - g.fog.x) / (g.fog.y - g.fog.x), 0.0, g.fog.z);
     return mix(c, g.sky.rgb, f);
+}
+
+struct SkyOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) ray: vec3<f32>,
+};
+
+@vertex
+fn vs_sky(@builtin(vertex_index) id: u32) -> SkyOut {
+    let xy = vec2<f32>(f32((id << 1u) & 2u), f32(id & 2u)) * 2.0 - 1.0;
+    var o: SkyOut;
+    o.clip = vec4<f32>(xy, 0.0, 1.0);
+    o.ray = (g.inverse_vp * o.clip).xyz;
+    return o;
+}
+
+fn daylight(ray: vec3<f32>) -> vec3<f32> {
+    let height = sqrt(clamp(ray.y, 0.0, 1.0));
+    let sun = max(0.0, dot(ray, g.light.xyz));
+    return mix(g.sky.rgb, vec3<f32>(0.055, 0.26, 0.65), height)
+        + vec3<f32>(1.0, 0.88, 0.64) * (0.16 * pow(sun, 10.0) + 1.4 * pow(sun, 900.0));
+}
+
+@fragment
+fn fs_sky(i: SkyOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(daylight(normalize(i.ray)), 1.0);
+}
+
+@fragment
+fn fs_paint(i: VOut) -> @location(0) vec4<f32> {
+    // The stock paint maps are tint masks. Shade the clear coat separately
+    // from the rubber, trim, glass and the other textured parts.
+    let texel = textureSample(tex, samp, i.uv).rgb;
+    let view = normalize(-i.world);
+    let n = normalize(i.normal.xyz);
+    let reflected = reflect(-view, n);
+    let fresnel = pow(1.0 - clamp(abs(dot(view, n)), 0.0, 1.0), 4.0);
+    let env = mix(vec3<f32>(0.035, 0.045, 0.06), daylight(reflected), smoothstep(-0.06, 0.08, reflected.y));
+    let glint = pow(max(dot(reflected, g.light.xyz), 0.0), 90.0);
+    let x = abs(i.local.x);
+    let stripe = 1.0 - smoothstep(0.023, 0.032, abs(x - 0.265));
+    let paint = mix(vec3<f32>(0.012, 0.22, 0.56), vec3<f32>(0.82, 0.94, 1.0), stripe);
+    let base = paint * clamp(texel.r * 3.0, 0.35, 1.2) * i.color.rgb;
+    let color = shade(i, base) + env * (0.09 + 0.5 * fresnel) + vec3<f32>(glint);
+    return vec4<f32>(fog(i, color), 1.0);
 }
 
 @fragment

@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use crate::engine::display::World;
 use crate::engine::frame::{Frame, Wheel};
 use crate::replay::GhostTrack;
+use gearbox_packs::assets::Car;
 use glam::{Mat4, Quat, Vec3};
 
 use crate::background::GateInfo;
@@ -15,7 +16,7 @@ use crate::visual::MatKind;
 
 pub const CAR_HALF: Vec3 = Vec3::new(0.95, 0.42, 2.15);
 const WHEELS: [[f32; 3]; 4] =
-    [[0.86, -0.35, 1.38], [-0.86, -0.35, 1.38], [-0.86, -0.35, -1.42], [0.86, -0.35, -1.42]];
+    [[0.86, 0.35, 1.78], [-0.86, 0.35, 1.78], [-0.885, 0.35, -1.21], [0.885, 0.35, -1.21]];
 
 pub fn build_world(w: &World, hidden: &[crate::materials::Family]) -> Mesh {
     let mut mesh = Mesh::default();
@@ -77,6 +78,12 @@ fn rgba(hex: u32, a: u8) -> [u8; 4] {
 
 pub fn lerp_frame(a: &Frame, b: &Frame, t: f32) -> Frame {
     use glam::Mat3;
+    if t >= 1.0 {
+        return *b;
+    }
+    if t <= 0.0 || !a.continuous_with(b) {
+        return *a;
+    }
     let mut f = *a;
     let rot = |f: &Frame| {
         Quat::from_mat3(&Mat3::from_cols(Vec3::from(f.axis(0)), Vec3::from(f.axis(1)), Vec3::from(f.axis(2))))
@@ -97,10 +104,14 @@ pub fn lerp_frame(a: &Frame, b: &Frame, t: f32) -> Frame {
         let d = (y - x + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
         x + d * t
     };
-    for (w, (wa, wb)) in f.wheels.iter_mut().zip(a.wheels.iter().zip(&b.wheels)) {
-        w.position = std::array::from_fn(|k| wa.position[k] + (wb.position[k] - wa.position[k]) * t);
-        w.steer = ang(wa.steer, wb.steer);
-        w.spin = ang(wa.spin, wb.spin);
+    // Never morph the old car's wheelbase into the next car at a transform gate.
+    if a.model == b.model {
+        for (w, (wa, wb)) in f.wheels.iter_mut().zip(a.wheels.iter().zip(&b.wheels)) {
+            w.position = std::array::from_fn(|k| wa.position[k] + (wb.position[k] - wa.position[k]) * t);
+            w.travel = wa.travel + (wb.travel - wa.travel) * t;
+            w.steer = ang(wa.steer, wb.steer);
+            w.spin = ang(wa.spin, wb.spin);
+        }
     }
     f.race_ms = a.race_ms + (10.0 * t).round() as i32;
     f
@@ -184,8 +195,36 @@ impl VisualPart {
 
 pub struct VisualGpu {
     parts: Vec<VisualPart>,
-    car_body: Vec<(MeshId, TextureId, [f32; 4], Mat4)>,
-    wheels: Vec<(Vec3, Vec<(MeshId, TextureId, [f32; 4], Mat4)>)>,
+    initial: Car,
+    cars: HashMap<Car, CarGpu>,
+}
+
+struct CarGpu {
+    body: Vec<Instance>,
+    wheels: Vec<WheelGpu>,
+    display: [Vec<Vec3>; 24],
+}
+
+struct WheelGpu {
+    pivot: Vec3,
+    hubs: Vec<Instance>,
+    parts: Vec<Instance>,
+}
+
+impl WheelGpu {
+    fn poses(&self, wheel: Wheel) -> (Mat4, Mat4) {
+        let mount =
+            Mat4::from_translation(self.pivot + Vec3::Y * wheel.travel) * Mat4::from_rotation_y(wheel.steer);
+        let center = Mat4::from_translation(-self.pivot);
+        (mount * center, mount * Mat4::from_rotation_x(wheel.spin) * center)
+    }
+}
+
+fn segment_lit(speed: usize, segment: usize) -> bool {
+    // Top, upper left/right, middle, lower left/right, bottom.
+    const DIGITS: [u8; 10] = [0x77, 0x24, 0x5d, 0x6d, 0x2e, 0x6b, 0x7b, 0x25, 0x7f, 0x6f];
+    let digit = speed / [100, 10, 1][segment / 8] % 10;
+    DIGITS[digit] & (1 << (segment % 8)) != 0
 }
 
 fn gameplay_tint(g: Option<u8>) -> [f32; 3] {
@@ -301,25 +340,29 @@ impl VisualGpu {
         let key = |p: &VisualPart| (p.instance().pass(), p.mesh, p.texture);
         parts.sort_by_key(key);
         r.set_statics(&parts.iter().map(VisualPart::instance).collect::<Vec<_>>());
-        let (car_body, wheels) = match &v.car {
-            Some(c) => (
-                c.body.iter().filter_map(|p| look(p).map(|(m, t, tint)| (m, t, tint, p.transform))).collect(),
-                c.wheels
-                    .iter()
-                    .map(|w| {
-                        (
-                            w.pivot.w_axis.truncate(),
-                            w.parts
-                                .iter()
-                                .filter_map(|p| look(p).map(|(m, t, tint)| (m, t, tint, p.transform)))
-                                .collect(),
-                        )
-                    })
-                    .collect(),
-            ),
-            None => (Vec::new(), Vec::new()),
+        let part = |p: &crate::visual::Placed| {
+            let (mesh, texture, tint) = look(p)?;
+            let pass = if v.materials[p.material].kind == MatKind::Paint { Pass::Paint } else { Pass::Auto };
+            Some(Instance { mesh, texture, tint, transform: p.transform, pass })
         };
-        Self { parts, car_body, wheels }
+        let cars = v
+            .cars
+            .iter()
+            .map(|(&model, c)| {
+                let body = c.body.iter().filter_map(part).collect();
+                let wheels = c
+                    .wheels
+                    .iter()
+                    .map(|w| WheelGpu {
+                        pivot: w.pivot,
+                        hubs: w.hubs.iter().filter_map(part).collect(),
+                        parts: w.parts.iter().filter_map(part).collect(),
+                    })
+                    .collect();
+                (model, CarGpu { body, wheels, display: c.display.clone() })
+            })
+            .collect();
+        Self { parts, initial: v.initial, cars }
     }
 }
 
@@ -515,23 +558,35 @@ impl Scene {
         &self,
         d: &mut DrawList,
         body: Mat4,
-        wheels: Option<&[Wheel; 4]>,
+        frame: Option<&Frame>,
         tint_rgba: Option<[f32; 4]>,
         realistic: bool,
         shadow: f32,
     ) {
-        if realistic && let Some(v) = self.visual.as_ref().filter(|v| !v.car_body.is_empty()) {
+        let wheels = frame.map(|f| &f.wheels);
+        if realistic
+            && let Some(world) = &self.visual
+            && let Some(v) =
+                world.cars.get(&frame.map_or(world.initial, |f| f.model)).filter(|c| !c.body.is_empty())
+        {
             if shadow > 0.0 {
-                let s = body
-                    * Mat4::from_translation(Vec3::new(0.0, 0.015, 0.25))
-                    * Mat4::from_scale(Vec3::new(1.35, 1.0, 2.6));
-                d.instances.push(Instance {
-                    mesh: self.quad,
-                    texture: self.blob,
-                    transform: s,
-                    tint: [1.0, 1.0, 1.0, 0.55 * shadow],
-                    pass: Pass::Decal,
-                });
+                let mut contact = |x: f32, z: f32, width: f32, length: f32, opacity: f32| {
+                    d.instances.push(Instance {
+                        mesh: self.quad,
+                        texture: self.blob,
+                        transform: body
+                            * Mat4::from_translation(Vec3::new(x, 0.045, z))
+                            * Mat4::from_scale(Vec3::new(width, 1.0, length)),
+                        tint: [1.0, 1.0, 1.0, opacity],
+                        pass: Pass::Decal,
+                    });
+                };
+                contact(0.0, 0.12, 1.65, 2.95, 0.79 * shadow);
+                for (i, wheel) in v.wheels.iter().enumerate() {
+                    if frame.is_some_and(|f| f.race_ms <= 0 || f.wheels[i].contact) {
+                        contact(wheel.pivot.x, wheel.pivot.z, 0.45, 0.58, 0.66);
+                    }
+                }
             }
             let mix = |t: [f32; 4]| match tint_rgba {
                 Some(k) => {
@@ -539,31 +594,31 @@ impl Scene {
                 }
                 None => t,
             };
-            for &(mesh, texture, t, m) in &v.car_body {
-                d.instances.push(Instance {
-                    mesh,
-                    texture,
-                    transform: body * m,
-                    tint: mix(t),
-                    pass: Pass::Auto,
-                });
-            }
-            for (i, (pivot, parts)) in v.wheels.iter().enumerate() {
-                let w = wheels.and_then(|w| w.get(i).copied()).unwrap_or_default();
-                let at = if w.position == [0.0; 3] { *pivot } else { Vec3::from(w.position) };
-                let local = Mat4::from_translation(at)
-                    * Mat4::from_rotation_y(w.steer)
-                    * Mat4::from_rotation_x(w.spin)
-                    * Mat4::from_translation(-*pivot);
-                for &(mesh, texture, t, m) in parts {
-                    d.instances.push(Instance {
-                        mesh,
-                        texture,
-                        transform: body * local * m,
-                        tint: mix(t),
-                        pass: Pass::Auto,
-                    });
+            let mut draw = |parts: &[Instance], pose: Mat4| {
+                d.instances.extend(parts.iter().map(|p| Instance {
+                    transform: pose * p.transform,
+                    tint: mix(p.tint),
+                    pass: if tint_rgba.is_some() { Pass::Glass } else { p.pass },
+                    ..*p
+                }));
+            };
+            if tint_rgba.is_none()
+                && let Some(f) = frame
+            {
+                let speed = f.speed_kmh().round().clamp(0.0, 999.0) as usize;
+                for (index, points) in v.display.iter().enumerate() {
+                    if segment_lit(speed, index) {
+                        d.tris.extend(
+                            points.iter().map(|&p| Vertex::unlit(body.transform_point3(p), [255; 4])),
+                        );
+                    }
                 }
+            }
+            draw(&v.body, body);
+            for (i, wheel) in v.wheels.iter().enumerate() {
+                let (hub, tire) = wheel.poses(wheels.map_or_else(Wheel::default, |ws| ws[i]));
+                draw(&wheel.hubs, body * hub);
+                draw(&wheel.parts, body * tire);
             }
             return;
         }
@@ -586,7 +641,7 @@ impl Scene {
             pass: Pass::Auto,
         });
         for (i, w) in WHEELS.iter().enumerate() {
-            let wc = c + ax[0] * w[0] + ax[1] * (w[1] + 0.45) + ax[2] * w[2];
+            let wc = body.transform_point3(wheels.map_or(Vec3::from(*w), |ws| Vec3::from(ws[i].position)));
             let contact = wheels.is_some_and(|ws| ws[i].contact);
             let rgb = if contact || wheels.is_none() { [34, 37, 42] } else { [90, 60, 70] };
             d.instances.push(Instance {
@@ -765,14 +820,7 @@ impl Scene {
                     ax[2].extend(0.0),
                     Vec3::from(f.position()).extend(1.0),
                 );
-                self.car(
-                    &mut d,
-                    body,
-                    Some(&f.wheels),
-                    Some(tint(theme::rgb8(theme::GHOST), 0.5)),
-                    realistic,
-                    0.0,
-                );
+                self.car(&mut d, body, Some(f), Some(tint(theme::rgb8(theme::GHOST), 0.5)), realistic, 0.0);
             }
         }
         for g in s.guides {
@@ -1076,9 +1124,65 @@ impl Scene {
                 ax[2].extend(0.0),
                 Vec3::from(f.position()).extend(1.0),
             );
-            let touching = f.wheels.iter().filter(|w| w.contact).count() as f32 / 4.0;
-            self.car(&mut d, body, Some(&f.wheels), None, realistic, touching);
+            let touching =
+                if f.race_ms <= 0 { 1.0 } else { f.wheels.iter().filter(|w| w.contact).count() as f32 / 4.0 };
+            self.car(&mut d, body, Some(f), None, realistic, touching);
         }
         d
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hubs_steer_and_travel_but_only_tires_spin() {
+        let pivot = Vec3::new(-0.8, 0.4, -1.4);
+        let wheel = WheelGpu { pivot, parts: vec![], hubs: vec![] };
+        let (hub, tire) = wheel.poses(Wheel {
+            travel: -0.075,
+            steer: 0.3,
+            spin: std::f32::consts::FRAC_PI_2,
+            ..Default::default()
+        });
+        for pose in [hub, tire] {
+            assert!(pose.transform_point3(pivot).abs_diff_eq(pivot - 0.075 * Vec3::Y, 1e-5));
+        }
+        assert_eq!(hub.transform_vector3(Vec3::Y), Vec3::Y);
+        assert!(tire.transform_vector3(Vec3::Y).abs_diff_eq(hub.transform_vector3(Vec3::Z), 1e-5));
+    }
+
+    #[test]
+    fn switches_keep_their_own_wheelbase_and_respawns_reset_follow() {
+        use crate::camera::Car as Focus;
+        let mut a = Frame {
+            race_ms: 0,
+            model: Car::Snow,
+            body: [0.0; 22],
+            wheels: Default::default(),
+            waypoints: 0,
+            finish: None,
+            last_crossing: None,
+            controls: Default::default(),
+        };
+        a.body[0] = 1.0;
+        a.body[4] = 1.0;
+        a.body[8] = 1.0;
+        a.body[18] = 20.0;
+        let mut b = Frame { model: Car::Rally, ..a };
+        b.wheels[0].travel = 0.1;
+        b.body[16] = 20.0;
+        b.body[18] = 0.0;
+        let half = lerp_frame(&a, &b, 0.5);
+        assert_eq!(half.model, a.model);
+        assert_eq!(half.wheels, a.wheels);
+        assert_eq!(lerp_frame(&a, &b, 1.0).model, b.model);
+        let turn = Focus::from_frame(&b).chase(&[a, b], 0.0);
+        assert!(turn.forward.z > turn.forward.x && turn.forward.x > 0.0);
+        b.body[9] = 100.0;
+        assert_eq!(lerp_frame(&a, &b, 0.9).position(), a.position());
+        let respawn = Focus::from_frame(&b).chase(&[a, b], 0.0);
+        assert!(respawn.forward.abs_diff_eq(Vec3::X, 1e-5));
     }
 }

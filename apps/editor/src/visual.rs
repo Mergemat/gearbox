@@ -1,7 +1,9 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
+use gearbox_packs::assets::Car;
 use gearbox_packs::visual::{self as tv, TextureData, VisualCache};
 use glam::{Mat4, Vec3};
 
@@ -32,6 +34,7 @@ pub struct Placed {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MatKind {
     Opaque,
+    Paint,
     Cutout,
     Decal,
     Glass,
@@ -50,10 +53,12 @@ pub struct MaterialData {
 pub struct CarData {
     pub body: Vec<Placed>,
     pub wheels: Vec<WheelData>,
+    pub display: [Vec<Vec3>; 24],
 }
 
 pub struct WheelData {
-    pub pivot: Mat4,
+    pub pivot: Vec3,
+    pub hubs: Vec<Placed>,
     pub parts: Vec<Placed>,
 }
 
@@ -62,7 +67,9 @@ pub struct VisualWorld {
     pub materials: Vec<MaterialData>,
     pub textures: Vec<Option<TexData>>,
     pub placed: Vec<Placed>,
-    pub car: Option<CarData>,
+    pub initial: Car,
+    pub cars: HashMap<Car, CarData>,
+    pub cam1: crate::camera::Cam1,
     pub report: String,
 }
 
@@ -98,16 +105,26 @@ pub fn load(packs: &Path, map: &Path, bc: bool) -> Result<VisualWorld> {
     let parsed = gearbox_gbx::Map::parse(&std::fs::read(map)?)
         .with_context(|| format!("parsing {}", map.display()))?;
     let track = track_box(&parsed);
+    let cam1 = crate::camera::Cam1::load(&set).unwrap_or_else(|e| {
+        eprintln!("Cam 1 using default dimensions: {e:#}");
+        crate::camera::Cam1::default()
+    });
     let mut cache = VisualCache::new(set);
     let scene = tv::visual_scene(&parsed, &assets, &mut cache)?;
-    let car_name = parsed.player_model.as_deref().unwrap_or("CarSport");
-    let car = match car_name {
-        "CarSnow" => gearbox_packs::assets::Car::Snow,
-        "CarRally" => gearbox_packs::assets::Car::Rally,
-        "CarDesert" => gearbox_packs::assets::Car::Desert,
-        _ => gearbox_packs::assets::Car::Sport,
-    };
-    let car_visual = cache.car(car).ok();
+    let initial = parsed.player_model.as_deref().and_then(Car::from_name).unwrap_or(Car::Sport);
+    // Custom surfaces as well as gates can switch models. Keep the four rigs resident
+    // so seeking across a switch never needs a disk read or a GPU upload.
+    let first_car_texture = cache.textures.len();
+    let car_visuals: Vec<_> = Car::ALL
+        .into_iter()
+        .filter_map(|car| match cache.car(car) {
+            Ok(cv) => Some((car, cv)),
+            Err(e) => {
+                eprintln!("Missing {} visual: {e:#}", car.name());
+                None
+            }
+        })
+        .collect();
     let t_scene = t0.elapsed();
 
     let t1 = Instant::now();
@@ -124,12 +141,23 @@ pub fn load(packs: &Path, map: &Path, bc: bool) -> Result<VisualWorld> {
         .collect::<Vec<_>>();
     let n = cache.textures.len();
     let mut textures: Vec<Option<TexData>> = (0..n).map(|_| None).collect();
+    let mut needed = vec![false; n];
+    needed[..first_car_texture].fill(true);
+    for m in &cache.materials {
+        if let Some(b) = albedo(m, &cache.textures) {
+            needed[b.texture] = true;
+        }
+    }
     let chunk = n.div_ceil(4).max(1);
     std::thread::scope(|s| {
-        for (part, out) in cache.textures.chunks(chunk).zip(textures.chunks_mut(chunk)) {
+        for ((part, out), used) in
+            cache.textures.chunks(chunk).zip(textures.chunks_mut(chunk)).zip(needed.chunks(chunk))
+        {
             s.spawn(move || {
-                for (t, o) in part.iter().zip(out.iter_mut()) {
-                    *o = tex_data(t, bc).ok();
+                for ((t, o), &use_it) in part.iter().zip(out.iter_mut()).zip(used) {
+                    if use_it {
+                        *o = tex_data(t, bc).ok();
+                    }
                 }
             });
         }
@@ -217,31 +245,40 @@ pub fn load(packs: &Path, map: &Path, bc: bool) -> Result<VisualWorld> {
     for inst in &scene.instances {
         placed.extend(expand(inst, Mat4::IDENTITY, &is_sur));
     }
-    let car = car_visual.map(|cv| {
-        let wheel_set: std::collections::HashSet<usize> =
-            cv.wheels.iter().flat_map(|w| w.instances.iter().copied()).collect();
-        let none = |_: Mat4, _: usize| false;
-        let body = cv
-            .instances
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !wheel_set.contains(i))
-            .flat_map(|(_, inst)| expand(inst, Mat4::IDENTITY, &none))
-            .collect();
-        let wheels = cv
-            .wheels
-            .iter()
-            .map(|w| {
-                let parts = w
-                    .instances
-                    .iter()
-                    .flat_map(|&i| expand(&cv.instances[i], Mat4::IDENTITY, &none))
-                    .collect();
-                WheelData { pivot: mat4(&w.transform), parts }
-            })
-            .collect();
-        CarData { body, wheels }
-    });
+    let cars = car_visuals
+        .into_iter()
+        .map(|(car, cv)| {
+            let wheel_set: std::collections::HashSet<usize> =
+                cv.wheels.iter().flat_map(|w| w.instances.iter().chain(&w.hubs).copied()).collect();
+            let none = |_: Mat4, _: usize| false;
+            let body = cv
+                .instances
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !wheel_set.contains(i))
+                .flat_map(|(_, inst)| expand(inst, Mat4::IDENTITY, &none))
+                .collect();
+            let wheels = cv
+                .wheels
+                .iter()
+                .map(|w| {
+                    let parts = |indices: &[usize]| {
+                        indices
+                            .iter()
+                            .flat_map(|&i| expand(&cv.instances[i], Mat4::IDENTITY, &none))
+                            .collect()
+                    };
+                    WheelData {
+                        pivot: mat4(&w.transform).w_axis.truncate(),
+                        hubs: parts(&w.hubs),
+                        parts: parts(&w.instances),
+                    }
+                })
+                .collect();
+            let display = speed_display(&cv, &cache);
+            (car, CarData { body, wheels, display })
+        })
+        .collect();
     let triangles: usize = placed.iter().map(|p| meshes[p.mesh].parts[p.part].1 as usize / 3).sum();
     let sur = placed.iter().filter(|p| p.surroundings).count();
     let report = format!(
@@ -251,15 +288,42 @@ pub fn load(packs: &Path, map: &Path, bc: bool) -> Result<VisualWorld> {
         sur,
         meshes.len(),
         cache.materials.len(),
-        n,
+        needed.iter().filter(|&&b| b).count(),
         textures.iter().flatten().filter(|t| t.format.is_compressed()).count(),
-        textures.iter().filter(|t| t.is_none()).count(),
+        textures.iter().zip(needed).filter(|(t, used)| *used && t.is_none()).count(),
         triangles as f32 / 1e6,
         t_scene,
         t_tex,
         scene.diagnostics.len()
     );
-    Ok(VisualWorld { meshes, materials, textures, placed, car, report })
+    Ok(VisualWorld { meshes, materials, textures, placed, initial, cars, cam1, report })
+}
+
+// Each digit on the rear display occupies eight tiles in UV channel 1.
+// Keep the actual curved surfaces so the digits follow the body on every car.
+fn speed_display(cv: &tv::CarVisual, cache: &VisualCache) -> [Vec<Vec3>; 24] {
+    let mut segments: [Vec<Vec3>; 24] = std::array::from_fn(|_| Vec::new());
+    for inst in &cv.instances {
+        let mesh = &cache.meshes[inst.mesh_id];
+        let Some(uv) = mesh.uvs.get(1).filter(|uv| uv.len() == mesh.positions.len()) else { continue };
+        for sm in &mesh.submeshes {
+            if !cache.materials[sm.material].name.ends_with("Decal_Details") {
+                continue;
+            }
+            let transform = mat4(&inst.transform);
+            let first = sm.first_index as usize;
+            for tri in mesh.indices[first..first + sm.index_count as usize].chunks_exact(3) {
+                let [u, v] = uv[tri[0] as usize];
+                if (2.0..3.0).contains(&v) && (0.0..24.0).contains(&u) {
+                    segments[u as usize].extend(tri.iter().map(|&i| {
+                        let p = Vec3::from(mesh.positions[i as usize]);
+                        transform.transform_point3(p) - Vec3::Z * 0.002
+                    }));
+                }
+            }
+        }
+    }
+    segments
 }
 
 pub fn albedo<'a>(m: &'a tv::Material, textures: &[tv::Texture]) -> Option<&'a tv::TextureBinding> {
@@ -300,7 +364,9 @@ pub fn classify(m: &tv::Material, textures: &[tv::Texture]) -> MatKind {
     let albedo_file = albedo.map(|b| file_name(&textures[b.texture].name)).unwrap_or_default();
     let emissive = m.textures.iter().find(|b| b.role == tv::TextureRole::Emissive);
     let opacity = m.textures.iter().any(|b| b.sampler.eq_ignore_ascii_case("TOpacity"));
-    if lname.contains("invisible") {
+    if base.ends_with("_skin") && base.starts_with("_skindmg") {
+        MatKind::Paint
+    } else if lname.contains("invisible") {
         MatKind::Skip
     } else if lname.contains("triggerfx")
         || (albedo.is_none()

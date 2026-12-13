@@ -8,6 +8,8 @@ pub struct WheelPivot {
     pub steering: bool,
     pub driven: bool,
     pub instances: Vec<usize>,
+    /// Steer and travel with the wheel, without spinning with the tire.
+    pub hubs: Vec<usize>,
     pub physics_transform: Transform,
 }
 #[derive(Clone, Debug, Serialize)]
@@ -39,6 +41,7 @@ pub(super) fn load(cache: &mut VisualCache, car: crate::assets::Car) -> Result<C
                 steering: w.steering != 0,
                 driven: w.driven != 0,
                 instances: Vec::new(),
+                hubs: Vec::new(),
                 physics_transform: skel.transforms[i].map(f32::from_bits),
             })
         })
@@ -118,20 +121,29 @@ pub(super) fn load(cache: &mut VisualCache, car: crate::assets::Car) -> Result<C
     let mut instances = Vec::new();
     for part in parts {
         let mesh = cache.meshes[part.mesh].clone();
-        let mut wheel_tris = BTreeMap::<usize, Vec<u32>>::new();
+        // Resolve the bone table once per mesh, outside the triangle loop.
+        let joints: Vec<_> = mesh
+            .skin_bones
+            .iter()
+            .map(|name| {
+                let (prefix, hub) = match (name.strip_suffix("Wheel"), name.strip_suffix("Hub")) {
+                    (Some(prefix), _) => (prefix, false),
+                    (_, Some(prefix)) => (prefix, true),
+                    _ => return None,
+                };
+                wheels.iter().position(|w| w.name.strip_suffix("Surf") == Some(prefix)).map(|i| (i, hub))
+            })
+            .collect();
+        let mut wheel_tris = BTreeMap::<(usize, bool), Vec<u32>>::new();
         let mut body = Vec::new();
         for tri in mesh.indices.as_chunks::<3>().0 {
             let wheel = if mesh.joint_indices.len() == mesh.positions.len() && mesh.blend_weights.is_empty() {
                 let j = mesh.joint_indices[tri[0] as usize][0];
-                if tri.iter().all(|&i| mesh.joint_indices[i as usize][0] == j) {
-                    mesh.skin_bones.get(j as usize).and_then(|name| {
-                        wheels.iter().position(|w| {
-                            name == &format!("{}Wheel", w.name.strip_suffix("Surf").unwrap_or(&w.name))
-                        })
-                    })
-                } else {
-                    None
-                }
+                joints
+                    .get(j as usize)
+                    .copied()
+                    .flatten()
+                    .filter(|_| tri.iter().all(|&i| mesh.joint_indices[i as usize][0] == j))
             } else {
                 None
             };
@@ -156,12 +168,16 @@ pub(super) fn load(cache: &mut VisualCache, car: crate::assets::Car) -> Result<C
                 material_overrides: overrides.clone(),
             });
         }
-        for (wheel, indices) in wheel_tris {
+        for ((wheel, hub), indices) in wheel_tris {
             let pivot = wheels[wheel].transform;
             let inv = inverse(pivot);
             let id = cache.meshes.len();
             cache.meshes.push(subset(&mesh, &indices, inv));
-            wheels[wheel].instances.push(instances.len());
+            if hub {
+                wheels[wheel].hubs.push(instances.len());
+            } else {
+                wheels[wheel].instances.push(instances.len());
+            }
             instances.push(Instance {
                 name: format!("{}/{}", car.name(), wheels[wheel].name),
                 mesh_id: id,

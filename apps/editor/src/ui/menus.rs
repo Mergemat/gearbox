@@ -709,7 +709,7 @@ impl Editor {
                     Entry::run("\u{25a2}", "Focus the selection", "", |e, _| e.focus_selection()).key("F"),
                 );
                 v.push(
-                    Entry::run("\u{25a2}", "Follow the car", "", |e, _| {
+                    Entry::run("\u{25a2}", "Cam 1 · Follow the car", "", |e, _| {
                         let on = e.camera.mode != crate::camera::Mode::Follow;
                         e.camera.set_follow(on);
                     })
