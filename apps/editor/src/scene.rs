@@ -1165,6 +1165,7 @@ mod tests {
             finish: None,
             last_crossing: None,
             controls: Default::default(),
+            effects: 0,
         };
         a.body[0] = 1.0;
         a.body[4] = 1.0;

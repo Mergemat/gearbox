@@ -1314,6 +1314,10 @@ impl Editor {
         let f = self.display_frame();
         let speed = f.map_or(0.0, |f| f.speed_kmh());
         let t = f.map_or(self.race_ms0, |f| f.race_ms);
+        let effects = f
+            .map(|f| f.effects)
+            .filter(|e| *e != 0)
+            .map(|e| (crate::lab::effect_names(e), crate::lab::effect_color(e)));
         let cam = match self.camera.mode {
             crate::camera::Mode::Follow => "Cam 1".to_string(),
             _ if matches!(self.drag, Some(Drag::Fly { .. })) => {
@@ -1342,7 +1346,17 @@ impl Editor {
                     .bg(theme::alpha(theme::PANEL, 0.85))
                     .child(mono(format!("{speed:>3.0}"), theme::FS_DISPLAY))
                     .child(muted("km/h"))
-                    .child(mono(format!("  {} s", fmt_ms(t)), theme::FS_BODY).text_color(c(theme::MUTED))),
+                    .child(mono(format!("  {} s", fmt_ms(t)), theme::FS_BODY).text_color(c(theme::MUTED)))
+                    .children(effects.map(|(text, col)| {
+                        div()
+                            .ml(px(theme::SP2))
+                            .px(px(theme::SP2))
+                            .rounded(px(theme::R_CTL))
+                            .bg(theme::alpha(col, 0.2))
+                            .text_size(px(theme::FS_BODY))
+                            .text_color(c(col))
+                            .child(text)
+                    })),
             )
             .child(div().flex_1().flex().justify_center().children(hint.map(|h| {
                 div()

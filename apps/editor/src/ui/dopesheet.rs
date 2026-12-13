@@ -22,6 +22,7 @@ pub enum Lane {
     Track,
     Plan,
     Tricks,
+    Effects,
     Speed,
     Steer,
     Gas,
@@ -94,15 +95,17 @@ impl TlView {
     }
 }
 
-fn lanes(h: f32, extra: (bool, bool), split: f32) -> Vec<(Lane, f32, f32)> {
+fn lanes(h: f32, extra: (bool, bool, bool), split: f32) -> Vec<(Lane, f32, f32)> {
     let (plan, tricks) = (if extra.0 { PLAN_H } else { 0.0 }, if extra.1 { TRICKS_H } else { 0.0 });
-    let fixed = RULER_H + TRACK_H + plan + tricks + 2.0 * PEDAL_H + OVER_H + 9.0 * GAP;
+    let effects = if extra.2 { TRICKS_H } else { 0.0 };
+    let fixed = RULER_H + TRACK_H + plan + tricks + effects + 2.0 * PEDAL_H + OVER_H + 10.0 * GAP;
     let flex = (h - fixed).max(40.0);
     let order = [
         (Lane::Ruler, RULER_H),
         (Lane::Track, TRACK_H),
         (Lane::Plan, plan),
         (Lane::Tricks, tricks),
+        (Lane::Effects, effects),
         (Lane::Speed, (flex * split).round()),
         (Lane::Steer, (flex * (1.0 - split)).round()),
         (Lane::Gas, PEDAL_H),
@@ -132,6 +135,7 @@ fn lane_name(l: Lane) -> (&'static str, Option<u32>) {
         Lane::Track => ("Splits", None),
         Lane::Plan => ("Plan", Some(theme::SETUP)),
         Lane::Tricks => ("Tricks", Some(theme::WARN)),
+        Lane::Effects => ("Effects", Some(theme::OK)),
         Lane::Speed => ("Speed", Some(theme::SPEED)),
         Lane::Steer => ("Steer", Some(theme::STEER)),
         Lane::Gas => ("Gas", Some(theme::OK)),
@@ -175,7 +179,8 @@ pub struct Paint {
     route: Option<(usize, usize, String)>,
     clips: Vec<(usize, usize, String, bool)>,
     tricks: Vec<crate::lab::TrickSpan>,
-    extra: (bool, bool),
+    effects: Vec<crate::lab::EffectSpan>,
+    extra: (bool, bool, bool),
 }
 
 fn shape(window: &mut Window, s: &str, sz: f32, color: u32, alpha: f32, mono: bool) -> gpui::ShapedLine {
@@ -341,10 +346,10 @@ impl Editor {
             .is_some_and(|(_, y0, _)| (y - (y0 - GAP * 0.5)).abs() <= 3.0)
     }
 
-    fn tl_extra(&self) -> (bool, bool) {
+    fn tl_extra(&self) -> (bool, bool, bool) {
         let plan = !self.setup_clips().is_empty()
             || ((self.sel == Sel::Route || self.job.starts_with("Route")) && self.route_ticks().is_some());
-        (plan, !self.trick_spans.is_empty())
+        (plan, !self.trick_spans.is_empty(), !self.effect_spans.is_empty())
     }
 
     fn tl_fit_end(&self) -> usize {
@@ -555,6 +560,7 @@ impl Editor {
                 .map(|(id, a, b, name)| (a, b, name, self.sel == Sel::Setup(id)))
                 .collect(),
             tricks: self.trick_spans.clone(),
+            effects: self.effect_spans.clone(),
             extra: self.tl_extra(),
         }
     }
@@ -904,7 +910,7 @@ impl Editor {
                 };
                 TlDrag::Overview { edge, grab, start0: start, end0: end }
             }
-            Lane::Plan | Lane::Tricks => {
+            Lane::Plan | Lane::Tricks | Lane::Effects => {
                 self.playing = false;
                 self.set_cursor(k);
                 if lane == Lane::Plan {
@@ -915,6 +921,14 @@ impl Editor {
                     }
                 } else if let Some(t) = self.trick_spans.iter().find(|t| k + 3 >= t.from && k <= t.to + 3) {
                     self.set_cursor(t.from);
+                } else if lane == Lane::Effects
+                    && let Some(t) =
+                        self.effect_spans.iter().find(|t| k + 3 >= t.from && k <= t.to + 3).copied()
+                {
+                    self.set_cursor(t.from);
+                    let name = crate::lab::effect_names(t.effects);
+                    let at = |k: usize| crate::fmt::fmt_ms(self.race_ms0 + 10 * k as i32);
+                    self.info("effects", format!("{name}: {} \u{2192} {} s", at(t.from), at(t.to)));
                 }
                 TlDrag::Scrub
             }
@@ -1647,6 +1661,21 @@ fn paint_lanes(
                     );
                     if xb - xa > 40.0 {
                         text(window, cx, name, xa + 6.0, py + 4.0, 9.5, theme::TEXT, 1.0, false);
+                    }
+                }
+            }
+            let (efy, efh) = lane(Lane::Effects);
+            for e in &p.effects {
+                let (xa, xb) = span(e.from, e.to);
+                if xb > xa - 1.0 {
+                    let col = crate::lab::effect_color(e.effects);
+                    quad(
+                        window,
+                        fill(rect(xa, efy + 3.0, (xb - xa).max(2.0), efh - 6.0), theme::alpha(col, 0.85)),
+                    );
+                    if xb - xa > 60.0 {
+                        let name = crate::lab::effect_names(e.effects);
+                        text(window, cx, &name, xa + 4.0, efy - 1.0, 9.0, theme::TEXT, 0.95, false);
                     }
                 }
             }

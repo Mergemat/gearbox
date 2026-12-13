@@ -601,6 +601,7 @@ pub struct Editor {
     pub palette: Option<crate::ui::menus::Palette>,
     pub job: String,
     pub trick_spans: Vec<crate::lab::TrickSpan>,
+    pub effect_spans: Vec<crate::lab::EffectSpan>,
     pub setup_ticks: usize,
     pub trick_checks: HashMap<Id, [u32; 3]>,
     pending_doc: Option<Doc>,
@@ -813,6 +814,7 @@ impl Editor {
             route: crate::lab::RouteSpec::default(),
             setups: Default::default(),
             trick_spans: Vec::new(),
+            effect_spans: Vec::new(),
             palette: None,
             job: "Search".into(),
             setup_ticks: 150,
@@ -1346,6 +1348,7 @@ impl Editor {
         if ch.frames {
             self.frames_gen += 1;
             self.trick_spans = crate::lab::trick_spans(&self.sim.frames);
+            self.effect_spans = crate::lab::effect_spans(&self.sim.frames);
             self.cursor = self.cursor.max(self.race_start_tick()).min(self.doc.len);
             self.dirty = true;
             self.reevaluate();

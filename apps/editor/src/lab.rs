@@ -520,3 +520,45 @@ pub fn trick_color(k: gearbox_search::tricks::TrickKind) -> u32 {
         _ => crate::theme::OK,
     }
 }
+
+/// A stretch of ticks with the same gameplay effects on the car.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EffectSpan {
+    pub effects: u16,
+    pub from: usize,
+    pub to: usize,
+}
+
+pub fn effect_spans(frames: &[crate::engine::frame::Frame]) -> Vec<EffectSpan> {
+    let mut out: Vec<EffectSpan> = Vec::new();
+    for (k, f) in frames.iter().enumerate().filter(|(_, f)| f.effects != 0) {
+        match out.last_mut() {
+            Some(s) if s.effects == f.effects && s.to == k => s.to = k + 1,
+            _ => out.push(EffectSpan { effects: f.effects, from: k, to: k + 1 }),
+        }
+    }
+    out
+}
+
+pub fn effect_names(bits: u16) -> String {
+    gearbox_engine::vehicle::effects::ActiveEffects(bits).names().collect::<Vec<_>>().join(" + ")
+}
+
+pub fn effect_color(bits: u16) -> u32 {
+    use gearbox_engine::vehicle::effects::ActiveEffects as E;
+    let e = E(bits);
+    if [E::REACTOR_UP, E::REACTOR_DOWN, E::REACTOR_2_UP, E::REACTOR_2_DOWN, E::TURBO, E::TURBO_2]
+        .iter()
+        .any(|x| e.contains(*x))
+    {
+        crate::theme::WARN
+    } else if e.contains(E::ENGINE_OFF) || e.contains(E::NO_BRAKES) || e.contains(E::FRAGILE) {
+        crate::theme::ERROR
+    } else if e.contains(E::NO_STEERING) || e.contains(E::NO_GRIP) {
+        crate::theme::GHOST
+    } else if e.contains(E::SLOW_MOTION) {
+        crate::theme::STEER
+    } else {
+        crate::theme::OK
+    }
+}

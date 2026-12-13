@@ -34,6 +34,51 @@ pub struct Event {
     pub tag: u8,
 }
 
+/// The gameplay effects on the car, as the game shows them on it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ActiveEffects(pub u16);
+
+impl ActiveEffects {
+    pub const REACTOR_UP: Self = Self(1);
+    pub const REACTOR_DOWN: Self = Self(2);
+    pub const REACTOR_2_UP: Self = Self(4);
+    pub const REACTOR_2_DOWN: Self = Self(8);
+    pub const TURBO: Self = Self(16);
+    pub const TURBO_2: Self = Self(32);
+    pub const ENGINE_OFF: Self = Self(64);
+    pub const FULL_THROTTLE: Self = Self(128);
+    pub const NO_BRAKES: Self = Self(256);
+    pub const NO_STEERING: Self = Self(512);
+    pub const NO_GRIP: Self = Self(1024);
+    pub const FRAGILE: Self = Self(2048);
+    pub const CRUISE: Self = Self(4096);
+    pub const SLOW_MOTION: Self = Self(8192);
+    pub const NAMES: [(Self, &'static str); 14] = [
+        (Self::REACTOR_UP, "Reactor up"),
+        (Self::REACTOR_DOWN, "Reactor down"),
+        (Self::REACTOR_2_UP, "Reactor 2 up"),
+        (Self::REACTOR_2_DOWN, "Reactor 2 down"),
+        (Self::TURBO, "Turbo"),
+        (Self::TURBO_2, "Turbo 2"),
+        (Self::ENGINE_OFF, "Engine off"),
+        (Self::FULL_THROTTLE, "Full throttle"),
+        (Self::NO_BRAKES, "No brakes"),
+        (Self::NO_STEERING, "No steering"),
+        (Self::NO_GRIP, "No grip"),
+        (Self::FRAGILE, "Fragile"),
+        (Self::CRUISE, "Cruise"),
+        (Self::SLOW_MOTION, "Slow-mo"),
+    ];
+
+    pub fn contains(self, e: Self) -> bool {
+        self.0 & e.0 == e.0
+    }
+
+    pub fn names(self) -> impl Iterator<Item = &'static str> {
+        Self::NAMES.into_iter().filter(move |(e, _)| self.contains(*e)).map(|(_, n)| n)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SurfaceContact {
     pub normal: Vec3,
@@ -70,6 +115,38 @@ impl Vehicle {
             }
         }
         false
+    }
+
+    /// Which gameplay effects are on, by the surface that set each one (`gameplay` ids): a reactor boost sets
+    /// the boost level to 1 when its pad faces up and 2 when it faces down, and the maximum level to 2 for the
+    /// red Reactor 2; a no-grip surface sets the flag named `FRAGILE`, and the fragile surface turns the
+    /// wheel meter on. (`reactor_begin` belongs to the reset surface, which clears effects rather than being one.)
+    pub fn active_effects(&self) -> ActiveEffects {
+        let bits = self.effect_flags;
+        let mode = PedalMode::from_code(bits);
+        let fragile = super::flags::ForcedEffects(self.forced_effect_flags).wheel_meter()
+            || self.wheel_meter_enabled != 0;
+        let on = [
+            (self.level() == 1 && self.maximum_level() <= 1, ActiveEffects::REACTOR_UP),
+            (self.level() == 2 && self.maximum_level() <= 1, ActiveEffects::REACTOR_DOWN),
+            (self.level() == 1 && self.maximum_level() >= 2, ActiveEffects::REACTOR_2_UP),
+            (self.level() == 2 && self.maximum_level() >= 2, ActiveEffects::REACTOR_2_DOWN),
+            (matches!(self.turbo_active, 1 | 3), ActiveEffects::TURBO),
+            (self.turbo_active == 2, ActiveEffects::TURBO_2),
+            (mode == PedalMode::Cut, ActiveEffects::ENGINE_OFF),
+            (mode == PedalMode::Full, ActiveEffects::FULL_THROTTLE),
+            // Full throttle also sets the no-brakes flag; it's one effect in the game.
+            (
+                EffectFlags::BRAKES_DISABLED.contains_in(bits) && mode != PedalMode::Full,
+                ActiveEffects::NO_BRAKES,
+            ),
+            (EffectFlags::STEERING_DISABLED.contains_in(bits), ActiveEffects::NO_STEERING),
+            (EffectFlags::FRAGILE.contains_in(bits), ActiveEffects::NO_GRIP),
+            (fragile, ActiveEffects::FRAGILE),
+            (ControlFlags(self.control_flags).contains(ControlFlags::CRUISE), ActiveEffects::CRUISE),
+            (self.level_power_scale < 1.0, ActiveEffects::SLOW_MOTION),
+        ];
+        ActiveEffects(on.iter().filter(|(yes, _)| *yes).fold(0, |acc, (_, e)| acc | e.0))
     }
 
     pub fn effect_active(&self, tuning: &Tuning, tick: u32) -> bool {

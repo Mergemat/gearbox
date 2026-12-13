@@ -185,6 +185,11 @@ impl Session {
         (self.vehicle.body != u32::MAX).then(|| self.body())
     }
 
+    /// The gameplay effects on the car now.
+    pub fn effects(&self) -> crate::vehicle::effects::ActiveEffects {
+        self.vehicle.active_effects()
+    }
+
     pub fn vehicle(&self) -> &Vehicle {
         &self.vehicle
     }

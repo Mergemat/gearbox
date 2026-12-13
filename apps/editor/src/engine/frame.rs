@@ -20,6 +20,8 @@ pub struct Frame {
     pub finish: Option<u32>,
     pub last_crossing: Option<(u32, u32)>,
     pub controls: Controls,
+    /// Gameplay effects on the car (`gearbox_engine::vehicle::effects::ActiveEffects` bits).
+    pub effects: u16,
 }
 
 impl Frame {
@@ -51,7 +53,18 @@ impl Frame {
             (r.checkpoints.len() as u16, r.finish, r.checkpoints.last().copied())
         });
         let last_crossing = runner.crossing_waypoint(waypoints as usize).zip(last_ms);
-        Self { race_ms: runner.race_ms(), model, body, wheels, waypoints, finish, last_crossing, controls }
+        let effects = runner.effects().0;
+        Self {
+            race_ms: runner.race_ms(),
+            model,
+            body,
+            wheels,
+            waypoints,
+            finish,
+            last_crossing,
+            controls,
+            effects,
+        }
     }
 
     pub fn position(&self) -> [f32; 3] {
