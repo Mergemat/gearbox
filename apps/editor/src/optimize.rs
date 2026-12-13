@@ -844,14 +844,14 @@ fn run(
         constraints,
         placement: car.as_ref().map(|c| c.1.clone()),
     };
-    let base = problem.judge(problem.start.controls.clone(), problem.placement.as_ref(), None)?.score;
-    live.lock().unwrap().base = Some(base);
+    let limit = (!s.by_time).then_some(s.attempts.max(1));
     let car_tick = car.as_ref().map(|c| c.0);
     let began = Instant::now();
     let mut listed: std::collections::HashMap<usize, u64> = Default::default();
-    gearbox_search::optimize::optimize(&problem, threads, s.seed, |p| {
+    gearbox_search::optimize::optimize_with_limit(&problem, threads, s.seed, limit, |p| {
         let elapsed = began.elapsed().as_secs_f32();
         let mut l = live.lock().unwrap();
+        l.base.get_or_insert_with(|| p.initial.clone());
         let best = &p.lines[0];
         if l.best.as_ref().is_none_or(|b| best.score.quality_cmp(b).is_gt()) {
             l.best = Some(best.score.clone());
@@ -893,8 +893,7 @@ fn run(
         l.message = format!("{} tries \u{00b7} {} lines", p.tries, l.candidates.len());
         drop(l);
         wake();
-        let spent =
-            if s.by_time { s.seconds > 0.0 && elapsed >= s.seconds } else { p.tries >= s.attempts.max(1) };
+        let spent = s.by_time && s.seconds > 0.0 && elapsed >= s.seconds;
         !cancel.load(Ordering::Relaxed) && !spent
     })?;
     let mut l = live.lock().unwrap();

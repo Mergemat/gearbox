@@ -11,7 +11,7 @@ use gearbox_engine::Controls;
 use crate::Body;
 use crate::aim::Aim;
 use crate::input::Timeline;
-use crate::optimize::{Constraints, Origin, Problem, optimize};
+use crate::optimize::{Constraints, Origin, Problem, search_cell};
 use crate::pose::{PlacedOrigin, Placement, turned};
 use crate::target::{Score, Target};
 use crate::tricks::Events;
@@ -105,20 +105,14 @@ pub fn sweep(
                             constraints: Constraints::default(),
                             placement: None,
                         };
-                        let cell = optimize(&p, 1, i as u64, |pr| {
-                            pr.tries < s.tries && !stop.load(Ordering::Relaxed)
-                        })
-                        .map(|lines| {
-                            let best = lines.into_iter().next().expect("the pool always holds a line");
-                            Cell {
-                                speed_kmh,
-                                yaw_deg,
-                                placement,
-                                score: best.score,
-                                controls: best.inputs.controls[at..end].to_vec(),
-                                events: best.events,
-                                end: best.end,
-                            }
+                        let cell = search_cell(&p, i as u64, s.tries, stop).map(|best| Cell {
+                            speed_kmh,
+                            yaw_deg,
+                            placement,
+                            score: best.score,
+                            controls: best.inputs.controls[at..end].to_vec(),
+                            events: best.events,
+                            end: best.end,
                         });
                         if tx.send((i, cell)).is_err() {
                             break;

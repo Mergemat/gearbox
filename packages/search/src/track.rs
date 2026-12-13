@@ -1,5 +1,4 @@
-use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 pub const CLIMB_COST: f32 = 8.0;
@@ -27,13 +26,15 @@ impl Cells {
                 [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
             let climbable = len(n) > 0.0 && (n[1] / len(n)).abs() >= CLIMBABLE_NY;
             let n = ((len(e1).max(len(e2)) / (cell * 0.5)).ceil() as usize).clamp(1, 400);
+            let mut previous = None;
             for i in 0..=n {
                 for j in 0..=(n - i) {
                     let (a, b) = (i as f32 / n as f32, j as f32 / n as f32);
-                    let c = surface
-                        .entry(key(std::array::from_fn(|k| t[0][k] + a * e1[k] + b * e2[k])))
-                        .or_insert(false);
-                    *c |= climbable;
+                    let k = key(std::array::from_fn(|k| t[0][k] + a * e1[k] + b * e2[k]));
+                    if previous != Some(k) {
+                        *surface.entry(k).or_insert(false) |= climbable;
+                        previous = Some(k);
+                    }
                 }
             }
         }
@@ -63,9 +64,9 @@ impl Cells {
             keys: Vec::new(),
             climb: Vec::new(),
         };
-        let mut keys: Vec<[i32; 3]> = surface.keys().copied().collect();
+        let mut keys: Vec<_> = surface.into_iter().collect();
         keys.sort_unstable();
-        for s in keys {
+        for (s, climbable) in keys {
             for up in 0..=clearance {
                 let k = [s[0], s[1] + up, s[2]];
                 let slot = cells.slot(k).expect("inside the bounds");
@@ -74,10 +75,10 @@ impl Cells {
                     cells.climb.push(false);
                     cells.grid[slot] = cells.keys.len() as u32;
                 }
+                if up == 0 {
+                    cells.climb[cells.grid[slot] as usize - 1] = climbable;
+                }
             }
-        }
-        for (i, k) in cells.keys.iter().enumerate() {
-            cells.climb[i] = surface.get(k).copied().unwrap_or(false);
         }
         cells
     }
@@ -88,6 +89,7 @@ impl Cells {
             .then(|| ((r[0] * self.dims[1] + r[1]) * self.dims[2] + r[2]) as usize)
     }
 
+    #[inline]
     fn get(&self, k: [i32; 3]) -> Option<u32> {
         self.slot(k).and_then(|s| self.grid[s].checked_sub(1))
     }
@@ -110,62 +112,63 @@ pub struct GoalField {
     dist: Vec<f32>,
 }
 
-#[derive(PartialEq)]
-struct Item(f32, u32);
-impl Eq for Item {}
-impl Ord for Item {
-    fn cmp(&self, o: &Self) -> Ordering {
-        o.0.total_cmp(&self.0).then_with(|| o.1.cmp(&self.1))
-    }
-}
-impl PartialOrd for Item {
-    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
-        Some(self.cmp(o))
-    }
-}
-
 impl GoalField {
     pub fn build(cells: Arc<Cells>, center: [f32; 3], inside: impl Fn([f32; 3]) -> bool) -> Self {
         let mut dist = vec![f32::INFINITY; cells.len()];
-        let mut heap = BinaryHeap::new();
+        let mut bands = vec![Vec::new()];
         for (i, k) in cells.keys.iter().enumerate() {
             if inside(cells.center(*k)) {
                 dist[i] = 0.0;
-                heap.push(Item(0.0, i as u32));
+                bands[0].push((0.0, i as u32));
             }
         }
-        if heap.is_empty() {
+        if bands[0].is_empty() {
             let d = |k: &[i32; 3]| {
                 let c = cells.center(*k);
                 (0..3).map(|a| (c[a] - center[a]).powi(2)).sum::<f32>()
             };
             if let Some((i, _)) = cells.keys.iter().enumerate().min_by(|a, b| d(a.1).total_cmp(&d(b.1))) {
                 dist[i] = d(&cells.keys[i]).sqrt();
-                heap.push(Item(dist[i], i as u32));
+                bands[0].push((dist[i], i as u32));
             }
         }
-        while let Some(Item(d, i)) = heap.pop() {
-            if d > dist[i as usize] {
-                continue;
-            }
-            let k = cells.keys[i as usize];
-            for dx in -1..=1 {
-                for dy in -1..=1 {
-                    for dz in -1..=1 {
-                        let steps = dx * dx + dy * dy + dz * dz;
-                        if steps == 0 {
-                            continue;
-                        }
-                        let Some(j) = cells.get([k[0] + dx, k[1] + dy, k[2] + dz]) else { continue };
-                        let climb = if dy < 0 && !cells.climb[i as usize] { CLIMB_COST } else { 1.0 };
-                        let nd = d + cells.cell * (steps as f32).sqrt() * climb;
-                        if nd < dist[j as usize] {
-                            dist[j as usize] = nd;
-                            heap.push(Item(nd, j));
+        // Every move costs at least one cell. Process a cell-wide distance band
+        // together, retaining exact floating-point costs for ranking. A rounded
+        // distance may land in the current band, so drain it before advancing.
+        let base = bands[0].first().map_or(0.0, |&(d, _)| d);
+        let lengths = [0.0, cells.cell, cells.cell * 2.0_f32.sqrt(), cells.cell * 3.0_f32.sqrt()];
+        let mut band = 0;
+        while band < bands.len() {
+            while let Some((d, i)) = bands[band].pop() {
+                if d > dist[i as usize] {
+                    continue;
+                }
+                let k = cells.keys[i as usize];
+                let climb = if cells.climb[i as usize] { 1.0 } else { CLIMB_COST };
+                for dx in -1..=1 {
+                    for dy in -1..=1 {
+                        let cost = if dy < 0 { climb } else { 1.0 };
+                        for dz in -1..=1 {
+                            let steps = dx * dx + dy * dy + dz * dz;
+                            if steps == 0 {
+                                continue;
+                            }
+                            let Some(j) = cells.get([k[0] + dx, k[1] + dy, k[2] + dz]) else { continue };
+                            let nd = d + lengths[steps as usize] * cost;
+                            if nd < dist[j as usize] {
+                                dist[j as usize] = nd;
+                                let slot = ((nd - base) / cells.cell) as usize;
+                                if slot >= bands.len() {
+                                    bands.resize_with(slot + 1, Vec::new);
+                                }
+                                bands[slot].push((nd, j));
+                            }
                         }
                     }
                 }
             }
+            bands[band] = Vec::new();
+            band += 1;
         }
         Self { cells, dist }
     }
@@ -298,6 +301,59 @@ mod tests {
             t.extend(quad([10.0, 0.0, 0.0], [40.0, 10.0, 0.0], [40.0, 10.0, 20.0], [10.0, 0.0, 20.0]));
         }
         t
+    }
+
+    #[test]
+    fn distance_bands_match_heap_order_with_climbs_and_off_grid_goals() {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+
+        let cells = Arc::new(Cells::build(platform(true).into_iter(), 2.3, 6));
+        for center in [[54.0, 11.0, 8.0], [5000.0, 4.0, 20.0]] {
+            let gap = |k| {
+                let p = cells.center(k);
+                (0..3).map(|a| (p[a] - center[a]).powi(2)).sum::<f32>().sqrt()
+            };
+            let field =
+                GoalField::build(cells.clone(), center, |p| (0..3).all(|a| (p[a] - center[a]).abs() < 3.0));
+            let mut dist = vec![f32::INFINITY; cells.len()];
+            let mut heap = BinaryHeap::new();
+            for (i, &k) in cells.keys.iter().enumerate() {
+                let p = cells.center(k);
+                if (0..3).all(|a| (p[a] - center[a]).abs() < 3.0) {
+                    dist[i] = 0.0;
+                    heap.push(Reverse((0, i)));
+                }
+            }
+            if heap.is_empty() {
+                let i = (0..cells.len()).min_by_key(|&i| gap(cells.keys[i]).to_bits()).unwrap();
+                dist[i] = gap(cells.keys[i]);
+                heap.push(Reverse((dist[i].to_bits(), i)));
+            }
+            // Positive floats have the same ordering as their bits.
+            while let Some(Reverse((bits, i))) = heap.pop() {
+                let d = f32::from_bits(bits);
+                if d > dist[i] {
+                    continue;
+                }
+                let [x, y, z] = cells.keys[i];
+                for dx in -1..=1 {
+                    for dy in -1..=1 {
+                        for dz in -1..=1 {
+                            let Some(j) = cells.get([x + dx, y + dy, z + dz]) else { continue };
+                            let steps = dx * dx + dy * dy + dz * dz;
+                            let climb = if dy < 0 && !cells.climb[i] { CLIMB_COST } else { 1.0 };
+                            let nd = d + cells.cell * (steps as f32).sqrt() * climb;
+                            if nd < dist[j as usize] {
+                                dist[j as usize] = nd;
+                                heap.push(Reverse((nd.to_bits(), j as usize)));
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(dist, field.dist);
+        }
     }
 
     #[test]

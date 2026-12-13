@@ -5,7 +5,7 @@
 //! releases don't linger.
 
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -18,7 +18,7 @@ use crate::Body;
 use crate::drive::Driver;
 use crate::input::Timeline;
 use crate::pose::{Placement, place};
-use crate::target::{Judged, Mark, Resume, Route, Score, Span, Target, Tracker, judge};
+use crate::target::{Drive, Judged, Mark, Resume, Route, Score, Span, Target, Tracker, judge_ready};
 use crate::tricks::Events;
 
 pub const MAX_THREADS: usize = 64;
@@ -191,11 +191,23 @@ impl Problem<'_> {
         placement: Option<&Placement>,
         resume: Option<Resume>,
     ) -> Result<Judged> {
-        let mut n = self.native(placement)?;
-        let pressed = presses(&controls[self.range.clone()]);
-        let line = Timeline { controls, ..self.start.clone() };
-        let mut j = judge(&mut n, &line, &self.target, self.span(), EXIT_LOOK, resume)?;
-        j.score.set_presses(pressed);
+        self.evaluate(controls, placement, resume, None)
+    }
+
+    fn evaluate<'a>(
+        &self,
+        controls: Vec<Controls>,
+        placement: Option<&Placement>,
+        resume: Option<Resume>,
+        drive: Option<&'a mut Drive<'a>>,
+    ) -> Result<Judged> {
+        let mut n = match resume.and_then(|r| r.0.last()) {
+            Some(m) => m.state().fork(),
+            None => self.native(placement)?,
+        };
+        let line = Timeline { controls, ..Timeline::blank(self.start.t0) };
+        let mut j = judge_ready(&mut n, line, &self.target, self.span(), EXIT_LOOK, resume, drive)?;
+        j.score.set_presses(presses(&j.controls[self.range.clone()]));
         Ok(j)
     }
 }
@@ -240,6 +252,8 @@ pub struct MoveStats {
 }
 
 pub struct Progress<'a> {
+    /// Score of the starting inputs before any edits.
+    pub initial: &'a Score,
     pub tries: usize,
     /// Best first.
     pub lines: &'a [Line],
@@ -256,9 +270,16 @@ const MIN_SHARE: f64 = 0.06;
 const FADE: f64 = 0.995;
 const REPORT: Duration = Duration::from_millis(50);
 
+const LOOKS: [f32; 5] = [5.0, 9.0, 15.0, 25.0, 40.0];
+
+struct Schedule {
+    share: [f64; 6],
+    fresh_beam: f64,
+}
+
 struct Snapshot {
     pool: Vec<Line>,
-    share: [f64; 6],
+    schedule: Schedule,
 }
 
 struct Tried {
@@ -267,55 +288,199 @@ struct Tried {
     secs: f64,
 }
 
+struct Search {
+    pool: Vec<Line>,
+    allowed: [bool; 6],
+    gain: [f64; 6],
+    spent: [f64; 6],
+    stats: [MoveStats; 6],
+    tries: usize,
+    // Relative frequency of a full beam expansion versus a single rollout.
+    beam_weight: f64,
+}
+
+impl Search {
+    fn new(p: &Problem) -> Result<Self> {
+        ensure!(
+            p.range.start < p.range.end && p.range.end <= p.until,
+            "the range must lie before Drive until"
+        );
+        ensure!(p.start.controls.len() >= p.range.end, "the line must cover the range");
+        p.constraints.validate()?;
+        if let Target::Route(r) = &p.target {
+            r.validate()?;
+        }
+        let first = p.judge(p.start.controls.clone(), p.placement.as_ref(), None)?;
+        // A rebuild expands every action for every surviving car, then replays the winners.
+        // Charge this work up front. Waiting for timing feedback can tie up every worker
+        // before even one rebuild has returned.
+        let rollout = p.until - p.range.start;
+        let ticks = p.range.len().min(REBUILD_TICKS);
+        let beam = ticks * (BEAM_ACTIONS + 1) * BEAM_WIDTH;
+        Ok(Self {
+            pool: vec![line(p, first, None, 0, p.placement.clone())],
+            allowed: MOVES.map(|m| p.allowed(m)),
+            gain: [0.0; 6],
+            spent: [0.0; 6],
+            stats: [MoveStats::default(); 6],
+            tries: 0,
+            beam_weight: rollout as f64 / (rollout as f64 + beam as f64),
+        })
+    }
+
+    fn schedule(&self, fresh: Option<&AtomicUsize>) -> Schedule {
+        let rate: [f64; 6] = std::array::from_fn(|i| {
+            if self.allowed[i] { (self.gain[i] + 1.0) / (self.spent[i] + 1.0) } else { 0.0 }
+        });
+        let total: f64 = rate.iter().sum();
+        let n = self.allowed.iter().filter(|a| **a).count() as f64;
+        let mut weights =
+            rate.map(|r| if r > 0.0 { MIN_SHARE + (1.0 - MIN_SHARE * n) * r / total } else { 0.0 });
+        let mut fresh_beam = 0.0;
+        if self.allowed[Move::Rebuild.index()] {
+            weights[Move::Rebuild.index()] *= self.beam_weight;
+            // Fresh has two strategies, starting a beam or driving from the start.
+            let exhausted = fresh.is_some_and(|n| n.load(Ordering::Relaxed) >= LOOKS.len());
+            let weight = if exhausted { self.beam_weight } else { 1.0 + self.beam_weight };
+            weights[Move::Fresh.index()] *= weight * 0.5;
+            fresh_beam = self.beam_weight / weight;
+        }
+        let sum: f64 = weights.iter().sum();
+        Schedule { share: weights.map(|w| w / sum), fresh_beam }
+    }
+
+    fn record(
+        &mut self,
+        p: &Problem,
+        tried: Tried,
+        latest: Option<&mut Vec<(Vec<[f32; 3]>, bool)>>,
+    ) -> Result<bool> {
+        self.tries += 1;
+        let i = tried.made_by.index();
+        let stats = &mut self.stats[i];
+        stats.tries += 1;
+        stats.secs += tried.secs;
+        let mut won = 0.0;
+        let mut kept = false;
+        if let Some((judged, placement)) = tried.child? {
+            let best = judged.score.quality_cmp(&self.pool[0].score).is_gt();
+            let child = line(p, judged, Some(tried.made_by), self.tries, placement);
+            let trail = latest.as_ref().map(|_| child.trail.clone());
+            kept = keep(&mut self.pool, child);
+            if kept {
+                self.pool.sort_by(|a, b| b.score.quality_cmp(&a.score));
+                stats.kept += 1;
+                won += 1.0;
+            }
+            if best {
+                stats.best += 1;
+                won += 2.0;
+            }
+            if let (Some(latest), Some(trail)) = (latest, trail) {
+                latest.push((trail, kept));
+            }
+        }
+        for j in 0..6 {
+            self.gain[j] *= FADE;
+            self.spent[j] *= FADE;
+        }
+        self.gain[i] += won;
+        self.spent[i] += tried.secs;
+        Ok(kept)
+    }
+}
+
+fn attempt(
+    p: &Problem,
+    pool: &[Line],
+    schedule: &Schedule,
+    fresh: Option<&AtomicUsize>,
+    rng: &mut StdRng,
+    stop: &AtomicBool,
+) -> Tried {
+    // The pool is sorted best first.
+    let parent = rng.random_range(0..pool.len()).min(rng.random_range(0..pool.len()));
+    let mut made_by = pick(&schedule.share, rng);
+    let beam = made_by == Move::Fresh && schedule.fresh_beam > 0.0 && rng.random_bool(schedule.fresh_beam);
+    let mut look = LOOKS[rng.random_range(0..LOOKS.len())];
+    if made_by == Move::Fresh
+        && !beam
+        && let Some(next) = fresh
+    {
+        if let Some(&unused) = LOOKS.get(next.fetch_add(1, Ordering::Relaxed)) {
+            look = unused;
+        } else {
+            // Another worker took the last full drive since this snapshot.
+            made_by = Move::Redrive;
+        }
+    }
+    let began = Instant::now();
+    let child = try_move(p, &pool[parent], made_by, rng, look, beam, stop);
+    Tried { child, made_by, secs: began.elapsed().as_secs_f64() }
+}
+
+/// A sweep already parallelizes over cells. Run each cell inline and stop at its exact
+/// budget, without a second worker, a progress queue, or a minimum report interval.
+pub(crate) fn search_cell(p: &Problem, seed: u64, tries: usize, stop: &AtomicBool) -> Result<Line> {
+    let mut search = Search::new(p)?;
+    let mut rng = StdRng::seed_from_u64(seed);
+    while search.tries < tries && !stop.load(Ordering::Relaxed) {
+        let tried = attempt(p, &search.pool, &search.schedule(None), None, &mut rng, stop);
+        search.record(p, tried, None)?;
+    }
+    Ok(search.pool.swap_remove(0))
+}
+
 pub fn optimize(
     p: &Problem,
     threads: usize,
     seed: u64,
+    report: impl FnMut(&Progress) -> bool,
+) -> Result<Vec<Line>> {
+    optimize_with_limit(p, threads, seed, None, report)
+}
+
+/// With a try limit, issue at most that many attempts across all workers and
+/// report the last result immediately, even inside the normal report interval.
+pub fn optimize_with_limit(
+    p: &Problem,
+    threads: usize,
+    seed: u64,
+    limit: Option<usize>,
     mut report: impl FnMut(&Progress) -> bool,
 ) -> Result<Vec<Line>> {
-    ensure!(p.range.start < p.range.end && p.range.end <= p.until, "the range must lie before Drive until");
-    ensure!(p.start.controls.len() >= p.range.end, "the line must cover the range");
-    p.constraints.validate()?;
-    if let Target::Route(r) = &p.target {
-        r.validate()?;
+    let mut search = Search::new(p)?;
+    if limit == Some(0) {
+        return Ok(search.pool);
     }
-    let first = p.judge(p.start.controls.clone(), p.placement.as_ref(), None)?;
-    let mut pool = vec![line(p, first, None, 0, p.placement.clone())];
-    let allowed = MOVES.map(|m| p.allowed(m));
-    let mut gain = [0.0f64; 6];
-    let mut spent = [0.0f64; 6];
-    let mut stats = [MoveStats::default(); 6];
-    let shares = |gain: &[f64; 6], spent: &[f64; 6]| -> [f64; 6] {
-        let rate: [f64; 6] =
-            std::array::from_fn(|i| if allowed[i] { (gain[i] + 1.0) / (spent[i] + 1.0) } else { 0.0 });
-        let total: f64 = rate.iter().sum();
-        let n = allowed.iter().filter(|a| **a).count() as f64;
-        std::array::from_fn(|i| {
-            if allowed[i] { MIN_SHARE + (1.0 - MIN_SHARE * n) * rate[i] / total } else { 0.0 }
-        })
-    };
-    let snapshot = Mutex::new(Arc::new(Snapshot { pool: pool.clone(), share: shares(&gain, &spent) }));
+    let initial = search.pool[0].score.clone();
+    let issued = AtomicUsize::new(0);
+    // With a fixed starting car and free inputs, a whole drive ignores the parent.
+    // Each look distance therefore produces exactly one such proposal per search.
+    let looks = AtomicUsize::new(0);
+    let fresh = (matches!(p.target, Target::Route(_))
+        && p.placement.is_none()
+        && p.constraints == Constraints::default())
+    .then_some(&looks);
+    let snapshot =
+        Mutex::new(Arc::new(Snapshot { pool: search.pool.clone(), schedule: search.schedule(fresh) }));
     let stop = AtomicBool::new(false);
-    let (tx, rx) = mpsc::channel::<Tried>();
-    let threads = threads.clamp(1, MAX_THREADS);
+    let threads = threads.clamp(1, MAX_THREADS).min(limit.unwrap_or(MAX_THREADS));
+    let (tx, rx) = mpsc::sync_channel::<Tried>(threads * 2);
     std::thread::scope(|scope| -> Result<Vec<Line>> {
         let workers: Vec<_> = (0..threads)
             .map(|w| {
-                let (tx, snapshot, stop) = (tx.clone(), &snapshot, &stop);
+                let (tx, snapshot, stop, issued) = (tx.clone(), &snapshot, &stop, &issued);
                 scope.spawn(move || {
                     let mut rng = StdRng::seed_from_u64(
                         seed.wrapping_add((w as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
                     );
                     while !stop.load(Ordering::Relaxed) {
+                        if limit.is_some_and(|max| issued.fetch_add(1, Ordering::Relaxed) >= max) {
+                            break;
+                        }
                         let snap = snapshot.lock().unwrap().clone();
-                        let (a, b) =
-                            (rng.random_range(0..snap.pool.len()), rng.random_range(0..snap.pool.len()));
-                        let parent =
-                            if snap.pool[a].score.quality_cmp(&snap.pool[b].score).is_ge() { a } else { b };
-                        let made_by = pick(&snap.share, &mut rng);
-                        let began = Instant::now();
-                        let child = try_move(p, &snap.pool[parent], made_by, &mut rng);
-                        let tried = Tried { child, made_by, secs: began.elapsed().as_secs_f64() };
+                        let tried = attempt(p, &snap.pool, &snap.schedule, fresh, &mut rng, stop);
                         if tx.send(tried).is_err() {
                             break;
                         }
@@ -325,56 +490,44 @@ pub fn optimize(
             .collect();
         drop(tx);
         let outcome = (|| -> Result<Vec<Line>> {
-            let (mut tries, mut latest, mut reported) = (0usize, Vec::new(), Instant::now());
+            let (mut latest, mut reported) = (Vec::new(), Instant::now());
             loop {
                 let mut changed = false;
-                let next = match rx.recv_timeout(REPORT) {
+                let next = match rx.recv_timeout(REPORT.saturating_sub(reported.elapsed())) {
                     Ok(t) => Some(t),
                     Err(mpsc::RecvTimeoutError::Timeout) => None,
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
                         return Err(anyhow!("the search workers stopped"));
                     }
                 };
-                for tried in next.into_iter().chain(rx.try_iter()) {
-                    tries += 1;
-                    let i = tried.made_by.index();
-                    stats[i].tries += 1;
-                    stats[i].secs += tried.secs;
-                    let mut won = 0.0;
-                    if let Some((judged, placement)) = tried.child? {
-                        let best = judged.score.quality_cmp(&pool[0].score).is_gt();
-                        let child = line(p, judged, Some(tried.made_by), tries, placement);
-                        let trail = child.trail.clone();
-                        let kept = keep(&mut pool, child);
-                        if kept {
-                            stats[i].kept += 1;
-                            won += 1.0;
-                            changed = true;
-                        }
-                        if best {
-                            stats[i].best += 1;
-                            won += 2.0;
-                        }
-                        latest.push((trail, kept));
-                    }
-                    for j in 0..6 {
-                        (gain[j], spent[j]) = (gain[j] * FADE, spent[j] * FADE);
-                    }
-                    (gain[i], spent[i]) = (gain[i] + won, spent[i] + tried.secs);
+                for tried in next.into_iter().chain(rx.try_iter().take(threads * 2)) {
+                    changed |= search.record(p, tried, Some(&mut latest))?;
                 }
-                pool.sort_by(|a, b| b.score.quality_cmp(&a.score));
-                let share = shares(&gain, &spent);
-                if changed || reported.elapsed() >= REPORT {
-                    *snapshot.lock().unwrap() = Arc::new(Snapshot { pool: pool.clone(), share });
-                }
-                if reported.elapsed() >= REPORT {
-                    reported = Instant::now();
-                    let moves =
-                        std::array::from_fn(|i| (MOVES[i], MoveStats { share: share[i], ..stats[i] }));
-                    let go = report(&Progress { tries, lines: &pool, latest: &latest, moves });
-                    latest.clear();
-                    if !go {
-                        return Ok(pool.clone());
+                let done = limit == Some(search.tries);
+                let due = done || reported.elapsed() >= REPORT;
+                if changed || due {
+                    let schedule = search.schedule(fresh);
+                    let share = schedule.share;
+                    if !done {
+                        let updated = Arc::new(Snapshot { pool: search.pool.clone(), schedule });
+                        *snapshot.lock().unwrap() = updated;
+                    }
+                    if due {
+                        reported = Instant::now();
+                        let moves = std::array::from_fn(|i| {
+                            (MOVES[i], MoveStats { share: share[i], ..search.stats[i] })
+                        });
+                        let go = report(&Progress {
+                            initial: &initial,
+                            tries: search.tries,
+                            lines: &search.pool,
+                            latest: &latest,
+                            moves,
+                        });
+                        latest.clear();
+                        if done || !go {
+                            return Ok(search.pool);
+                        }
                     }
                 }
             }
@@ -398,7 +551,7 @@ fn line(p: &Problem, j: Judged, made_by: Option<Move>, id: usize, placement: Opt
     let mut controls = j.controls;
     controls.truncate(p.start.controls.len().max(p.until));
     Line {
-        inputs: Timeline { controls, ..p.start.clone() },
+        inputs: Timeline { controls, actions: p.start.actions.clone(), t0: p.start.t0, seed: p.start.seed },
         score: j.score,
         trail: j.trail,
         made_by,
@@ -427,10 +580,12 @@ fn try_move(
     parent: &Line,
     m: Move,
     rng: &mut StdRng,
+    look: f32,
+    beam: bool,
+    stop: &AtomicBool,
 ) -> Result<Option<(Judged, Option<Placement>)>> {
     let mut c = parent.inputs.controls.clone();
     let mut placement = parent.placement.clone();
-    let look = [5.0, 9.0, 15.0, 25.0, 40.0][rng.random_range(0..5)];
     let range = p.range.clone();
     match m {
         Move::Polish => {
@@ -439,29 +594,30 @@ fn try_move(
         }
         Move::Redrive => {
             let k = rng.random_range(range);
-            redrive(p, parent, &mut c, k, look)?;
+            return redrive(p, parent, c, k, look);
         }
         Move::Rebuild => {
             let k = rng.random_range(range);
-            rebuild(p, parent, &mut c, k, rng)?;
+            rebuild(p, parent, &mut c, k, rng, stop)?;
         }
         Move::Fresh => match &p.target {
-            Target::Route(_) if rng.random_bool(0.5) => rebuild(p, parent, &mut c, range.start, rng)?,
-            Target::Route(_) => redrive(p, parent, &mut c, range.start, look)?,
+            Target::Route(_) if beam => rebuild(p, parent, &mut c, range.start, rng, stop)?,
+            Target::Route(_) => return redrive(p, parent, c, range.start, look),
             Target::Moment { .. } => scribble(&mut c, range, rng),
         },
         Move::Clean => clean(&mut c, range, rng),
         Move::Car => placement = placement.map(|pl| turn_car(&pl, rng)),
     }
-    p.constraints.apply(&parent.inputs.controls, &mut c, p.range.clone());
-    if c == parent.inputs.controls
-        && placement.as_ref().map(|x| x.pose) == parent.placement.as_ref().map(|x| x.pose)
-    {
-        return Ok(None);
-    }
     let same_car = placement.as_ref().map(|x| x.pose) == parent.placement.as_ref().map(|x| x.pose);
-    let first = c.iter().zip(&parent.inputs.controls).position(|(a, b)| a != b).unwrap_or(c.len());
-    let resume = same_car.then(|| parent.resume(first)).flatten();
+    let resume = if same_car {
+        let original = &parent.inputs.controls;
+        p.constraints.apply(original, &mut c, p.range.clone());
+        let Some(first) = p.range.clone().find(|&k| c[k] != original[k]) else { return Ok(None) };
+        parent.resume(first)
+    } else {
+        // Only the car move changes placement, and it leaves all controls alone.
+        None
+    };
     let judged = p.judge(c, placement.as_ref(), resume)?;
     Ok(Some((judged, placement)))
 }
@@ -561,41 +717,38 @@ fn scribble(c: &mut [Controls], range: Range<usize>, rng: &mut impl Rng) {
     }
 }
 
-/// Steps from the origin to tick `k` on `c`, tracking the route when there is one.
-/// The parent's marks stand in for the ticks before `c` first differs from it.
-fn reach(p: &Problem, parent: &Line, c: &[Controls], k: usize) -> Result<Option<(Session, Tracker)>> {
-    let mut n = p.native(parent.placement.as_ref())?;
-    let route = match &p.target {
-        Target::Route(r) => Some(r),
-        Target::Moment { .. } => None,
-    };
-    let first = c.iter().zip(&parent.inputs.controls).position(|(a, b)| a != b).unwrap_or(k);
-    let mut t = match parent.resume(k.min(first)).and_then(|r| r.0.last()) {
-        Some(m) => {
-            n.restore(m.state());
-            m.tracker().cloned().unwrap_or_default()
-        }
+/// Reach the fork tick on the unchanged parent, starting from its nearest mark.
+fn reach(p: &Problem, route: &Route, parent: &Line, k: usize) -> Result<Option<(Session, Tracker)>> {
+    let (mut n, mut t) = match parent.resume(k).and_then(|r| r.0.last()) {
+        Some(m) => (m.state().fork(), m.tracker().cloned().unwrap_or_default()),
         None => {
+            let n = p.native(parent.placement.as_ref())?;
             let mut t = Tracker::default();
-            if let (Some(r), Some(b)) = (route, n.try_body()) {
-                t.observe(r, &n, Body::from(b));
+            if let Some(b) = n.try_body() {
+                t.observe(route, &n, Body::from(b));
             }
-            t
+            (n, t)
         }
     };
     for j in p.start.tick(n.race_ms())?..k {
-        n.step(c[j]);
-        let Some(b) = n.try_body() else { return Ok(None) };
-        if let Some(r) = route {
-            t.observe(r, &n, Body::from(b));
+        if t.done(route) {
+            return Ok(None);
         }
+        n.step(parent.inputs.controls[j]);
+        let Some(b) = n.try_body() else { return Ok(None) };
+        t.observe(route, &n, Body::from(b));
     }
     Ok(Some((n, t)))
 }
 
 /// From tick `k` to the end of the range, the driver takes over.
-fn redrive(p: &Problem, parent: &Line, c: &mut [Controls], k: usize, look: f32) -> Result<()> {
-    let Some((mut n, mut t)) = reach(p, parent, c, k)? else { return Ok(()) };
+fn redrive(
+    p: &Problem,
+    parent: &Line,
+    c: Vec<Controls>,
+    k: usize,
+    look: f32,
+) -> Result<Option<(Judged, Option<Placement>)>> {
     let mut driver = match &p.target {
         Target::Route(r) => Driver::toward(r, look),
         Target::Moment { .. } => {
@@ -604,17 +757,17 @@ fn redrive(p: &Problem, parent: &Line, c: &mut [Controls], k: usize, look: f32) 
             d
         }
     };
-    for j in k..p.range.end {
-        let Some(b) = n.try_body() else { break };
-        c[j] = driver.controls(Body::from(b), t.times.len());
-        n.step(c[j]);
-        if let (Target::Route(r), Some(b)) = (&p.target, n.try_body()) {
-            t.observe(r, &n, Body::from(b));
-        }
+    let mut drive = |j: usize, body: Body, goal: usize, original: Controls| {
+        if j < k { original } else { p.constraints.shape(j, driver.controls(body, goal), original) }
+    };
+    let judged = p.evaluate(c, parent.placement.as_ref(), parent.resume(k), Some(&mut drive))?;
+    if judged.controls[k..p.range.end] == parent.inputs.controls[k..p.range.end] {
+        return Ok(None);
     }
-    Ok(())
+    Ok(Some((judged, parent.placement.clone())))
 }
 
+const BEAM_ACTIONS: usize = 11;
 const BEAM_WIDTH: usize = 12;
 const BEAM_CHUNK: usize = 10;
 /// How far one rebuild regrows; past it the line keeps its old inputs.
@@ -622,9 +775,16 @@ const REBUILD_TICKS: usize = 400;
 
 /// From tick `k`, regrows the line chunk by chunk: every kept car tries each press for a chunk, and the
 /// `BEAM_WIDTH` cars that would get to the goals soonest, no two alike, go on.
-fn rebuild(p: &Problem, parent: &Line, c: &mut [Controls], k: usize, rng: &mut impl Rng) -> Result<()> {
-    let Target::Route(route) = &p.target else { return redrive(p, parent, c, k, 15.0) };
-    let Some((mut n, t)) = reach(p, parent, c, k)? else { return Ok(()) };
+fn rebuild(
+    p: &Problem,
+    parent: &Line,
+    c: &mut [Controls],
+    k: usize,
+    rng: &mut impl Rng,
+    stop: &AtomicBool,
+) -> Result<()> {
+    let Target::Route(route) = &p.target else { unreachable!("only routes allow rebuild") };
+    let Some((mut n, t)) = reach(p, route, parent, k)? else { return Ok(()) };
     if t.done(route) {
         return Ok(());
     }
@@ -635,6 +795,7 @@ fn rebuild(p: &Problem, parent: &Line, c: &mut [Controls], k: usize, rng: &mut i
         steers.iter().map(|&steer| Controls { gas: 1.0, brake: 0.0, steer }).collect();
     actions.extend(steers.iter().map(|&steer| Controls { gas: 0.0, brake: 1.0, steer }));
     actions.push(Controls::default());
+    debug_assert_eq!(actions.len(), BEAM_ACTIONS);
     struct Node {
         state: Savestate,
         t: Tracker,
@@ -647,6 +808,9 @@ fn rebuild(p: &Problem, parent: &Line, c: &mut [Controls], k: usize, rng: &mut i
         let len = BEAM_CHUNK.min(end - j);
         let mut kids: Vec<(Score, usize, usize, Key)> = Vec::new();
         for (si, node) in beam.iter().enumerate() {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
             for (ai, a) in actions.iter().enumerate() {
                 n.restore(&node.state);
                 let Some((t, body, steps)) = step_chunk(&mut n, route, &node.t, *a, len) else { continue };
@@ -661,6 +825,9 @@ fn rebuild(p: &Problem, parent: &Line, c: &mut [Controls], k: usize, rng: &mut i
                 }
                 kids.push((score, si, ai, key(body)));
             }
+        }
+        if finished.is_some() {
+            break;
         }
         kids.sort_by(|a, b| b.0.quality_cmp(&a.0).then((a.1, a.2).cmp(&(b.1, b.2))));
         let mut seen = std::collections::HashSet::new();
@@ -731,13 +898,22 @@ fn turn_car(p: &Placement, rng: &mut impl Rng) -> Placement {
 /// Whether `child` joined the pool. A child near a pooled line (by `DIFFERENT_M`) only replaces it when
 /// better; a different one takes a free place or the worst line's.
 fn keep(pool: &mut Vec<Line>, child: Line) -> bool {
-    let (near, d) = pool
-        .iter()
-        .enumerate()
-        .map(|(i, l)| (i, difference(&child.trail, &l.trail)))
-        .min_by(|a, b| a.1.total_cmp(&b.1))
-        .unwrap_or((0, f32::INFINITY));
-    if d < DIFFERENT_M {
+    if pool.len() == POOL && !child.score.quality_cmp(&pool[POOL - 1].score).is_gt() {
+        return false;
+    }
+    let mut nearest = None;
+    let mut limit = DIFFERENT_M;
+    for (i, line) in pool.iter().enumerate() {
+        let d = difference_below(&child.trail, &line.trail, limit);
+        if d < limit {
+            nearest = Some(i);
+            limit = d;
+            if d == 0.0 {
+                break;
+            }
+        }
+    }
+    if let Some(near) = nearest {
         if child.score.quality_cmp(&pool[near].score).is_gt() {
             pool[near] = child;
             return true;
@@ -748,36 +924,160 @@ fn keep(pool: &mut Vec<Line>, child: Line) -> bool {
         pool.push(child);
         return true;
     }
-    let worst = (0..pool.len()).min_by(|&a, &b| pool[a].score.quality_cmp(&pool[b].score)).unwrap_or(0);
-    if child.score.quality_cmp(&pool[worst].score).is_gt() {
-        pool[worst] = child;
-        return true;
-    }
-    false
+    // Preserve the first-worst tie break. The initial check already ruled out a loss.
+    let worst = (0..pool.len()).min_by(|&a, &b| pool[a].score.quality_cmp(&pool[b].score)).unwrap();
+    pool[worst] = child;
+    true
 }
 
 /// How far apart two trails get: the farthest any sampled point of one is from the other.
 pub fn difference(a: &[[f32; 3]], b: &[[f32; 3]]) -> f32 {
-    let one_way = |a: &[[f32; 3]], b: &[[f32; 3]]| -> f32 {
-        if a.is_empty() || b.is_empty() {
-            return f32::INFINITY;
+    difference_below(a, b, f32::INFINITY)
+}
+
+/// Only distances strictly below the current nearest neighbour can change the pool.
+/// Visit the ends first, since children usually share a prefix with their parents.
+fn difference_below(a: &[[f32; 3]], b: &[[f32; 3]], limit: f32) -> f32 {
+    if a.is_empty() || b.is_empty() {
+        return f32::INFINITY;
+    }
+    let mut far = 0.0f32;
+    for (from, to) in [(a, b), (b, a)] {
+        for sample in (0..SHAPE_POINTS).rev() {
+            let i = sample * (from.len() - 1) / (SHAPE_POINTS - 1);
+            let p = from[i];
+            let squared = |q: &[f32; 3]| (0..3).map(|k| (p[k] - q[k]).powi(2)).sum::<f32>();
+            // A matching tick already within the current maximum cannot raise it.
+            if to.get(i).is_some_and(|q| squared(q).sqrt() <= far) {
+                continue;
+            }
+            let nearest = to.iter().map(squared).fold(f32::INFINITY, f32::min).sqrt();
+            far = far.max(nearest);
+            if far >= limit {
+                return limit;
+            }
         }
-        (0..SHAPE_POINTS)
-            .map(|i| {
-                let p = a[i * (a.len() - 1) / (SHAPE_POINTS - 1)];
-                b.iter()
-                    .map(|q| (0..3).map(|k| (p[k] - q[k]).powi(2)).sum::<f32>())
-                    .fold(f32::INFINITY, f32::min)
-                    .sqrt()
-            })
-            .fold(0.0, f32::max)
-    };
-    one_way(a, b).max(one_way(b, a))
+    }
+    far
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_trail_comparison_matches_exhaustive_sampling() {
+        let mut rng = StdRng::seed_from_u64(73);
+        for len in [1, 9, 16, 17, 154, 434] {
+            let a: Vec<_> = (0..len).map(|i| [i as f32, 0.0, 0.0]).collect();
+            let mut b = a.clone();
+            for _ in 0..20 {
+                let i = rng.random_range(0..len);
+                b[i][1] = rng.random_range(-8.0..8.0);
+                b.push([len as f32, 0.0, 0.0]);
+                let mut expected = 0.0_f32;
+                for (from, to) in [(&a, &b), (&b, &a)] {
+                    for j in 0..SHAPE_POINTS {
+                        let p = from[j * (from.len() - 1) / (SHAPE_POINTS - 1)];
+                        let d = to
+                            .iter()
+                            .map(|q| (0..3).map(|k| (p[k] - q[k]).powi(2)).sum::<f32>())
+                            .fold(f32::INFINITY, f32::min)
+                            .sqrt();
+                        expected = expected.max(d);
+                    }
+                }
+                assert_eq!(difference(&a, &b), expected);
+                for limit in [0.1, DIFFERENT_M, expected] {
+                    assert_eq!(difference_below(&a, &b, limit), expected.min(limit));
+                }
+            }
+        }
+        assert!(difference(&[], &[]).is_infinite());
+    }
+
+    #[test]
+    #[ignore = "local packs and TMX 54999; run under nice"]
+    fn generated_inputs_replay_exactly_before_and_after_the_last_goal() {
+        use crate::goal::Goal;
+        let data = std::path::PathBuf::from(std::env::var_os("GBX_TEST_DATA").unwrap());
+        let packs = gearbox_packs::install::Game::locate(None).unwrap().packs;
+        let mut n =
+            crate::session::open(&packs, &data.join("tmx/kacky/54999_uberbug.Map.Gbx"), None).unwrap();
+        while n.race_ms() < 0 {
+            n.step(Controls::default());
+        }
+        let origin = n.save();
+        let c = Controls { gas: 1.0, steer: 0.12, brake: 0.0 };
+        for _ in 0..110 {
+            n.step(c);
+        }
+        let goal = Goal::Point { point: Body::from(n.body()).position(), radius: 0.2 };
+        let exit = Goal::Point { point: [780.0, 30.0, 900.0], radius: 3.0 };
+        let route = Route {
+            goals: vec![goal],
+            conditions: Vec::new(),
+            judges: Vec::new(),
+            exit: Some(exit),
+            fields: None,
+        };
+        let mut start = Timeline::blank(0);
+        start.seed = n.seed;
+        start.controls = vec![c; 220];
+        let mut p = Problem {
+            origin: &origin,
+            target: Target::Route(route),
+            start,
+            range: 0..220,
+            until: 220,
+            constraints: Constraints {
+                fixed: [true, false, false],
+                locked: vec![128..140],
+                digital_steer: true,
+                ..Default::default()
+            },
+            placement: None,
+        };
+        for moment in [false, true] {
+            if moment {
+                p.target = Target::Moment { aim: crate::aim::Aim::fastest(), at_ms: 2200 };
+            }
+            let parent = Search::new(&p).unwrap().pool.remove(0);
+            if !moment {
+                assert!(parent.score.reached());
+                assert_eq!(parent.marks.last().unwrap().tracker().unwrap().times.len(), 1);
+            }
+            if moment {
+                for (threads, limit) in [(1, 1), (4, 2), (3, 17)] {
+                    let mut count = 0;
+                    optimize_with_limit(&p, threads, 1, Some(limit), |progress| {
+                        assert_eq!(progress.initial, &parent.score);
+                        assert!(progress.tries <= limit);
+                        count = progress.tries;
+                        true
+                    })
+                    .unwrap();
+                    assert_eq!(count, limit);
+                }
+            }
+            for k in [0, 68, 122, 173] {
+                let (generated, _) =
+                    redrive(&p, &parent, parent.inputs.controls.clone(), k, 9.0).unwrap().unwrap();
+                assert_eq!(&generated.controls[..k], &p.start.controls[..k]);
+                assert_eq!(&generated.controls[128..140], &p.start.controls[128..140]);
+                assert!(generated.controls[..220].iter().all(|v| v.gas == c.gas));
+                let replay = p.judge(generated.controls[..220].to_vec(), None, None).unwrap();
+                assert_eq!(generated.score, replay.score);
+                assert_eq!(generated.controls, replay.controls);
+                assert_eq!(generated.trail, replay.trail);
+                assert_eq!(generated.events, replay.events);
+                assert_eq!(generated.end.0.map(f32::to_bits), replay.end.0.map(f32::to_bits));
+                if !moment && k > 110 {
+                    assert!(Arc::ptr_eq(generated.marks.last().unwrap(), parent.marks.last().unwrap()));
+                }
+            }
+        }
+    }
 
     #[test]
     fn lines_differ_by_their_farthest_point_not_by_speed() {

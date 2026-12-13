@@ -30,6 +30,12 @@ struct Args {
     /// Rank lines by their checkpoint time alone, without looking on to the next one.
     #[arg(long)]
     no_exit: bool,
+    /// Worker count. Defaults to all available cores.
+    #[arg(long)]
+    threads: Option<usize>,
+    /// Repeat the timed search without reloading the map.
+    #[arg(long, default_value_t = 1)]
+    repeat: usize,
 }
 
 fn main() -> Result<()> {
@@ -65,8 +71,10 @@ fn main() -> Result<()> {
     let m = start.native()?;
     let gates = gearbox_search::gate::gates(&m)?;
     let gate = |wp: u32| gates.iter().find(|g| g.waypoint == wp).cloned();
+    let measuring = Instant::now();
     let cells =
         Arc::new(Cells::build(m.static_triangles().iter().filter(|t| t.surface != 13).map(|t| t.v), 3.0, 4));
+    let built = measuring.elapsed();
     let field = |g: &Goal| {
         let goal = g.clone();
         GoalField::build(cells.clone(), g.point(), move |p| match &goal {
@@ -82,6 +90,12 @@ fn main() -> Result<()> {
         also: Vec::new(),
     });
     let fields: Vec<Option<GoalField>> = std::iter::once(&cp1).chain(&exit).map(|g| Some(field(g))).collect();
+    eprintln!(
+        "{} track cells in {:.3}s, goal fields in {:.3}s",
+        cells.len(),
+        built.as_secs_f64(),
+        (measuring.elapsed() - built).as_secs_f64()
+    );
     let route = Route {
         goals: vec![cp1],
         conditions: Vec::new(),
@@ -137,12 +151,10 @@ fn main() -> Result<()> {
             }
             n.step(line.controls[k]);
         }
-        let mut lines = None;
-        optimize(&problem(line.clone()), 1, 0, |p| {
-            lines = Some(p.lines[0].score.clone());
-            false
-        })?;
-        if let Some(t) = lines.as_ref().and_then(time) {
+        let trial = problem(line);
+        let judged = trial.judge(trial.start.controls.clone(), None, None)?;
+        if let Some(t) = time(&judged.score) {
+            let line = trial.start;
             eprintln!("rough line: {jitter} m of jitter, reaches in {t} ms");
             drawn = Some((line, t));
             break;
@@ -153,37 +165,66 @@ fn main() -> Result<()> {
         println!("{name}\trough -\tbest -\tWR {wr_ms}\tno rough line gets there");
         return Ok(());
     };
-    let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
-    let began = Instant::now();
-    let mut last = 0.0;
-    let lines = optimize(&problem(drawn), threads, args.seed, |p| {
-        let el = began.elapsed().as_secs_f32();
-        if el - last >= 10.0 || el >= args.secs {
-            last = el;
-            let moves: Vec<String> = p
-                .moves
-                .iter()
-                .filter(|(_, s)| s.tries > 0)
-                .map(|(m, s)| {
-                    format!("{} {}/{}/{} {:.0}%", m.label(), s.best, s.kept, s.tries, s.share * 100.0)
-                })
-                .collect();
-            eprintln!(
-                "{el:5.0}s {} tries  best {:?}  exit {:?}  moves {}",
-                p.tries,
-                time(&p.lines[0].score),
-                match &p.lines[0].score {
-                    Score::Route { exit_ms, .. } => exit_ms.map(|e| e as i32),
-                    _ => None,
-                },
-                moves.join(", ")
+    let threads = args.threads.unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()));
+    let problem = problem(drawn);
+    for _ in 0..args.repeat {
+        let mut judged = 0;
+        let began = Instant::now();
+        let mut last = 0.0;
+        let lines = optimize(&problem, threads, args.seed, |p| {
+            judged += p.latest.len();
+            let el = began.elapsed().as_secs_f32();
+            if el - last >= 10.0 || el >= args.secs {
+                last = el;
+                let moves: Vec<String> = p
+                    .moves
+                    .iter()
+                    .filter(|(_, s)| s.tries > 0)
+                    .map(|(m, s)| {
+                        format!(
+                            "{} {}/{}/{} {:.2}% {:.2}s",
+                            m.label(),
+                            s.best,
+                            s.kept,
+                            s.tries,
+                            s.share * 100.0,
+                            s.secs
+                        )
+                    })
+                    .collect();
+                eprintln!(
+                    "{el:5.0}s {} tries  best {:?}  exit {:?}  moves {}",
+                    p.tries,
+                    time(&p.lines[0].score),
+                    match &p.lines[0].score {
+                        Score::Route { exit_ms, .. } => exit_ms.map(|e| e as i32),
+                        _ => None,
+                    },
+                    moves.join(", ")
+                );
+            }
+            el < args.secs
+        })?;
+        let elapsed = began.elapsed().as_secs_f64();
+        // Verify the retained lines outside the timed section, without reusing marks.
+        for line in &lines {
+            let replay = problem.judge(line.inputs.controls.clone(), line.placement.as_ref(), None)?;
+            anyhow::ensure!(
+                replay.score == line.score
+                    && replay.trail == line.trail
+                    && replay.end.0.map(f32::to_bits) == line.end.0.map(f32::to_bits),
+                "line {} failed replay",
+                line.id
             );
         }
-        el < args.secs
-    })?;
-    println!(
-        "{name}\trough {drawn_ms}\tbest {}\tWR {wr_ms}",
-        time(&lines[0].score).map_or("-".into(), |t| t.to_string())
-    );
+        eprintln!(
+            "{judged} judged in {elapsed:.3}s including shutdown, {:.1} judged/s",
+            judged as f64 / elapsed
+        );
+        println!(
+            "{name}\trough {drawn_ms}\tbest {}\tWR {wr_ms}",
+            time(&lines[0].score).map_or("-".into(), |t| t.to_string())
+        );
+    }
     Ok(())
 }

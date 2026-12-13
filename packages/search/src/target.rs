@@ -329,6 +329,7 @@ pub const MARK_EVERY: usize = 25;
 #[derive(Clone)]
 enum Carry {
     Route(Tracker),
+    Exit { tracker: Tracker, look: f32, driven: f64 },
     Moment { detector: Detector, best: Option<Verdict>, last: Option<(Verdict, Body)> },
 }
 
@@ -347,7 +348,7 @@ impl Mark {
 
     pub fn tracker(&self) -> Option<&Tracker> {
         match &self.carry {
-            Carry::Route(t) => Some(t),
+            Carry::Route(t) | Carry::Exit { tracker: t, .. } => Some(t),
             Carry::Moment { .. } => None,
         }
     }
@@ -380,7 +381,6 @@ enum Stop {
     Lost,
 }
 
-/// Steps `n` from tick `from` to `to`, observing the route, until every goal is reached or the car is lost.
 /// Steps `n` from tick `from` to `to` on what `next` presses, observing the route, until every goal is
 /// reached or the car is lost. With `marks`, saves marks before ticks under `marks.1` (the edits' end).
 fn walk(
@@ -443,29 +443,79 @@ pub fn judge(
     if let Some(m) = resume.and_then(|r| r.0.last()) {
         n.restore(&m.state);
     }
+    judge_ready(n, line.clone(), target, span, look, resume, None)
+}
+
+/// An optional driver writes inputs as the judge consumes them. The original input
+/// is available for enforcing fixed channels and locked ticks.
+pub(crate) type Drive<'a> = dyn FnMut(usize, Body, usize, Controls) -> Controls + 'a;
+
+struct Inputs<'a> {
+    controls: Vec<Controls>,
+    drive: Option<&'a mut Drive<'a>>,
+    end: usize,
+}
+
+impl Inputs<'_> {
+    fn next(&mut self, k: usize, body: Body, goal: usize) -> Controls {
+        if k < self.end
+            && let Some(drive) = &mut self.drive
+        {
+            self.controls[k] = drive(k, body, goal, self.controls[k]);
+        }
+        self.controls.get(k).copied().unwrap_or_else(|| self.controls.last().copied().unwrap_or_default())
+    }
+
+    // A whole-line move still writes the rest of its range after an early crossing.
+    fn finish(&mut self, n: &mut Session, from: usize, goal: usize) {
+        if self.drive.is_none() {
+            return;
+        }
+        for k in from..self.end {
+            let Some(b) = n.try_body() else { break };
+            n.step(self.next(k, Body::from(b), goal));
+        }
+    }
+}
+
+/// The caller has already forked the session at the resume mark, if any.
+pub(crate) fn judge_ready<'a>(
+    n: &mut Session,
+    line: Timeline,
+    target: &Target,
+    span: Span,
+    look: f32,
+    resume: Option<Resume>,
+    drive: Option<&'a mut Drive<'a>>,
+) -> Result<Judged> {
     let k0 = line.tick(n.race_ms())?;
     ensure!(k0 <= span.end && span.end <= span.until, "the span must lie ahead of the start state");
-    let mut controls = line.controls.clone();
-    if controls.len() < span.until + EXIT_TICKS {
-        let last = controls.last().copied().unwrap_or_default();
-        controls.resize(span.until + EXIT_TICKS, last);
+    let at = match target {
+        Target::Moment { at_ms, .. } => line.tick(*at_ms)?,
+        Target::Route(_) => span.until,
+    };
+    let inputs = Inputs { controls: line.controls, drive, end: span.end };
+    let mut j = match target {
+        Target::Moment { aim, .. } => moment(n, inputs, aim, k0, at, span, resume),
+        Target::Route(route) => route_judge(n, inputs, route, span, k0, look, resume),
+    }?;
+    // Hold the last input, including any change the driver made on that tick.
+    if j.controls.len() < span.until + EXIT_TICKS {
+        let last = j.controls.last().copied().unwrap_or_default();
+        j.controls.resize(span.until + EXIT_TICKS, last);
     }
-    match target {
-        Target::Moment { aim, at_ms } => moment(n, controls, aim, *at_ms, line, span, resume),
-        Target::Route(route) => route_judge(n, controls, route, span, k0, look, resume),
-    }
+    Ok(j)
 }
 
 fn moment(
     n: &mut Session,
-    controls: Vec<Controls>,
+    mut inputs: Inputs,
     aim: &Aim,
-    at_ms: i32,
-    line: &Timeline,
+    k0: usize,
+    at: usize,
     span: Span,
     resume: Option<Resume>,
 ) -> Result<Judged> {
-    let (k0, at) = (line.tick(n.race_ms())?, line.tick(at_ms)?);
     let (mut detector, mut best, mut last, mut trail, mut marks) = match resume {
         Some((ms, parent_trail)) => {
             let m = ms.last().expect("a resume names its mark");
@@ -480,11 +530,18 @@ fn moment(
     for k in k0..at {
         let carry = || Carry::Moment { detector: detector.clone(), best, last };
         mark(&mut marks, n, k, span.from, carry, trail.len());
-        n.step(controls[k]);
+        let control = if inputs.drive.is_some()
+            && let Some(body) = n.try_body()
+        {
+            inputs.next(k, Body::from(body), 0)
+        } else {
+            inputs.controls[k]
+        };
+        n.step(control);
         let Some(state) = n.try_body() else {
             return Ok(Judged {
                 score: lost,
-                controls,
+                controls: inputs.controls,
                 trail,
                 events: detector.events,
                 end: Body([0.0; 22]),
@@ -509,12 +566,13 @@ fn moment(
         crate::aim::Judged::End => last.map(|l| l.0),
     };
     let score = v.map_or(lost, |v| Score::Moment { held: v.held, value: v.value, tie: v.tie, presses: 0 });
-    Ok(Judged { score, controls, trail, events: detector.events, end, marks })
+    inputs.finish(n, at, 0);
+    Ok(Judged { score, controls: inputs.controls, trail, events: detector.events, end, marks })
 }
 
 fn route_judge(
     n: &mut Session,
-    controls: Vec<Controls>,
+    mut inputs: Inputs,
     route: &Route,
     span: Span,
     k0: usize,
@@ -533,7 +591,7 @@ fn route_judge(
             (t, Vec::new(), Vec::new())
         }
     };
-    let mut own = |k: usize, _: Body, _: &Tracker| controls[k];
+    let mut own = |k: usize, body: Body, t: &Tracker| inputs.next(k, body, t.times.len());
     let stop = if t.done(route) {
         Stop::Reached(k0)
     } else {
@@ -551,12 +609,14 @@ fn route_judge(
     let end = n.try_body().map_or(Body([0.0; 22]), Body::from);
     let mut score = after(route, &t, n, &stop);
     if let (Stop::Reached(k), true) = (&stop, route.exit_counts()) {
-        let exit_ms = exit(n, route, &controls, *k, look);
+        let exit_ms = exit(n, route, &mut inputs, *k, look, &t, &mut marks, trail.len());
         if let Score::Route { exit_ms: e, key, eta_ms: last, .. } = &mut score {
             (*e, *key) = (Some(exit_ms), *key - *last + exit_ms);
         }
+    } else if let Stop::Reached(k) = stop {
+        inputs.finish(n, k, t.times.len());
     }
-    Ok(Judged { score, controls, trail, events: Events::default(), end, marks })
+    Ok(Judged { score, controls: inputs.controls, trail, events: Events::default(), end, marks })
 }
 
 fn after(route: &Route, t: &Tracker, n: &Session, stop: &Stop) -> Score {
@@ -566,31 +626,57 @@ fn after(route: &Route, t: &Tracker, n: &Session, stop: &Stop) -> Score {
     }
 }
 
-/// When the car, just past the last goal at tick `k`, would reach the exit: the better of carrying on with
-/// the line's inputs and handing over to the driver. The session is left where it was.
-fn exit(n: &mut Session, route: &Route, controls: &[Controls], k: usize, look: f32) -> f64 {
-    let saved = n.save();
+/// On a late edit the crossing state still matches. The driver's continuation
+/// depends only on that state, the route and the look distance. The line's own
+/// continuation always uses its new inputs.
+fn exit(
+    n: &mut Session,
+    route: &Route,
+    inputs: &mut Inputs,
+    k: usize,
+    look: f32,
+    t: &Tracker,
+    marks: &mut Vec<Arc<Mark>>,
+    trail: usize,
+) -> f64 {
     let goal = route.exit.as_ref().expect("checked by the caller");
     let i = route.goals.len();
-    let run = |n: &mut Session, mut next: Box<dyn FnMut(usize, Body) -> Controls + '_>| -> f64 {
+    let run = |n: &mut Session, next: &mut dyn FnMut(usize, Body) -> Controls| -> (f64, usize) {
         let mut previous = n.try_body().map(|b| Body::from(b).position());
         for j in k..k + EXIT_TICKS {
-            let Some(state) = n.try_body() else { return f64::INFINITY };
+            let Some(state) = n.try_body() else { return (f64::INFINITY, j) };
             n.step(next(j, Body::from(state)));
-            let Some(state) = n.try_body() else { return f64::INFINITY };
+            let Some(state) = n.try_body() else { return (f64::INFINITY, j + 1) };
             let body = Body::from(state);
             if let Some(t) = goal.touched(n, body, previous) {
-                return f64::from(t);
+                return (f64::from(t), j + 1);
             }
             previous = Some(body.position());
         }
-        n.try_body().map_or(f64::INFINITY, |b| route.eta(i, n, Body::from(b)))
+        (n.try_body().map_or(f64::INFINITY, |b| route.eta(i, n, Body::from(b))), k + EXIT_TICKS)
     };
-    let own = run(n, Box::new(|j, _| controls[j]));
-    n.restore(&saved);
-    let mut driver = Driver::toward(route, look);
-    let driven = run(n, Box::new(move |_, body| driver.controls(body, i)));
-    n.restore(&saved);
+    let cached = marks.last().and_then(|m| match &m.carry {
+        Carry::Exit { look: old, driven, .. } if m.k == k && *old == look => Some((m.clone(), *driven)),
+        _ => None,
+    });
+    let (crossing, driven) = cached.unwrap_or_else(|| {
+        let state = n.save();
+        let mut driver = Driver::toward(route, look);
+        let (driven, _) = run(n, &mut |_, body| driver.controls(body, i));
+        n.restore(&state);
+        let carry = Carry::Exit { tracker: t.clone(), look, driven };
+        let crossing = Arc::new(Mark { k, state, carry, trail });
+        if k < inputs.end {
+            if marks.last().is_some_and(|m| m.k == k) {
+                marks.pop();
+            }
+            marks.push(crossing.clone());
+        }
+        (crossing, driven)
+    });
+    let (own, end) = run(n, &mut |j, body| inputs.next(j, body, i));
+    inputs.finish(n, end, i);
+    n.restore(&crossing.state);
     own.min(driven)
 }
 
