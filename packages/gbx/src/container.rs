@@ -5,6 +5,8 @@ use crate::reader::Reader;
 pub struct Container<'a> {
     pub class_id: u32,
     pub header_chunks: Vec<(u32, &'a [u8])>,
+    /// Where the body's section starts in the file: everything before it stays as it is when the body changes.
+    pub body_at: usize,
     pub body: Vec<u8>,
 }
 
@@ -28,6 +30,7 @@ impl<'a> Container<'a> {
         r.u32()?;
         skip_ref_table(&mut r).context("reference table")?;
 
+        let body_at = r.pos();
         let body = match body_compression {
             b'C' => {
                 let uncompressed = r.len()?;
@@ -40,7 +43,7 @@ impl<'a> Container<'a> {
             c => bail!("unknown body compression byte {c:#x}"),
         };
 
-        Ok(Self { class_id, header_chunks, body })
+        Ok(Self { class_id, header_chunks, body_at, body })
     }
 
     pub fn header(buf: &'a [u8]) -> Result<(u32, Vec<(u32, &'a [u8])>)> {
