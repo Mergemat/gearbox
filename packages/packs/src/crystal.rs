@@ -456,17 +456,23 @@ fn read_layers(
                                 if !ids.complete && (!out.geometry.is_empty() || !out.triggers.is_empty()) {
                                     todo!("crystal modifier with an enclosing/parameter id table");
                                 }
-                                let selections = crate::crystal_modifiers::select(&out, &layers, &refs);
                                 if individually {
                                     todo!("individual-group crystal scale");
                                 }
-                                crate::crystal_modifiers::apply(&mut out, &selections, |positions| {
-                                    if kind == 4 {
+                                if kind == 4 {
+                                    let selections = crate::crystal_modifiers::select(&out, &layers, &refs);
+                                    crate::crystal_modifiers::apply(&mut out, &selections, |positions| {
                                         crate::crystal_modifiers::scale(positions, value);
-                                    } else {
-                                        crate::crystal_modifiers::translate(positions, value);
-                                    }
-                                });
+                                    });
+                                } else {
+                                    crate::crystal_modifiers::translate_layers(
+                                        &mut out,
+                                        &layers,
+                                        &visual_layers,
+                                        &refs,
+                                        value,
+                                    );
+                                }
                             }
                         }
                         3 => {

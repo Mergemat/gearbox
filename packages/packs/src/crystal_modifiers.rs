@@ -3,18 +3,37 @@ use crate::crystal::Crystal;
 type Point = (bool, usize, usize);
 pub(crate) type Selection = Vec<Point>;
 
+fn in_group(parents: &[u32], mut group: usize, root: usize) -> bool {
+    for _ in 0..=parents.len() {
+        if group == root {
+            return true;
+        }
+        let Some(&parent) = parents.get(group) else {
+            break;
+        };
+        group = parent as usize;
+    }
+    false
+}
+
 pub(crate) fn select(
     c: &Crystal,
     layers: &[(Option<String>, Vec<u32>, bool, usize)],
     refs: &[(u32, Option<String>)],
 ) -> Vec<Selection> {
-    selected_groups(layers, refs)
-        .into_iter()
+    select_points(c, &selected_groups(layers, refs), false)
+}
+
+fn select_points(c: &Crystal, groups: &[(bool, usize, usize)], nested: bool) -> Vec<Selection> {
+    groups
+        .iter()
+        .copied()
         .map(|(trigger, index, group)| {
             let g = if trigger { &c.triggers[index] } else { &c.geometry[index] };
             let mut points = Vec::new();
+            let parents = if nested { &g.group_parents[..] } else { &[] };
             for ((face, _), &fg) in g.faces.iter().zip(&g.face_groups).rev() {
-                if fg != group || !creatable(face) {
+                if !in_group(parents, fg, group) || !creatable(face) {
                     continue;
                 }
                 for &v in face {
@@ -201,7 +220,7 @@ pub(crate) fn creatable(face: &[u32]) -> bool {
 pub(crate) fn chaos(c: &mut Crystal, layers: &[Layer], refs: &[(u32, Option<String>)], chaos: &Chaos) {
     let groups = selected_groups(layers, refs);
     let mut points = Vec::new();
-    for selection in select(c, layers, refs) {
+    for selection in select_points(c, &groups, false) {
         for p in selection {
             if !points.contains(&p) {
                 points.push(p);
@@ -306,6 +325,23 @@ pub fn scale(positions: &mut [[f32; 3]], value: [f32; 3]) {
     }
 }
 
+pub(crate) fn translate_layers(
+    c: &mut Crystal,
+    layers: &[Layer],
+    visual_layers: &[Layer],
+    refs: &[(u32, Option<String>)],
+    value: [f32; 3],
+) {
+    // A layer can be visible, collidable, or both. Resolve each copy by its
+    // own layer indices so subsequent deformations start in the same frame.
+    let mut visual = Crystal { geometry: std::mem::take(&mut c.visual_geometry), ..Crystal::default() };
+    for (target, source) in [(&mut *c, layers), (&mut visual, visual_layers)] {
+        let selections = select_points(target, &selected_groups(source, refs), true);
+        apply(target, &selections, |positions| translate(positions, value));
+    }
+    c.visual_geometry = visual.geometry;
+}
+
 pub fn translate(positions: &mut [[f32; 3]], value: [f32; 3]) {
     for p in positions {
         p[0] += value[0];
@@ -354,5 +390,45 @@ pub(crate) fn apply(c: &mut Crystal, selections: &[Selection], transform: impl F
                 c.geometry[g].positions[p] = position;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crystal::Geometry;
+
+    #[test]
+    fn translation_uses_independent_visual_indices_and_moves_shared_vertices_once() {
+        let g = Geometry {
+            positions: vec![[0., 0., 16.]; 4],
+            faces: vec![(vec![0, 1, 2], 0), (vec![2, 1, 3], 0)],
+            face_groups: vec![0, 1],
+            group_parents: vec![u32::MAX, 0],
+            face_uvs: vec![],
+            normals: vec![],
+            edges: vec![],
+            ages: vec![],
+        };
+        let mut c =
+            Crystal { geometry: vec![g.clone()], visual_geometry: vec![g.clone(), g], ..Crystal::default() };
+        let layers = [(None, vec![1, 2], false, 0)];
+        let visual = [(None, vec![0], false, 0), (None, vec![1, 2], false, 1)];
+        translate_layers(&mut c, &layers, &visual, &[(1, None), (2, None)], [0., 0., -32.]);
+        assert_eq!(c.visual_geometry[0].positions, [[0., 0., 16.]; 4]);
+        assert_eq!(c.geometry[0].positions, [[0., 0., -16.]; 4]);
+        assert_eq!(c.visual_geometry[1].positions, c.geometry[0].positions);
+
+        // Selecting just the parent must also move the child-only vertex.
+        translate_layers(&mut c, &layers, &visual, &[(1, None)], [0., 0., 32.]);
+        assert_eq!(c.geometry[0].positions, [[0., 0., 16.]; 4]);
+        assert_eq!(c.visual_geometry[1].positions, c.geometry[0].positions);
+    }
+
+    #[test]
+    fn group_lookup_stops_at_cycles_and_invalid_parents() {
+        assert!(in_group(&[1, 0, u32::MAX], 0, 1));
+        assert!(!in_group(&[1, 0, u32::MAX], 0, 2));
+        assert!(!in_group(&[3, u32::MAX], 0, 1));
     }
 }
