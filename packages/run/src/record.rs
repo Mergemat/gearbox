@@ -152,7 +152,7 @@ impl Record {
         self.open_target(map, packs, PlaybackTarget::Client)
     }
 
-    /// Use the dedicated server's clone rotations with the host GNU math library.
+    /// Use the dedicated server's obstacle bodies and GNU math for clone rotations.
     /// Pass the replay's `embedded_map()` to include its author tracks.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     pub fn open_for_validation(&self, map: &Map, packs: &PackSet) -> Result<Session> {
@@ -161,8 +161,8 @@ impl Record {
 
     fn open_target(&self, map: &Map, packs: &PackSet, target: PlaybackTarget) -> Result<Session> {
         let options = OpenOptions { t0: self.run.t0, seed: self.run.seed, car: None };
-        let target = self.uses_author_clones().then_some(target);
-        gearbox_world::Prepared::new(map, packs)?.open_with_clone_target(options, target)
+        let clones = self.uses_author_clones().then_some(target);
+        gearbox_world::Prepared::new_for_target(map, packs, target)?.open_with_clone_target(options, clones)
     }
 
     pub fn drive(&self, map: &Map, packs: &PackSet) -> Result<Driven> {

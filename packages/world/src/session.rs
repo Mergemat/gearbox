@@ -48,13 +48,22 @@ pub struct Prepared<'a> {
 
 impl<'a> Prepared<'a> {
     pub fn new(map: &'a gearbox_gbx::Map, packs: &'a PackSet) -> Result<Self> {
+        Self::new_for_target(map, packs, PlaybackTarget::Client)
+    }
+
+    /// Prepare the target's obstacle bodies even for recordings without author clones.
+    pub fn new_for_target(
+        map: &'a gearbox_gbx::Map,
+        packs: &'a PackSet,
+        target: PlaybackTarget,
+    ) -> Result<Self> {
         let assets = MapAssets::from_packs(packs, &gearbox_packs::catalog::PAKS, map)?;
         Ok(Self {
             map,
             packs,
             layout: gameplay::layout(map, &assets)?,
             water: crate::water::build(map, &assets)?,
-            bodies: bodies::build(map, &assets)?,
+            bodies: bodies::build_for(map, &assets, target)?,
         })
     }
 

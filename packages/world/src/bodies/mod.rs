@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use gearbox_engine::{
     Iso,
     dyna::{Dyna, DynaModel, KinematicModel},
+    ghost::PlaybackTarget,
     race::GateRecord,
 };
 
@@ -30,8 +31,16 @@ pub struct Built {
 }
 
 pub fn build(map: &gearbox_gbx::Map, assets: &MapAssets<'_>) -> Result<Built> {
+    build_for(map, assets, PlaybackTarget::Client)
+}
+
+pub(crate) fn build_for(
+    map: &gearbox_gbx::Map,
+    assets: &MapAssets<'_>,
+    target: PlaybackTarget,
+) -> Result<Built> {
     let (mut source, items) = statics::build::static_items(map, assets)?;
-    let mut decoder = decode::Decoder::new(map, assets.packs);
+    let mut decoder = decode::Decoder::new(map, assets.packs, target);
     decoder.traverse(map, &mut source, &items).context("building map animations")?;
     let selection = Selection { omitted_items: decoder.omitted };
     let effects = std::mem::take(&mut source.gameplay);

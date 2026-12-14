@@ -180,3 +180,43 @@ fn applied_controls_advance_a_restored_session_without_a_second_steer_limit() {
     assert_eq!(session.vehicle, replay.vehicle);
     assert_eq!(session.body(), replay.body());
 }
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+#[ignore = "requires GBX_TEST_DATA/233624.Replay.Gbx and local game packs"]
+fn skinned_turnstile_uses_the_original_body_for_validation() {
+    use gearbox_engine::Vec3;
+
+    let replay = Replay::parse(&std::fs::read(data().join("233624.Replay.Gbx")).unwrap()).unwrap();
+    let map = replay.embedded_map().unwrap();
+    let record = Record::from_replay(&replay).unwrap();
+    let packs = packs();
+    let mut client = record.open(&map, &packs).unwrap();
+    let mut server = record.open_for_validation(&map, &packs).unwrap();
+    let center = |session: &gearbox_engine::Session| {
+        let turnstile = session
+            .dyna
+            .constraints
+            .iter()
+            .find(|row| row.placement.pos == Vec3::new(653.0, 10.0, 1305.0))
+            .expect("4 m triple turnstile");
+        session.dyna.body(turnstile.body).model.center()
+    };
+    assert_eq!(center(&client), Vec3::ZERO);
+    assert_eq!(center(&server), Vec3::new(0.79649997, 2.0, 0.0016841888));
+
+    for tick in 0..record.run.controls.len() {
+        assert!(record.step(&mut client, tick));
+        assert!(record.step(&mut server, tick));
+        if server.race_ms() == 92_920 {
+            assert_eq!(client.body(), server.body());
+            assert_eq!(server.body().vel.x, -17.89494);
+        }
+        if server.race_ms() == 92_930 {
+            assert_eq!(client.body().vel.x, -12.024519);
+            assert_eq!(server.body().vel, Vec3::new(-11.961007, 0.15081868, 24.87465));
+            return;
+        }
+    }
+    panic!("record ended before the turnstile");
+}
