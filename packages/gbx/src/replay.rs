@@ -34,6 +34,7 @@ pub struct Ghost {
     pub exe_version: Option<String>,
     pub exe_checksum: Option<u32>,
     pub validation_seed: Option<i32>,
+    pub validate_with_clones: bool,
     pub race_settings: Option<String>,
     pub inputs: Vec<PlayerInputs>,
     #[serde(skip)]
@@ -252,6 +253,17 @@ fn ghost_chunk(r: &mut Reader, id: u32, g: &mut Ghost) -> Result<bool> {
             g.validation_seed = Some(r.i32()?);
             r.bool32()?;
         }
+        0x0309_202D => {
+            if r.u32()? != 0 {
+                return Ok(false);
+            }
+            r.data()?;
+            r.skip(5 * 4)?;
+            r.data()?;
+            r.skip(32 + 8 + 4)?;
+            g.validate_with_clones = r.u32()? & 0x10 != 0;
+            r.data()?;
+        }
         0x0303_F006 => {
             r.bool32()?;
             r.len()?;
@@ -340,6 +352,26 @@ mod tests {
             let map = replay.embedded_map().unwrap();
             assert!(map.author_ghost.is_none());
             assert!(map.author_time_ms.is_none());
+        }
+    }
+
+    #[test]
+    fn clone_validation_uses_the_driver_flags() {
+        let absent = Replay::parse(&gbx(CLASS_GHOST, &[])).unwrap();
+        assert!(!absent.ghosts[0].validate_with_clones);
+        for (flags, expected) in [(0, false), (4, false), (16, true), (20, true)] {
+            let mut payload: Vec<u8> = [0, 3].into_iter().flat_map(u32::to_le_bytes).collect();
+            payload.extend(b"exe");
+            payload.extend([0; 20]);
+            payload.extend(5u32.to_le_bytes());
+            payload.extend(b"title");
+            payload.extend([0; 44]);
+            payload.extend([flags, 0].into_iter().flat_map(u32::to_le_bytes));
+            let mut body: Vec<u8> =
+                [0x0309_202D, SKIP, payload.len() as u32].into_iter().flat_map(u32::to_le_bytes).collect();
+            body.extend(payload);
+            let replay = Replay::parse(&gbx(CLASS_GHOST, &body)).unwrap();
+            assert_eq!(replay.ghosts[0].validate_with_clones, expected);
         }
     }
 

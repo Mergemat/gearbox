@@ -28,7 +28,7 @@ pub struct Record {
 #[derive(Clone, Debug, PartialEq)]
 enum Playback {
     Controls,
-    Ghost { states: Vec<InputState>, starting_steer_limit: Option<(usize, f32)> },
+    Ghost { states: Vec<InputState>, starting_steer_limit: Option<(usize, f32)>, author_clones: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,7 +134,11 @@ impl Record {
             checkpoints_ms: ghost.checkpoints_ms.iter().flatten().copied().collect(),
             player: ghost.nickname.clone().or_else(|| ghost.login.clone()),
             build: ghost.exe_version.clone(),
-            playback: Playback::Ghost { states: input_states, starting_steer_limit },
+            playback: Playback::Ghost {
+                states: input_states,
+                starting_steer_limit,
+                author_clones: ghost.validate_with_clones,
+            },
         })
     }
 
@@ -186,8 +190,15 @@ impl Record {
         }
     }
 
+    fn uses_author_clones(&self) -> bool {
+        !matches!(self.playback, Playback::Ghost { author_clones: false, .. })
+    }
+
     pub fn step(&self, session: &mut Session, tick: usize) -> bool {
         session.seed = self.run.seed;
+        if tick == 0 && !self.uses_author_clones() && !session.config.ghosts.clones.is_empty() {
+            std::sync::Arc::make_mut(&mut session.config).ghosts = Default::default();
+        }
         if let Playback::Ghost { starting_steer_limit: Some((start, limit)), .. } = &self.playback
             && tick == *start
         {
@@ -301,6 +312,26 @@ mod tests {
             build: Some(build.into()),
             playback: Playback::Controls,
         }
+    }
+
+    #[test]
+    fn only_ghost_playback_requires_the_clone_validation_flag() {
+        let mut ghost = Ghost {
+            race_time_ms: Some(10),
+            inputs: vec![gearbox_gbx::inputs::PlayerInputs {
+                version: 12,
+                start_offset_ms: Some(0),
+                ticks: 1,
+                data: vec![0; 10],
+            }],
+            ..Default::default()
+        };
+        let original = Record::from_ghost(&ghost).unwrap();
+        ghost.validate_with_clones = true;
+        let with_clones = Record::from_ghost(&ghost).unwrap();
+        assert!(!original.uses_author_clones());
+        assert!(with_clones.uses_author_clones());
+        assert!(Record::from_run(original.run).unwrap().uses_author_clones());
     }
 
     #[test]
