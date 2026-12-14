@@ -21,7 +21,7 @@ pub(crate) fn select(
     layers: &[(Option<String>, Vec<u32>, bool, usize)],
     refs: &[(u32, Option<String>)],
 ) -> Vec<Selection> {
-    select_points(c, &selected_groups(layers, refs), false)
+    select_points(c, &selected_groups(layers, refs), true)
 }
 
 fn select_points(c: &Crystal, groups: &[(bool, usize, usize)], nested: bool) -> Vec<Selection> {
@@ -336,7 +336,7 @@ pub(crate) fn translate_layers(
     // own layer indices so subsequent deformations start in the same frame.
     let mut visual = Crystal { geometry: std::mem::take(&mut c.visual_geometry), ..Crystal::default() };
     for (target, source) in [(&mut *c, layers), (&mut visual, visual_layers)] {
-        let selections = select_points(target, &selected_groups(source, refs), true);
+        let selections = select(target, source, refs);
         apply(target, &selections, |positions| translate(positions, value));
     }
     c.visual_geometry = visual.geometry;
@@ -397,6 +397,30 @@ pub(crate) fn apply(c: &mut Crystal, selections: &[Selection], transform: impl F
 mod tests {
     use super::*;
     use crate::crystal::Geometry;
+
+    #[test]
+    fn parent_transform_preserves_reverse_face_order_across_descendants() {
+        let g = Geometry {
+            positions: (0..7).map(|i| [i as f32, 0., 0.]).collect(),
+            faces: vec![(vec![0, 1, 2], 0), (vec![2, 3, 4], 0), (vec![4, 5, 0], 0), (vec![5, 6, 0], 0)],
+            face_groups: vec![1, 3, 1, 4],
+            group_parents: vec![u32::MAX, 0, 0, 2, u32::MAX],
+            face_uvs: vec![],
+            normals: vec![],
+            edges: vec![],
+            ages: vec![],
+        };
+        let mut c = Crystal { geometry: vec![g], ..Crystal::default() };
+        let layers = [(None, vec![10, 11, 12, 13, 14], false, 0)];
+        let selections = select(&c, &layers, &[(10, None), (11, None)]);
+        let vertices = |s: &Selection| s.iter().map(|p| p.2).collect::<Vec<_>>();
+        assert_eq!(vertices(&selections[0]), [4, 5, 0, 2, 3, 1]);
+        assert_eq!(vertices(&selections[1]), [4, 5, 0, 1, 2]);
+        assert!(select_points(&c, &[(false, 0, 0)], false)[0].is_empty());
+        apply(&mut c, &selections, |p| scale(p, [2., 1., 1.]));
+        let x: Vec<_> = c.geometry[0].positions.iter().map(|p| p[0]).collect();
+        assert_eq!(x, [-2.5, -0.5, 1.5, 3.5, 5.5, 7.5, 6.]);
+    }
 
     #[test]
     fn translation_uses_independent_visual_indices_and_moves_shared_vertices_once() {
