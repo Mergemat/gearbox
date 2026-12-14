@@ -432,7 +432,6 @@ fn apply(g: &mut crate::crystal::Geometry, groups: &[usize], modifier: &Deformat
             face_groups.remove(i);
         }
     }
-    check_cleanup(&positions, &faces, &face_groups, groups);
     let mut remap: Vec<_> = (0..positions.len()).collect();
     for &group in groups {
         let mut points = Vec::new();
@@ -468,6 +467,7 @@ fn apply(g: &mut crate::crystal::Geometry, groups: &[usize], modifier: &Deformat
             *v = remap[*v as usize] as u32;
         }
     }
+    check_cleanup(&positions, &faces, &face_groups, groups);
     g.normals = faces.iter().map(|(face, _)| face_normal(&positions, face)).collect();
     g.positions = positions;
     g.faces = faces;
@@ -602,5 +602,47 @@ fn check_cleanup(positions: &[[f32; 3]], faces: &[(Vec<u32>, i32)], face_groups:
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crystal::Geometry;
+
+    fn strip(x: f32) -> Geometry {
+        let positions = vec![[x, 0., 0.], [x, 0.4, 0.], [0., 0.4, 1.], [0., 0., 1.]];
+        let face = vec![0, 1, 2, 3];
+        Geometry {
+            normals: vec![face_normal(&positions, &face)],
+            positions,
+            faces: vec![(face, 7)],
+            face_uvs: vec![vec![[0., 0.], [0., 1.], [1., 1.], [1., 0.]]],
+            face_groups: vec![0],
+            group_parents: vec![u32::MAX],
+            edges: Vec::new(),
+            ages: vec![(0, 0)],
+            archive_version: 37,
+        }
+    }
+
+    fn straight(x: f32, length: f32) -> Deformation {
+        let transform = [1., 0., 0., 0., 1., 0., 0., 0., 1., x, 0.2, 0.];
+        let mut guide = transform;
+        guide[11] = length;
+        Deformation { center: [x, 0.2, 0.5], half: [x, 0.2, 0.5], transform, guides: vec![guide] }
+    }
+
+    #[test]
+    fn repeated_seams_are_welded_before_edge_checks() {
+        let mut g = strip(0.0015);
+        let uvs = g.face_uvs[0].clone();
+        apply(&mut g, &[0], &straight(0.00075, 2.));
+        assert_eq!(g.faces.len(), 2);
+        assert_eq!(g.faces[0].0[2], g.faces[1].0[1]);
+        assert_eq!(g.faces[0].0[3], g.faces[1].0[0]);
+        assert_eq!(g.face_uvs, [uvs.clone(), uvs]);
+        assert_eq!(g.positions[g.faces[0].0[0] as usize][2], 0.);
+        assert_eq!(g.positions[g.faces[1].0[2] as usize][2], 2.);
     }
 }
