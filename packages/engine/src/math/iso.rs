@@ -53,11 +53,13 @@ impl Iso {
         self.rot.transpose_mul_vec(p - self.pos)
     }
 
+    #[inline]
     pub fn inverse(&self) -> Iso {
         let rot = self.rot.transpose();
         Iso::new(rot, rot * -self.pos)
     }
 
+    #[inline]
     pub fn inv_mul(&self, o: &Iso) -> Iso {
         let pos = self.rot.transpose_mul_vec(o.pos) + self.rot.transpose_mul_vec(-self.pos);
         Iso::new(self.rot.transpose_mul(&o.rot), pos)

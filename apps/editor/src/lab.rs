@@ -108,9 +108,8 @@ impl Editor {
         ticks: usize,
         placed: bool,
     ) -> Option<gearbox_search::tricks::Events> {
-        let origin = self.origin.as_ref()?;
         let start = if placed { self.doc.start.as_ref().map(|s| (s.tick, s.placement())) } else { None };
-        let at = crate::background::reach(origin, &self.doc.inputs, from, start.as_ref()).ok()?;
+        let at = self.savestate_at(from, start.as_ref()).ok()?;
         let mut n = at.fork();
         let mut line = gearbox_search::input::Timeline {
             actions: self.doc.inputs.actions.clone(),

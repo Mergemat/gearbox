@@ -58,6 +58,7 @@ impl Mat3 {
         Vec3::new(self.col(0).dot(v), self.col(1).dot(v), self.col(2).dot(v))
     }
 
+    #[inline]
     pub fn transpose_mul(&self, o: &Mat3) -> Mat3 {
         let (c0, c1, c2) = (o.col(0), o.col(1), o.col(2));
         let row = |r: usize| {

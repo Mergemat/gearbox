@@ -4,7 +4,7 @@ use crate::{
     dyna::Tick,
     race::{self, replay::InputState},
     session::{Controls, Session},
-    vehicle::{before, post, step, vis},
+    vehicle::{before, contacts::TriggerContact, post, step, vis},
 };
 
 pub const DT: f32 = 0.010000001;
@@ -16,12 +16,12 @@ impl Session {
         self.arena_begin(now);
         self.apply_controls(now, controls);
         self.before_dyna(now);
-        let frames = self.vehicle_substeps(now);
+        let triggers = self.vehicle_substeps(now);
         self.dyna_step(now);
         self.after_dyna();
         self.post(now);
         let crossed = self.respawns.is_some().then(|| self.crossing_waypoints().len());
-        self.race_contacts(now, &frames);
+        self.race_contacts(now, &triggers);
         if let Some(crossed) = crossed {
             self.remember_for_respawn(now, crossed);
         }
@@ -93,13 +93,15 @@ impl Session {
         }
     }
 
-    fn vehicle_substeps(&mut self, now: u32) -> Vec<step::CollisionFrame> {
+    fn vehicle_substeps(&mut self, now: u32) -> Vec<TriggerContact> {
         self.continuous();
         self.rebuild_entries();
         let contacts = self.config.ghosts.contacts(self.clock.race_ms as f32 * 0.001);
         let mut context = self.step_context(now);
         context.ghost_contacts = &contacts;
-        step::substeps(&mut context)
+        let mut triggers = Vec::new();
+        step::for_each_substep(&mut context, |mut frame| triggers.append(&mut frame.output.triggers));
+        triggers
     }
 
     fn dyna_step(&mut self, now: u32) {
@@ -183,34 +185,35 @@ impl Session {
     }
 
     fn rebuild_entries(&mut self) {
-        let (entries, ranges) = self.state.collision_world[self.config.manager]
-            .rebuild_entries(Geometry::new(&self.world, &self.state));
+        let mut entries = std::mem::take(&mut self.state.shape_entry);
+        entries.clear();
+        for &id in &self.state.collision_world[self.config.manager].discrete_items {
+            let geometry = Geometry::new(&self.world, &self.state);
+            if let Some((start, count)) = geometry.add_item_entries(id, &mut entries) {
+                let item = &mut self.state.dynamic_item[id.index()];
+                item.entry_start = start;
+                item.entry_count = count;
+            }
+        }
         self.state.collision_world[self.config.manager].shape_entries = 0..entries.len() as u32;
         self.state.shape_entry = entries;
-        for (index, start, count) in ranges {
-            let item = &mut self.state.dynamic_item[index as usize];
-            item.entry_start = start;
-            item.entry_count = count;
-        }
     }
 
-    fn race_contacts(&mut self, now: u32, frames: &[step::CollisionFrame]) {
+    fn race_contacts(&mut self, now: u32, triggers: &[TriggerContact]) {
         let geometry = Geometry::new(&self.world, &self.state);
         let mut raw = Vec::new();
-        for frame in frames {
-            for contact in &frame.output.triggers {
-                if geometry.entry(contact.contact.source_entry()).tag != crate::static_world::NO_CHILD_TAG {
-                    continue;
-                }
-                let Some(item) = contact.item.static_item() else {
-                    continue;
-                };
-                raw.push(race::trigger::Contact {
-                    item: item.0,
-                    vehicle: crate::ids::VehicleId::new(0),
-                    time: contact.time,
-                });
+        for contact in triggers {
+            if geometry.entry(contact.contact.source_entry()).tag != crate::static_world::NO_CHILD_TAG {
+                continue;
             }
+            let Some(item) = contact.item.static_item() else {
+                continue;
+            };
+            raw.push(race::trigger::Contact {
+                item: item.0,
+                vehicle: crate::ids::VehicleId::new(0),
+                time: contact.time,
+            });
         }
         let mut contacts = race::Contacts::default();
         contacts.begin();

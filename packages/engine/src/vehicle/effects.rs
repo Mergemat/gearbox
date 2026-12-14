@@ -92,6 +92,7 @@ impl Default for SurfaceContact {
 }
 
 impl Vehicle {
+    #[inline]
     pub fn find_surface_contact(&self, effect: u8, materials: &[u8], out: &mut SurfaceContact) -> bool {
         if effect == self.surface_contact_effect {
             let inverse = crate::Quat::new(self.quat.w, -self.quat.x, -self.quat.y, -self.quat.z);
@@ -107,6 +108,9 @@ impl Vehicle {
                 *out = SurfaceContact { normal: wheel.surface_normal, item: wheel.surface_item, wheel: true };
                 return true;
             }
+        }
+        if materials.is_empty() {
+            return false;
         }
         for wheel in &self.wheels {
             if wheel.on_material(materials) {

@@ -8,6 +8,7 @@ pub struct VehicleBody<'a> {
 }
 
 impl VehicleBody<'_> {
+    #[inline]
     pub fn state(&self) -> BodyState {
         self.dyna.state(self.handle).clone()
     }

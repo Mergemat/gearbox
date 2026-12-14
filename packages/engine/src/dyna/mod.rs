@@ -20,6 +20,9 @@ pub trait Collision {
     fn restore_placement(&mut self, item: DynamicItemId, pose: Iso);
     fn set_body(&mut self, item: DynamicItemId, handle: BodyHandle);
     fn is_water(&self, item: DynamicItemId) -> bool;
+    fn refresh_bodies(&mut self, handles: &Handles, bodies: &[Body]) {
+        self.cache(handles, bodies);
+    }
     fn cache(&mut self, handles: &Handles, bodies: &[Body]) -> Vec<CollisionRecord>;
     fn detect(&mut self, records: &[CollisionRecord], skip_flagged: bool, work: &mut SolverWork);
 }
@@ -77,14 +80,13 @@ impl Dyna {
         if !self.pending_wakes.is_empty() {
             todo!("pending wake list");
         }
-        let free = self
-            .bodies
-            .iter()
-            .filter(|b| b.model.is_externally_simulated() && b.owner_item.is_none())
-            .count();
+        let all_external =
+            self.bodies.iter().all(|b| b.model.is_externally_simulated() && b.owner_item.is_none());
         self.tick_ms = tick.ms;
-        let cache = collision.cache(&self.handles, &self.bodies);
-        if free != self.bodies.len() {
+        if all_external {
+            collision.refresh_bodies(&self.handles, &self.bodies);
+        } else {
+            let cache = collision.cache(&self.handles, &self.bodies);
             let now = (crate::math::cvtt64(tick.dt * 1000.0) as u32).wrapping_mul(self.step_count);
             solver::internal_step(self, now, &cache, collision);
         }

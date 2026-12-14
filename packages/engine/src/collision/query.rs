@@ -81,6 +81,7 @@ pub struct ItemView {
 }
 
 impl<'a> Geometry<'a> {
+    #[inline]
     pub fn item(self, id: ItemId) -> ItemView {
         match id {
             ItemId::Static(id) => {
@@ -108,6 +109,7 @@ impl<'a> Geometry<'a> {
         }
     }
 
+    #[inline]
     pub fn entry(self, id: EntryId) -> Surface {
         match id {
             EntryId::Surface(id) => {
@@ -130,6 +132,7 @@ impl<'a> Geometry<'a> {
         }
     }
 
+    #[inline]
     pub fn entry_item(self, id: EntryId) -> ItemView {
         self.item(self.entry(id).item.expect("entry without item"))
     }
@@ -137,7 +140,7 @@ impl<'a> Geometry<'a> {
     pub(crate) fn placed_entries(
         self,
         range: std::ops::Range<u32>,
-    ) -> impl Iterator<Item = (EntryId, &'a ShapeEntry)> {
+    ) -> impl ExactSizeIterator<Item = (EntryId, &'a ShapeEntry)> + Clone {
         let entries = &self.state.shape_entry;
         range.map(move |index| (EntryId::Discrete(ShapeEntryId(index)), &entries[index as usize]))
     }
@@ -269,7 +272,7 @@ impl CollisionWorld {
     fn contacts_from_entries<'a>(
         &self,
         geometry: Geometry<'_>,
-        entries: impl Iterator<Item = (EntryId, &'a ShapeEntry)>,
+        entries: impl ExactSizeIterator<Item = (EntryId, &'a ShapeEntry)> + Clone,
         filter: QueryFilter,
         capacity: usize,
     ) -> ContactList {
@@ -282,15 +285,21 @@ impl CollisionWorld {
     fn append_contacts_from_entries<'a>(
         &self,
         geometry: Geometry<'_>,
-        entries: impl Iterator<Item = (EntryId, &'a ShapeEntry)>,
+        entries: impl ExactSizeIterator<Item = (EntryId, &'a ShapeEntry)> + Clone,
         filter: QueryFilter,
         pool: &mut ContactList,
         out: &mut ContactList,
     ) {
+        if entries.len() == 0 {
+            return;
+        }
         let before = out.len();
-        let entries: Vec<_> = entries.collect();
-        let bounds = crate::tree::union(entries.iter().map(|(_, entry)| entry.bounds));
+        let bounds = crate::tree::union(entries.clone().map(|(_, entry)| entry.bounds));
         let mut candidates = self.query_box(geometry, bounds, filter);
+        if candidates.is_empty() && self.post_filter == 0 {
+            pool.clear();
+            return;
+        }
         crate::numeric::quicksort(&mut candidates.surfaces, |a, b| {
             super::item_compare(geometry, &geometry.entry(*a), &geometry.entry(*b))
         });

@@ -94,8 +94,14 @@ pub fn schedule(vehicle: &Vehicle, tuning: &Tuning, dyna: &Dyna, dt: f32) -> Sch
 }
 
 pub fn substeps(ctx: &mut StepCtx<'_>) -> Vec<CollisionFrame> {
+    let mut frames = Vec::new();
+    for_each_substep(ctx, |frame| frames.push(frame));
+    frames
+}
+
+pub(crate) fn for_each_substep(ctx: &mut StepCtx<'_>, mut emit: impl FnMut(CollisionFrame)) {
     if ControlFlags(ctx.vehicle.control_flags).phase() == ControlPhase::Forced {
-        return Vec::new();
+        return;
     }
     let mut flags = contacts::ContactFlags(ctx.vehicle.flags);
     flags.set(contacts::ContactFlags::HARD, false);
@@ -103,21 +109,20 @@ pub fn substeps(ctx: &mut StepCtx<'_>) -> Vec<CollisionFrame> {
     ctx.vehicle.flags = flags.0;
     if ctx.vehicle.zone_mode != 0 && ctx.vehicle.zone_mode != 3 {
         ctx.vehicle.previous_controls = ctx.vehicle.controls;
-        return Vec::new();
+        return;
     }
     if ctx.vehicle.body == u32::MAX || !ctx.dyna.is_dynamic_body(BodyHandle(ctx.vehicle.body)) {
-        return Vec::new();
+        return;
     }
     let plan = schedule(ctx.vehicle, ctx.assets.tuning, ctx.dyna, ctx.dt);
     let mut remaining = plan.remaining;
     let mut now = ctx.tick as i64 * NS_PER_MS;
-    let mut frames = Vec::with_capacity(plan.repeats as usize + 1);
     for _ in 0..plan.repeats {
         remaining -= plan.substep;
-        frames.push(substep(ctx, now, plan.substep, remaining));
+        emit(substep(ctx, now, plan.substep, remaining));
         now = now.wrapping_sub(plan.clock_step);
     }
-    frames.push(substep(ctx, now, remaining, 0.0));
+    emit(substep(ctx, now, remaining, 0.0));
     let flags = contacts::ContactFlags(ctx.vehicle.flags);
     if flags.contains(contacts::ContactFlags::OPPOSING)
         && flags.contains(contacts::ContactFlags::SOLVED)
@@ -129,7 +134,6 @@ pub fn substeps(ctx: &mut StepCtx<'_>) -> Vec<CollisionFrame> {
     {
         lock_vehicle(ctx);
     }
-    frames
 }
 
 fn lock_vehicle(ctx: &mut StepCtx<'_>) {
@@ -196,10 +200,15 @@ pub fn collision_step(ctx: &mut StepCtx<'_>, now: i64, dt: f32, clip: f32) -> Co
             .set_placement(vehicle_item, pose);
         let item = &ctx.state.dynamic_item[vehicle_item.index()];
         let mut pool = std::mem::take(&mut ctx.dyna.work.contact_pool);
+        let manager = &ctx.state.collision_world[ctx.manager];
         for (lists, layers) in [
             (Lists::SURFACES, crate::collision::layers::MASKS[item.layer as usize]),
             (Lists::DISCRETE, 1048576),
         ] {
+            if lists == Lists::DISCRETE && item.entry_count != 0 && manager.discrete_items == [vehicle_item] {
+                pool.clear();
+                continue;
+            }
             let filter = QueryFilter {
                 lists,
                 layers,
@@ -207,7 +216,7 @@ pub fn collision_step(ctx: &mut StepCtx<'_>, now: i64, dt: f32, clip: f32) -> Co
                 ignored: [Some(vehicle_item.into()), None],
                 ..Default::default()
             };
-            ctx.state.collision_world[ctx.manager].append_contacts_for_item(
+            manager.append_contacts_for_item(
                 Geometry::new(ctx.world, ctx.state),
                 vehicle_item,
                 filter,
@@ -241,8 +250,8 @@ fn with_forces<T>(
     call: impl FnOnce(&mut ForceCtx<'_>, &ImpactModel) -> T,
 ) -> T {
     let instance = ctx.vehicle.shape.and_then(ShapeId::compound).map(CompoundInstanceId::index);
-    let mut transforms =
-        instance.map_or_else(Vec::new, |index| ctx.state.compound_instance[index].transforms.clone());
+    let mut transforms = instance
+        .map_or_else(Vec::new, |index| std::mem::take(&mut ctx.state.compound_instance[index].transforms));
     let rays = ForceRays {
         geometry: Geometry::new(ctx.world, ctx.state),
         manager: &ctx.state.collision_world[ctx.manager],
@@ -270,7 +279,7 @@ fn with_forces<T>(
     };
     let result = call(&mut force, ctx.assets.impacts);
     if let Some(index) = instance {
-        ctx.state.compound_instance[index].transforms.copy_from_slice(&transforms);
+        ctx.state.compound_instance[index].transforms = transforms;
     }
     if let Some(output) = &mut ctx.events {
         output.extend(events.into_iter().map(Event::Force));

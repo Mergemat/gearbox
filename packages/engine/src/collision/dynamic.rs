@@ -19,17 +19,10 @@ impl CollisionWorld {
     pub fn rebuild_entries(&self, geometry: Geometry<'_>) -> (Vec<super::ShapeEntry>, Vec<(u32, u16, u16)>) {
         let mut out = Vec::new();
         let mut ranges = Vec::new();
-        let mut first = 0u16;
         for &id in &self.discrete_items {
-            let item = &geometry.state.dynamic_item[id.index()];
-            if item.layer == 0 {
-                continue;
+            if let Some((start, count)) = geometry.add_item_entries(id, &mut out) {
+                ranges.push((id.0, start, count));
             }
-            let entries = geometry.entries(item.shape, item.iso, Some(id.into()), u32::MAX as u64);
-            let count = entries.len() as u16;
-            ranges.push((id.0, first, count));
-            first = first.wrapping_add(count);
-            out.extend(entries);
         }
         (out, ranges)
     }
@@ -64,5 +57,21 @@ impl CollisionWorld {
         if !self.continuous_items.is_empty() {
             todo!("collision world kinematic objects");
         }
+    }
+}
+
+impl Geometry<'_> {
+    pub(crate) fn add_item_entries(
+        self,
+        id: crate::DynamicItemId,
+        out: &mut Vec<super::ShapeEntry>,
+    ) -> Option<(u16, u16)> {
+        let item = &self.state.dynamic_item[id.index()];
+        if item.layer == 0 {
+            return None;
+        }
+        let start = out.len();
+        self.add_entries(item.shape, item.iso, Some(id.into()), u32::MAX as u64, out);
+        Some((start as u16, (out.len() - start) as u16))
     }
 }

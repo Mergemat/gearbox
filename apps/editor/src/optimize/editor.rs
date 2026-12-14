@@ -45,6 +45,15 @@ pub struct Splice {
 const SEARCH_SETTLE: std::time::Duration = std::time::Duration::from_millis(60);
 
 impl Editor {
+    pub(crate) fn savestate_at(
+        &self,
+        tick: usize,
+        start: Option<&(usize, gearbox_search::pose::Placement)>,
+    ) -> anyhow::Result<Arc<gearbox_engine::Savestate>> {
+        let origin = self.origin.as_ref().ok_or_else(|| anyhow::anyhow!("nothing open"))?;
+        self.search.cache.reach(origin, &self.doc.inputs, tick, self.race_ms0, start)
+    }
+
     pub(crate) fn poll_search(&mut self) -> (bool, bool) {
         let (progressed, newest, running, best) = {
             let l = self.search.live.lock().unwrap();

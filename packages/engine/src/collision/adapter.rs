@@ -57,19 +57,21 @@ impl dyna::Collision for DynaCollision<'_> {
         self.state.dynamic_item[item.index()].layer == 7
     }
 
-    fn cache(&mut self, handles: &Handles, bodies: &[Body]) -> Vec<CollisionRecord> {
-        let manager = &self.state.collision_world[self.manager];
-        let order = manager.discrete_items.clone();
-        for &id in &order {
+    fn refresh_bodies(&mut self, handles: &Handles, _: &[Body]) {
+        for &id in &self.state.collision_world[self.manager].discrete_items {
             let item = &mut self.state.dynamic_item[id.index()];
             item.cached_body =
                 if item.body == NULL_INDEX { NULL_INDEX } else { handles.slot(BodyHandle(item.body)) };
         }
+    }
+
+    fn cache(&mut self, handles: &Handles, bodies: &[Body]) -> Vec<CollisionRecord> {
+        self.refresh_bodies(handles, bodies);
         let geometry = Geometry::new(self.world, self.state);
         let manager = &self.state.collision_world[self.manager];
         cache::create_dyna_cache(
             geometry,
-            &order,
+            &manager.discrete_items,
             manager.shape_entries.clone(),
             &super::layers::MASKS,
             &BodyStatuses(bodies),

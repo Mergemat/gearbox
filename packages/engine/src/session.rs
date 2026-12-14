@@ -174,6 +174,10 @@ impl Session {
         Savestate(self.clone())
     }
 
+    pub fn into_savestate(self) -> Savestate {
+        Savestate(self)
+    }
+
     pub fn restore(&mut self, saved: &Savestate) {
         self.clone_from(&saved.0);
     }

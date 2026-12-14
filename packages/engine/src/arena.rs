@@ -96,27 +96,26 @@ pub fn player_records(
     race: &crate::race::Race,
     vehicles: &[crate::vehicle::Vehicle],
 ) -> Vec<Option<crate::ids::VehicleId>> {
-    race.players
-        .iter()
-        .map(|racer| {
-            let handle = racer.controlled_entity();
-            if handle == crate::race::NO_ENTITY {
-                return None;
-            }
-            vehicles
-                .iter()
-                .position(|vehicle| vehicle.key == handle)
-                .map(|index| crate::ids::VehicleId::new(index as u32))
-        })
-        .collect()
+    race.players.iter().map(|racer| player_record(racer, vehicles)).collect()
+}
+
+fn player_record(
+    racer: &crate::race::Racer,
+    vehicles: &[crate::vehicle::Vehicle],
+) -> Option<crate::ids::VehicleId> {
+    let handle = racer.controlled_entity();
+    if handle == crate::race::NO_ENTITY {
+        return None;
+    }
+    vehicles.iter().position(|v| v.key == handle).map(|index| crate::ids::VehicleId::new(index as u32))
 }
 
 pub fn begin(race: &mut crate::race::Race, vehicles: &mut [crate::vehicle::Vehicle], options: ArenaOptions) {
     if options.contains(ArenaOptions::SCRIPTED_PLAYERS) {
         todo!("scripted players");
     }
-    let records = player_records(race, vehicles);
-    for (racer, vehicle) in race.players.iter_mut().zip(records) {
+    for racer in &mut race.players {
+        let vehicle = player_record(racer, vehicles);
         if racer.player.keyed != 0 {
             todo!("player vehicle keys");
         }
@@ -135,8 +134,8 @@ pub fn player_timed_events(racer: &crate::race::Racer, now: u32) {
 }
 
 pub fn players_vehicles(race: &mut crate::race::Race, vehicles: &mut [crate::vehicle::Vehicle], now: u32) {
-    let records = player_records(race, vehicles);
-    for (racer, vehicle) in race.players.iter_mut().zip(records) {
+    for racer in &mut race.players {
+        let vehicle = player_record(racer, vehicles);
         if vehicle.is_some() {
             player_timed_events(racer, now);
         }

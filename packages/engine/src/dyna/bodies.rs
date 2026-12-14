@@ -33,6 +33,7 @@ impl Default for Handles {
 }
 
 impl Handles {
+    #[inline]
     pub fn slot(&self, handle: BodyHandle) -> u32 {
         assert_eq!(self.next[handle.0 as usize], ACTIVE_HANDLE, "inactive body handle");
         self.slots[handle.0 as usize]
@@ -277,14 +278,17 @@ impl Dyna {
         }
     }
 
+    #[inline]
     pub fn body(&self, h: BodyHandle) -> &Body {
         &self.bodies[self.handles.slot(h) as usize]
     }
+    #[inline]
     pub fn body_mut(&mut self, h: BodyHandle) -> &mut Body {
         let slot = self.handles.slot(h);
         &mut self.bodies[slot as usize]
     }
 
+    #[inline]
     pub fn state(&self, h: BodyHandle) -> &BodyState {
         &self.body(h).state
     }

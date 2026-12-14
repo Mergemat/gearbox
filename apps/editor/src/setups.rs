@@ -132,7 +132,9 @@ impl Editor {
         if !self.document_open() {
             return;
         }
-        let Some(origin) = self.origin.clone() else { return self.error("setups", "nothing open") };
+        if self.origin.is_none() {
+            return self.error("setups", "nothing open");
+        }
         let Some((spot, from)) = self.setup_spot() else {
             return self.error("setups", "the run isn't simulated at the playhead yet");
         };
@@ -153,7 +155,7 @@ impl Editor {
         if self.doc.len < need {
             self.edit("setups: extend run", None, |d| d.set_len(need));
         }
-        let state = match crate::background::reach(&origin, &self.doc.inputs, at, None) {
+        let state = match self.savestate_at(at, None) {
             Ok(s) => s,
             Err(e) => return self.error("setups", format!("{e:#}")),
         };
@@ -187,7 +189,7 @@ impl Editor {
                 let began = Instant::now();
                 let r = catch_unwind(AssertUnwindSafe(|| {
                     gearbox_search::setups::sweep(
-                        &state,
+                        state.as_ref(),
                         &line,
                         line_at,
                         &sweep,

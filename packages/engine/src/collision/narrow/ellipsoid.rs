@@ -30,6 +30,8 @@ pub fn mesh(
 ) {
     let rel = b.iso.inv_mul(&a.iso);
     let bounds = Aabb::new(Vec3::ZERO, ellipsoid.radii).transform(&rel);
+    let mut hits = AabbQuery::new(mesh.nodes, bounds);
+    let Some(first) = hits.next() else { return };
     let inverse = rel.inverse();
     let radii = ellipsoid.radii;
     let inv = Vec3::new(1.0 / radii.x, 1.0 / radii.y, 1.0 / radii.z);
@@ -40,9 +42,11 @@ pub fn mesh(
     }
     let world = a.iso * Iso::diagonal(radii, Vec3::ZERO);
     let normals = a.iso * Iso::diagonal(inv, Vec3::ZERO);
-    for id in AabbQuery::new(mesh.nodes, bounds) {
+    for id in std::iter::once(first).chain(hits) {
         let tri = &mesh.cooked[id as usize];
-        let vertices = tri.verts.map(|i| local.transform_point(mesh.vertices[i as usize]));
+        let vertex = |i: u32| local.transform_point(mesh.vertices[i as usize]);
+        let [i, j, k] = tri.verts;
+        let vertices = [vertex(i), vertex(j), vertex(k)];
         let size = vertices.iter().flat_map(|v| v.to_array()).fold(1.0f32, |a, v| a.max(v.abs()));
         let edge = 1.0 + 0.01 + size * 1e-4;
         if (0..3)

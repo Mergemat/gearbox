@@ -44,6 +44,7 @@ impl<'a> Geometry<'a> {
         Self { world, state }
     }
 
+    #[inline]
     pub fn shape(self, r: ShapeId) -> Shape<'a> {
         match r {
             ShapeId::Sphere(id) => Shape::Sphere(&self.state.sphere_shape[id.index()]),
@@ -72,6 +73,7 @@ impl<'a> Geometry<'a> {
         }
     }
 
+    #[inline]
     pub fn local_box(self, shape: ShapeId) -> Aabb {
         match self.shape(shape) {
             Shape::Mesh(s) => {
@@ -95,6 +97,7 @@ impl<'a> Geometry<'a> {
         }
     }
 
+    #[inline]
     pub fn world_box(self, shape: ShapeId, iso: Iso) -> Aabb {
         match self.shape(shape) {
             Shape::Sphere(s) => Aabb::new(iso.pos, Vec3::new(s.radius, s.radius, s.radius)),
@@ -124,7 +127,7 @@ impl<'a> Geometry<'a> {
         out
     }
 
-    fn add_entries(
+    pub(crate) fn add_entries(
         self,
         shape: ShapeId,
         iso: Iso,
