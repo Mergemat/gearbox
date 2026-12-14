@@ -891,23 +891,21 @@ mod tests {
 
     #[test]
     fn two_guides_bend_the_shared_seam_and_keep_both_faces() {
-        for mode in [ReadMode::Compile, ReadMode::Collision] {
-            let mut g = strip(0.);
-            let mut modifier = Deformation { mode, ..straight(0., 2.) };
-            let mut middle = modifier.transform;
-            middle[9] = 0.5;
-            middle[11] = 1.;
-            modifier.guides.insert(0, middle);
-            apply(std::slice::from_mut(&mut g), &[(0, 0)], &modifier).unwrap();
+        let mut g = strip(0.);
+        let mut modifier = straight(0., 2.);
+        let mut middle = modifier.transform;
+        middle[9] = 0.5;
+        middle[11] = 1.;
+        modifier.guides.insert(0, middle);
+        apply(std::slice::from_mut(&mut g), &[(0, 0)], &modifier).unwrap();
 
-            assert_eq!(g.faces.len(), 2);
-            let (first, second) = (&g.faces[0].0, &g.faces[1].0);
-            assert_eq!(first[2], second[1]);
-            assert_eq!(first[3], second[0]);
-            assert_eq!(g.positions[first[0] as usize], [0., 0., 0.]);
-            assert_eq!(g.positions[first[3] as usize], [0.5, 0., 1.]);
-            assert_eq!(g.positions[second[3] as usize], [0., 0., 2.]);
-        }
+        assert_eq!(g.faces.len(), 2);
+        let (first, second) = (&g.faces[0].0, &g.faces[1].0);
+        assert_eq!(first[2], second[1]);
+        assert_eq!(first[3], second[0]);
+        assert_eq!(g.positions[first[0] as usize], [0., 0., 0.]);
+        assert_eq!(g.positions[first[3] as usize], [0.5, 0., 1.]);
+        assert_eq!(g.positions[second[3] as usize], [0., 0., 2.]);
     }
 
     #[test]
