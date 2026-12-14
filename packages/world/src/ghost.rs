@@ -1,14 +1,18 @@
 use anyhow::{Context, Result};
 use gearbox_engine::{
     Iso, Quat, Vec3,
-    ghost::{CloneConfig, Playback, Sample, Track, sin_cos},
+    ghost::{CloneConfig, Playback, PlaybackTarget, Sample, Track},
     vehicle::ghost::Contact,
 };
 use gearbox_gbx::{Map, record::CLASS_VEHICLE_VIS};
 use std::f32::consts::{FRAC_PI_2, PI};
 
 pub fn build(map: &Map) -> Result<Playback> {
-    let mut playback = Playback::default();
+    build_for(map, PlaybackTarget::Client)
+}
+
+pub(crate) fn build_for(map: &Map, target: PlaybackTarget) -> Result<Playback> {
+    let mut playback = Playback { target, ..Default::default() };
     if !map.clones_enabled || map.author_clones.is_empty() {
         return Ok(playback);
     }
@@ -22,14 +26,14 @@ pub fn build(map: &Map) -> Result<Playback> {
             let heading = motion.axis_heading as f32 * PI / 32767.0;
             let pitch = motion.axis_pitch as f32 * FRAC_PI_2 / 32767.0;
             let angle = motion.angle as f32 * PI / 65535.0;
-            let (sh, ch) = sin_cos(heading);
-            let (sp, cp) = sin_cos(pitch);
-            let (sa, ca) = sin_cos(angle);
+            let (sh, ch) = target.sample_sin_cos(heading);
+            let (sp, cp) = target.sample_sin_cos(pitch);
+            let (sa, ca) = target.sample_sin_cos(angle);
             let rotation = Quat::new(ca, sa * (ch * cp), sa * (sh * cp), sa * sp).to_mat3();
             let heading = motion.velocity_heading as f32 * PI / 127.0;
             let pitch = motion.velocity_pitch as f32 * FRAC_PI_2 / 127.0;
-            let (sh, ch) = sin_cos(heading);
-            let (sp, cp) = sin_cos(pitch);
+            let (sh, ch) = target.sample_sin_cos(heading);
+            let (sp, cp) = target.sample_sin_cos(pitch);
             let magnitude = if motion.speed == i16::MIN {
                 0.0
             } else {
@@ -76,15 +80,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn clones_decode_quantized_velocity() {
-        let mut entity = vehicle(0, 100, 0.0);
-        for sample in &mut entity.samples {
-            sample.raw[65..67].copy_from_slice(&2768i16.to_le_bytes());
-            sample.raw[67] = 55;
-            sample.raw[68] = 12;
-        }
-        let map = Map {
+    fn clone_map(entity: Entity) -> Map {
+        Map {
             clones_enabled: true,
             author_clones: vec![AuthorClone { offset_ms: -10, speed: 1.0 }],
             author_ghost: Some(Ghost {
@@ -99,7 +96,31 @@ mod tests {
                 ..Default::default()
             }),
             ..Default::default()
-        };
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn dedicated_clone_rotations_use_server_decoding_and_interpolation() {
+        let mut entity = vehicle(0, 100, 0.0);
+        entity.samples[1].raw[59..61].copy_from_slice(&13009u16.to_le_bytes());
+        let map = clone_map(entity);
+        let client = build(&map).unwrap();
+        let server = build_for(&map, PlaybackTarget::DedicatedServer).unwrap();
+        let rotation = |p: &Playback| p.contacts(0.03)[0].pose.rot.rows[2].y.to_bits();
+        assert_eq!(rotation(&client), 0x3ebb_231e);
+        assert_eq!(rotation(&server), 0x3ebb_2320);
+    }
+
+    #[test]
+    fn clones_decode_quantized_velocity() {
+        let mut entity = vehicle(0, 100, 0.0);
+        for sample in &mut entity.samples {
+            sample.raw[65..67].copy_from_slice(&2768i16.to_le_bytes());
+            sample.raw[67] = 55;
+            sample.raw[68] = 12;
+        }
+        let map = clone_map(entity);
         let playback = build(&map).unwrap();
         assert_eq!(playback.contacts(0.05)[0].velocity, Vec3::new(3.2876534, 15.404726, 2.3552055));
     }
