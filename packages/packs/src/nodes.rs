@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, ensure};
 
@@ -45,14 +45,7 @@ pub fn layout(buf: &[u8]) -> Result<Layout> {
     };
     ensure!(!head.body_compressed, "LZO-compressed body");
     let mut nodes = Vec::new();
-    let mut next = 0u32;
-    let advance = |n: &mut u32| {
-        *n += 1;
-        while head.refs.contains(n) {
-            *n += 1;
-        }
-    };
-    advance(&mut next);
+    let mut seen = HashSet::new();
     let main_chunked = buf.len() >= head.body_start + 4
         && is_class(
             u32::from_le_bytes(buf[head.body_start..head.body_start + 4].try_into().unwrap()) & !0xfff,
@@ -96,9 +89,9 @@ pub fn layout(buf: &[u8]) -> Result<Layout> {
         }
         if p + 8 <= buf.len() {
             let w = u32::from_le_bytes(buf[p..p + 4].try_into().unwrap());
-            if w == next && w < head.num_nodes {
+            if w != 0 && w < head.num_nodes {
                 let cid = u32::from_le_bytes(buf[p + 4..p + 8].try_into().unwrap());
-                if is_node_class(cid) {
+                if is_node_class(cid) && !head.refs.contains(&w) && seen.insert(w) {
                     let chunked = buf
                         .get(p + 8..p + 12)
                         .is_some_and(|b| is_class(u32::from_le_bytes(b.try_into().unwrap()) & !0xfff));
@@ -106,7 +99,6 @@ pub fn layout(buf: &[u8]) -> Result<Layout> {
                     if chunked {
                         stack.push(nodes.len() - 1);
                     }
-                    advance(&mut next);
                     p += 8;
                     continue;
                 }
@@ -121,6 +113,24 @@ pub fn layout(buf: &[u8]) -> Result<Layout> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_parent_can_have_a_higher_index_than_its_children() {
+        use gearbox_gbx::reader::FACADE;
+
+        let mut buf = b"GBX\x06\0BUUR".to_vec();
+        let header = [0x090bb000, 0, 4, 1, 0, 0, 4, 0, 2, 0];
+        let body = [
+            0x090bb000, 3, 0x0901d000, 0x0901d003, 1, 0x0400b000, 0x0400100a, FACADE, FACADE, 2, 0x0901d000,
+            3, 0x0901d000, FACADE,
+        ];
+        buf.extend(header.into_iter().chain(body).flat_map(u32::to_le_bytes));
+        let nodes = layout(&buf).unwrap().nodes;
+        assert_eq!(nodes.iter().map(|n| n.index).collect::<Vec<_>>(), [0, 3, 1]);
+        assert_eq!(nodes[0].end, Some(buf.len()));
+        assert_eq!(nodes[1].end, Some(buf.len() - 20));
+        assert_eq!(nodes[2].end, Some(buf.len() - 24));
+    }
 
     #[test]
     fn visual_index_buffer_ignores_a_chunk_id_in_vertex_data() {
