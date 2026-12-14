@@ -15,24 +15,22 @@ pub struct Geometry {
     pub(crate) ages: Vec<(u32, u32)>,
 }
 
+pub(crate) fn discard_marked<T>(items: &mut Vec<T>, removed: &[bool]) {
+    let mut mask = removed.iter();
+    items.retain(|_| !mask.next().unwrap());
+}
+
 impl Geometry {
     pub(crate) fn remove_faces(&mut self, removed: &[usize]) {
         let mut gone = vec![false; self.faces.len()];
         for &f in removed {
             gone[f] = true;
         }
-        fn keep<T>(items: &mut Vec<T>, gone: &[bool]) {
-            let mut i = 0;
-            items.retain(|_| {
-                i += 1;
-                !gone[i - 1]
-            });
-        }
-        keep(&mut self.faces, &gone);
-        keep(&mut self.face_uvs, &gone);
-        keep(&mut self.face_groups, &gone);
-        keep(&mut self.normals, &gone);
-        keep(&mut self.ages, &gone);
+        discard_marked(&mut self.faces, &gone);
+        discard_marked(&mut self.face_uvs, &gone);
+        discard_marked(&mut self.face_groups, &gone);
+        discard_marked(&mut self.normals, &gone);
+        discard_marked(&mut self.ages, &gone);
     }
 }
 
@@ -635,6 +633,14 @@ pub fn trigger(c: &Crystal) -> Result<Surface> {
     })
 }
 
+pub(crate) fn face_triangles(size: usize) -> Result<&'static [[usize; 3]]> {
+    match size {
+        3 => Ok(&[[0, 1, 2]]),
+        4 => Ok(&[[0, 1, 3], [1, 2, 3]]),
+        n => bail!("crystal polygon with {n} vertices needs compilation"),
+    }
+}
+
 pub fn collision(c: &Crystal) -> Result<Surface> {
     let mut vertices = Vec::<[f32; 3]>::new();
     let mut triangles = Vec::new();
@@ -658,12 +664,7 @@ pub fn collision(c: &Crystal) -> Result<Surface> {
         if ids[0] == 28 {
             continue;
         }
-        let tris: &[[usize; 3]] = match face.len() {
-            3 => &[[0, 1, 2]],
-            4 => &[[0, 1, 3], [1, 2, 3]],
-            n => bail!("crystal polygon with {n} vertices needs compilation"),
-        };
-        for tri in tris {
+        for tri in face_triangles(face.len())? {
             let mut indices = [0; 3];
             for (dst, &src) in indices.iter_mut().zip(tri) {
                 let p = g.positions[face[src] as usize];

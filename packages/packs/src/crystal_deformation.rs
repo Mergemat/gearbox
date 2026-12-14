@@ -1,4 +1,4 @@
-use crate::crystal::{Geometry, next_age};
+use crate::crystal::{Geometry, discard_marked, face_triangles, next_age};
 use crate::crystal_modifiers::Layer;
 use crate::reader_math::{angle_approx, matrix_to_quat_values, maxss, minss, quat_matrix};
 use anyhow::{Result, bail, ensure};
@@ -420,30 +420,24 @@ fn apply(geometry: &mut [Geometry], selected: &[(usize, usize)], modifier: &Defo
         }
     }
     let groups = &(0..selected.len()).collect::<Vec<_>>();
-    let mut discard =
-        |internal: Vec<bool>, faces: &mut Vec<(Vec<u32>, i32)>, face_groups: &mut Vec<usize>| {
-            for i in (0..faces.len()).rev() {
-                if internal[i] {
-                    faces.remove(i);
-                    face_uvs.remove(i);
-                    face_groups.remove(i);
-                }
-            }
-        };
     let internal = internal_faces(&positions, &faces, &face_groups, groups);
-    discard(internal, &mut faces, &mut face_groups);
+    discard_marked(&mut faces, &internal);
+    discard_marked(&mut face_uvs, &internal);
+    discard_marked(&mut face_groups, &internal);
     let mut remap: Vec<_> = (0..positions.len()).collect();
     for &group in groups {
-        let mut points = Vec::new();
-        for ((face, _), &fg) in faces.iter().zip(&face_groups).rev() {
-            if fg == group {
-                for &v in face {
-                    if !points.contains(&(v as usize)) {
-                        points.push(v as usize);
-                    }
-                }
-            }
-        }
+        // Keep first occurrence order because it determines which vertex survives welding.
+        let mut seen = std::collections::HashSet::new();
+        let mut points: Vec<_> = faces
+            .iter()
+            .zip(&face_groups)
+            .rev()
+            .filter(|(_, fg)| **fg == group)
+            .flat_map(|((face, _), _)| face.iter().copied())
+            .filter(|&v| seen.insert(v))
+            .map(|v| v as usize)
+            .take(3000)
+            .collect();
         if points.len() >= 3000 {
             continue;
         }
@@ -468,7 +462,9 @@ fn apply(geometry: &mut [Geometry], selected: &[(usize, usize)], modifier: &Defo
         }
     }
     let internal = tiled_caps(&positions, &faces, &face_groups, groups);
-    discard(internal, &mut faces, &mut face_groups);
+    discard_marked(&mut faces, &internal);
+    discard_marked(&mut face_uvs, &internal);
+    discard_marked(&mut face_groups, &internal);
     check_cleanup(&positions, &faces, &face_groups, groups)?;
     replace_faces(geometry, selected, &ids, positions, faces, face_uvs, face_groups);
     Ok(())
@@ -664,13 +660,42 @@ fn tiled_caps(
     internal
 }
 
+// Use the same diagonal as the collision mesh. A shared edge alone has no area.
+fn overlaps(positions: &[[f32; 3]], a: &[u32], b: &[u32], normal: [f32; 3]) -> Result<bool> {
+    let triangles = |face: &[u32], tri: &[usize; 3]| tri.map(|i| positions[face[i] as usize]);
+    let left = face_triangles(a.len())?;
+    let right = face_triangles(b.len())?;
+    Ok(left.iter().any(|i| {
+        right.iter().any(|j| {
+            let a = triangles(a, i);
+            let b = triangles(b, j);
+            !separated(a, b, normal) && !separated(b, a, normal)
+        })
+    }))
+}
+
+fn separated(a: [[f32; 3]; 3], b: [[f32; 3]; 3], normal: [f32; 3]) -> bool {
+    // The inward half-plane of each edge must contain part of the other triangle.
+    (0..3).any(|i| {
+        let origin = a[i];
+        let axis = cross(normal, difference(a[(i + 1) % 3], origin));
+        let project = |p| {
+            let d = difference(p, origin);
+            axis[0] * d[0] + axis[1] * d[1] + axis[2] * d[2]
+        };
+        let inside = project(a[(i + 2) % 3]).signum();
+        let tolerance = EPS * length(axis);
+        b.iter().all(|&p| inside * project(p) <= tolerance)
+    })
+}
+
 fn check_cleanup(
     positions: &[[f32; 3]],
     faces: &[(Vec<u32>, i32)],
     face_groups: &[usize],
     groups: &[usize],
 ) -> Result<()> {
-    for &group in groups {
+    'groups: for &group in groups {
         let part: Vec<_> =
             faces.iter().zip(face_groups).filter(|(_, g)| **g == group).map(|(f, _)| &f.0).collect();
         if part.len() < 500 {
@@ -687,29 +712,24 @@ fn check_cleanup(
                         continue;
                     }
                     let p = positions[b[0] as usize];
-                    if (((n[1] * p[1] + n[0] * p[0]) + n[2] * p[2]) - plane).abs() <= EPS {
+                    if (((n[1] * p[1] + n[0] * p[0]) + n[2] * p[2]) - plane).abs() <= EPS
+                        && overlaps(positions, a, b, n)?
+                    {
                         bail!("unsupported coplanar crystal deformation faces {i} and {j} in group {group}");
                     }
                 }
             }
         }
-        let mut points = Vec::new();
-        let mut edges = Vec::new();
+        let mut points = std::collections::BTreeSet::new();
+        let mut edges = std::collections::BTreeSet::new();
         for face in part {
-            for i in 0..face.len() {
-                let a = face[i];
-                let b = face[(i + 1) % face.len()];
-                if !points.contains(&a) {
-                    points.push(a);
-                }
-                let edge = if a < b { (a, b) } else { (b, a) };
-                if !edges.contains(&edge) {
-                    edges.push(edge);
-                }
+            for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)) {
+                points.insert(a);
+                edges.insert((a.min(b), a.max(b)));
             }
-        }
-        if points.len() >= 1000 {
-            continue;
+            if points.len() >= 1000 {
+                continue 'groups;
+            }
         }
         for v in points {
             let p = positions[v as usize];
@@ -868,6 +888,23 @@ mod tests {
         assert_eq!(g.positions, original.positions);
         assert_eq!(g.faces, original.faces);
         assert_eq!(g.ages, original.ages);
+    }
+
+    #[test]
+    fn coplanar_faces_need_positive_overlap() {
+        let positions = [
+            [0., 0., 0.],
+            [2., 0., 0.],
+            [0., 2., 0.],
+            [2., 2., 0.],
+            [2., 0.5, 0.],
+            [0.5, 2., 0.],
+            [0.5, 0.5, 0.],
+        ];
+        let check = |face| check_cleanup(&positions, &[(vec![0, 1, 2], 0), (face, 0)], &[0, 0], &[0]);
+        check(vec![1, 2, 3]).unwrap();
+        check(vec![4, 5, 3]).unwrap();
+        assert!(check(vec![1, 6, 3]).is_err());
     }
 
     #[test]
