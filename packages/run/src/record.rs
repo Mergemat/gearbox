@@ -148,8 +148,18 @@ impl Record {
         build.get(at..at + 10)
     }
 
+    fn options(&self) -> OpenOptions {
+        OpenOptions { t0: self.run.t0, seed: self.run.seed, car: None }
+    }
+
     pub fn open(&self, map: &Map, packs: &PackSet) -> Result<Session> {
-        gearbox_world::open(map, packs, OpenOptions { t0: self.run.t0, seed: self.run.seed, car: None })
+        gearbox_world::open(map, packs, self.options())
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub fn open_for_validation(&self, map: &Map, packs: &PackSet) -> Result<Session> {
+        gearbox_world::Prepared::new(map, packs)?
+            .open_with_clone_target(self.options(), gearbox_engine::ghost::PlaybackTarget::DedicatedServer)
     }
 
     pub fn drive(&self, map: &Map, packs: &PackSet) -> Result<Driven> {
