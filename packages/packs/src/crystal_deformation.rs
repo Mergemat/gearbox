@@ -375,7 +375,7 @@ fn apply(geometry: &mut [Geometry], selected: &[(usize, usize)], modifier: &Defo
     transform_frames(&mut frames, &guides, limit)?;
     let arc = arc_length(&frames);
     ensure!(arc.is_finite() && arc > 0., "invalid crystal deformation arc length {arc}");
-    // A guide shorter than half a tile compresses the source into one copy.
+    // A guide shorter than half a tile moves the source instead of replacing it with copies.
     let repeats = if width == 0.0 { 1 } else { (arc / width).round() as usize };
     let copies = repeats.max(1);
     ensure!(copies <= u32::MAX as usize / ids.len(), "crystal deformation vertex count exceeds u32 indices");
@@ -388,7 +388,7 @@ fn apply(geometry: &mut [Geometry], selected: &[(usize, usize)], modifier: &Defo
         }
     }
     let export_center: [f32; 3] = std::array::from_fn(|i| (hi[i] - lo[i]) * 0.5 + lo[i]);
-    // A compressed tile uses the first face corner on each nearly coincident plane.
+    // Moved vertices use the first face corner on each nearly coincident plane.
     if repeats == 0 {
         ids.clear();
         for faces in source_faces.chunk_by(|a, b| a.0 == b.0) {
@@ -408,7 +408,10 @@ fn apply(geometry: &mut [Geometry], selected: &[(usize, usize)], modifier: &Defo
         ids.iter().copied().enumerate().map(|(i, v)| (v, i as u32)).collect();
     let source: Vec<_> = ids.iter().map(at).collect();
     let mut repeated = Vec::with_capacity(source.len() * copies);
-    for copy in 0..copies {
+    if repeats == 0 {
+        repeated.extend_from_slice(&source);
+    }
+    for copy in 0..repeats {
         let step = direction.map(|v| width * v);
         let offset = step.map(|v| v * (copy as f32));
         let origin: [f32; 3] = std::array::from_fn(|i| export_center[i] + offset[i]);
@@ -422,6 +425,7 @@ fn apply(geometry: &mut [Geometry], selected: &[(usize, usize)], modifier: &Defo
     let mut faces = Vec::new();
     let mut face_uvs = Vec::new();
     let mut face_groups = Vec::new();
+    let mut sources = source_faces.repeat(copies);
     for copy in 0..copies {
         for &(part, f) in &source_faces {
             let index = selected[part].0;
@@ -442,6 +446,7 @@ fn apply(geometry: &mut [Geometry], selected: &[(usize, usize)], modifier: &Defo
     discard_marked(&mut faces, &internal);
     discard_marked(&mut face_uvs, &internal);
     discard_marked(&mut face_groups, &internal);
+    discard_marked(&mut sources, &internal);
     let mut remap: Vec<_> = (0..positions.len()).collect();
     for &group in groups {
         // Keep first occurrence order because it determines which vertex survives welding.
@@ -483,9 +488,55 @@ fn apply(geometry: &mut [Geometry], selected: &[(usize, usize)], modifier: &Defo
     discard_marked(&mut faces, &internal);
     discard_marked(&mut face_uvs, &internal);
     discard_marked(&mut face_groups, &internal);
+    discard_marked(&mut sources, &internal);
     check_cleanup(&positions, &faces, &face_groups, groups)?;
-    replace_faces(geometry, selected, &ids, positions, faces, face_uvs, face_groups);
+    if repeats == 0 {
+        move_faces(geometry, selected, &ids, &positions, &remap, &source_faces, faces, &sources);
+    } else {
+        replace_faces(geometry, selected, &ids, positions, faces, face_uvs, face_groups);
+    }
     Ok(())
+}
+
+// Faces keep their age. Unselected faces follow the vertices that they share.
+#[allow(clippy::too_many_arguments)]
+fn move_faces(
+    geometry: &mut [Geometry],
+    selected: &[(usize, usize)],
+    ids: &[(usize, u32)],
+    positions: &[[f32; 3]],
+    welded: &[usize],
+    source_faces: &[(usize, usize)],
+    faces: Vec<(Vec<u32>, i32)>,
+    sources: &[(usize, usize)],
+) {
+    let mut moved = std::collections::HashMap::new();
+    for ((&(index, v), &p), &to) in ids.iter().zip(positions).zip(welded) {
+        geometry[index].positions[v as usize] = p;
+        moved.insert((index, v), ids[to].1);
+    }
+    let mut removed: std::collections::HashSet<_> =
+        source_faces.iter().map(|&(part, f)| (selected[part].0, f)).collect();
+    for (index, g) in geometry.iter_mut().enumerate() {
+        for (f, (face, _)) in g.faces.iter_mut().enumerate() {
+            if !removed.contains(&(index, f)) {
+                for v in face {
+                    *v = *moved.get(&(index, *v)).unwrap_or(v);
+                }
+            }
+        }
+    }
+    for (&(part, f), (face, _)) in sources.iter().zip(faces) {
+        let index = selected[part].0;
+        let g = &mut geometry[index];
+        g.faces[f].0 = face.into_iter().map(|v| ids[v as usize].1).collect();
+        g.normals[f] = face_normal(&g.positions, &g.faces[f].0);
+        removed.remove(&(index, f));
+    }
+    for (index, g) in geometry.iter_mut().enumerate() {
+        let removed: Vec<_> = removed.iter().filter(|r| r.0 == index).map(|r| r.1).collect();
+        g.remove_faces(&removed);
+    }
 }
 
 fn replace_faces(
@@ -903,6 +954,29 @@ mod tests {
             face.iter().map(|&v| g.positions[v as usize][2]).collect::<Vec<_>>(),
             [0., 0., 0.49, 0.49]
         );
+    }
+
+    #[test]
+    fn short_guides_move_faces_without_creating_them_again() {
+        let mut g = strip(0.);
+        // An unselected face shares a side. One of its corners is welded with the strip.
+        g.positions.extend([[0., 0.3995, 1.], [0., 0.4, 2.], [0., 0., 2.]]);
+        for (face, group) in [(vec![1, 4, 3], 0), (vec![3, 4, 5, 6], 1)] {
+            g.normals.push(face_normal(&g.positions, &face));
+            g.face_uvs.push(vec![[0.; 2]; face.len()]);
+            g.ages.push((0, g.faces.len() as u32));
+            g.faces.push((face, 8));
+            g.face_groups.push(group);
+        }
+        g.group_parents.push(u32::MAX);
+        let ages = g.ages.clone();
+        apply(std::slice::from_mut(&mut g), &[(0, 0)], &straight(0., 0.49)).unwrap();
+        assert_eq!(g.ages, ages);
+        assert_eq!(g.face_groups, [0, 0, 1]);
+        let z = |f: usize| g.faces[f].0.iter().map(|&v| g.positions[v as usize][2]).collect::<Vec<_>>();
+        assert_eq!(z(0), [0., 0., 0.49, 0.49]);
+        assert_eq!(z(2), [0.49, 0.49, 2., 2.]);
+        assert_eq!(g.faces[0].0[2], g.faces[2].0[1]);
     }
 
     #[test]
