@@ -13,7 +13,6 @@ pub struct Geometry {
     pub(crate) group_parents: Vec<u32>,
     pub(crate) edges: Vec<[u32; 2]>,
     pub(crate) ages: Vec<(u32, u32)>,
-    pub(crate) archive_version: u32,
 }
 
 impl Geometry {
@@ -217,17 +216,7 @@ fn geometry(r: &mut Reader, materials: usize) -> Result<Geometry> {
     }
     let normals =
         faces.iter().map(|(face, _)| crate::crystal_deformation::face_normal(&positions, face)).collect();
-    Ok(Geometry {
-        positions,
-        faces,
-        face_uvs,
-        face_groups,
-        normals,
-        group_parents,
-        edges,
-        ages: Vec::new(),
-        archive_version: v,
-    })
+    Ok(Geometry { positions, faces, face_uvs, face_groups, normals, group_parents, edges, ages: Vec::new() })
 }
 
 struct LayerIds {

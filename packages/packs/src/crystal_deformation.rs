@@ -308,9 +308,6 @@ fn apply(g: &mut crate::crystal::Geometry, groups: &[usize], modifier: &Deformat
     if modifier.guides.len() != 1 {
         todo!("multi-guide or implicit crystal deformation");
     }
-    if g.archive_version != 37 {
-        todo!("legacy crystal deformation topology");
-    }
     if g.group_parents.iter().any(|&p| p != u32::MAX) {
         todo!("nested crystal deformation groups");
     }
@@ -424,14 +421,18 @@ fn apply(g: &mut crate::crystal::Geometry, groups: &[usize], modifier: &Deformat
             }
         }
     }
+    let mut discard =
+        |internal: Vec<bool>, faces: &mut Vec<(Vec<u32>, i32)>, face_groups: &mut Vec<usize>| {
+            for i in (0..faces.len()).rev() {
+                if internal[i] {
+                    faces.remove(i);
+                    face_uvs.remove(i);
+                    face_groups.remove(i);
+                }
+            }
+        };
     let internal = internal_faces(&positions, &faces, &face_groups, groups);
-    for i in (0..faces.len()).rev() {
-        if internal[i] {
-            faces.remove(i);
-            face_uvs.remove(i);
-            face_groups.remove(i);
-        }
-    }
+    discard(internal, &mut faces, &mut face_groups);
     let mut remap: Vec<_> = (0..positions.len()).collect();
     for &group in groups {
         let mut points = Vec::new();
@@ -467,6 +468,8 @@ fn apply(g: &mut crate::crystal::Geometry, groups: &[usize], modifier: &Deformat
             *v = remap[*v as usize] as u32;
         }
     }
+    let internal = tiled_caps(&positions, &faces, &face_groups, groups);
+    discard(internal, &mut faces, &mut face_groups);
     check_cleanup(&positions, &faces, &face_groups, groups);
     g.normals = faces.iter().map(|(face, _)| face_normal(&positions, face)).collect();
     g.positions = positions;
@@ -537,6 +540,74 @@ fn internal_faces(
                     internal[i] = true;
                     internal[j] = true;
                     break;
+                }
+            }
+        }
+    }
+    internal
+}
+
+fn sides(face: &[u32]) -> impl Iterator<Item = (u32, u32)> + '_ {
+    face.iter().copied().zip(face.iter().copied().cycle().skip(1))
+}
+
+fn tiled_caps(
+    positions: &[[f32; 3]],
+    faces: &[(Vec<u32>, i32)],
+    face_groups: &[usize],
+    groups: &[usize],
+) -> Vec<bool> {
+    let mut internal = vec![false; faces.len()];
+    for &group in groups {
+        let part: Vec<_> = (0..faces.len()).filter(|&i| face_groups[i] == group).collect();
+        if part.len() >= 500 {
+            continue;
+        }
+        let mut neighbors = std::collections::HashMap::<_, Vec<usize>>::new();
+        let normals: Vec<_> = part
+            .iter()
+            .enumerate()
+            .map(|(index, &i)| {
+                for edge in sides(&faces[i].0) {
+                    neighbors.entry(edge).or_default().push(index);
+                }
+                face_normal(positions, &faces[i].0)
+            })
+            .collect();
+        for (&i, &n) in part.iter().zip(&normals) {
+            if internal[i] || length(n) <= TINY {
+                continue;
+            }
+            let origin = positions[faces[i].0[0] as usize];
+            let mut boundary: Vec<_> = sides(&faces[i].0).collect();
+            let mut matched = vec![i];
+            while let Some(&(a, b)) = boundary.last() {
+                let Some(adjacent) = neighbors.get(&(b, a)) else { break };
+                let Some(j) = adjacent.iter().find_map(|&index| {
+                    let j = part[index];
+                    (!internal[j]
+                        && !matched.contains(&j)
+                        && (0..3).all(|k| near(n[k], -normals[index][k]))
+                        && faces[j].0.iter().all(|&v| {
+                            let d = difference(positions[v as usize], origin);
+                            (n[1] * d[1] + n[0] * d[0] + n[2] * d[2]).abs() <= EPS
+                        }))
+                    .then_some(j)
+                }) else {
+                    break;
+                };
+                matched.push(j);
+                for (v, w) in sides(&faces[j].0) {
+                    if let Some(at) = boundary.iter().position(|&edge| edge == (w, v)) {
+                        boundary.swap_remove(at);
+                    } else {
+                        boundary.push((v, w));
+                    }
+                }
+            }
+            if boundary.is_empty() {
+                for j in matched {
+                    internal[j] = true;
                 }
             }
         }
@@ -622,7 +693,6 @@ mod tests {
             group_parents: vec![u32::MAX],
             edges: Vec::new(),
             ages: vec![(0, 0)],
-            archive_version: 37,
         }
     }
 
@@ -644,5 +714,25 @@ mod tests {
         assert_eq!(g.face_uvs, [uvs.clone(), uvs]);
         assert_eq!(g.positions[g.faces[0].0[0] as usize][2], 0.);
         assert_eq!(g.positions[g.faces[1].0[2] as usize][2], 2.);
+    }
+
+    #[test]
+    fn only_complete_opposite_tilings_cancel() {
+        let mut positions = [[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.], [0.5, 0.5, 0.]];
+        let mut faces = [
+            (vec![0, 1, 2, 3], 3),
+            (vec![1, 0, 4], 1),
+            (vec![2, 1, 4], 1),
+            (vec![3, 2, 4], 1),
+            (vec![0, 3, 4], 1),
+        ];
+        assert_eq!(tiled_caps(&positions, &faces, &[0; 5], &[0]), [true; 5]);
+        assert_eq!(tiled_caps(&positions, &faces[..4], &[0; 4], &[0]), [false; 4]);
+        assert_eq!(tiled_caps(&positions, &faces, &[0, 0, 1, 0, 0], &[0, 1]), [false; 5]);
+        faces[0].0.reverse();
+        assert_eq!(tiled_caps(&positions, &faces, &[0; 5], &[0]), [false; 5]);
+        faces[0].0.reverse();
+        positions[4][2] = 0.1;
+        assert_eq!(tiled_caps(&positions, &faces, &[0; 5], &[0]), [false; 5]);
     }
 }
