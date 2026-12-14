@@ -92,10 +92,15 @@ impl<'a> Prepared<'a> {
     }
 
     pub fn open(&self, options: OpenOptions) -> Result<Session> {
-        self.open_with_clone_target(options, PlaybackTarget::Client)
+        self.open_with_clone_target(options, Some(PlaybackTarget::Client))
     }
 
-    pub fn open_with_clone_target(&self, options: OpenOptions, target: PlaybackTarget) -> Result<Session> {
+    /// Pass `None` to skip decoding author tracks for a run without clone interactions.
+    pub fn open_with_clone_target(
+        &self,
+        options: OpenOptions,
+        target: Option<PlaybackTarget>,
+    ) -> Result<Session> {
         let clock = Clock::new(options.t0).map_err(anyhow::Error::msg)?;
         let gameplay = self.layout.gameplay(self.map, clock.start, clock.now);
         let mut world = World { water: self.water.clone(), ..World::default() };

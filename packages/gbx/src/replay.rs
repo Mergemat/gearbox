@@ -62,6 +62,8 @@ impl Ghost {
 }
 
 impl Replay {
+    /// Parse the embedded map and apply this replay's challenge parameters,
+    /// including the author ghost used for clone interactions.
     pub fn embedded_map(&self) -> Result<crate::Map> {
         let mut map = crate::Map::parse(self.map_gbx.as_deref().context("replay has no embedded map")?)?;
         if let Some(bytes) = &self.map_parameters {

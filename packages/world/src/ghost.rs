@@ -8,10 +8,11 @@ use gearbox_gbx::{Map, record::CLASS_VEHICLE_VIS};
 use std::f32::consts::{FRAC_PI_2, PI};
 
 pub fn build(map: &Map) -> Result<Playback> {
-    build_for(map, PlaybackTarget::Client)
+    build_for(map, Some(PlaybackTarget::Client))
 }
 
-pub(crate) fn build_for(map: &Map, target: PlaybackTarget) -> Result<Playback> {
+pub(crate) fn build_for(map: &Map, target: Option<PlaybackTarget>) -> Result<Playback> {
+    let Some(target) = target else { return Ok(Playback::default()) };
     let mut playback = Playback { target, ..Default::default() };
     if !map.clones_enabled || map.author_clones.is_empty() {
         return Ok(playback);
@@ -99,6 +100,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn disabled_clones_skip_author_samples() {
+        let mut entity = vehicle(0, 100, 0.0);
+        entity.samples[0].raw.clear();
+        let map = clone_map(entity);
+        assert!(build(&map).is_err());
+        let playback = build_for(&map, None).unwrap();
+        assert!(playback.tracks.is_empty() && playback.clones.is_empty());
+    }
+
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]
     fn dedicated_clone_rotations_use_server_decoding_and_interpolation() {
@@ -106,7 +117,7 @@ mod tests {
         entity.samples[1].raw[59..61].copy_from_slice(&13009u16.to_le_bytes());
         let map = clone_map(entity);
         let client = build(&map).unwrap();
-        let server = build_for(&map, PlaybackTarget::DedicatedServer).unwrap();
+        let server = build_for(&map, Some(PlaybackTarget::DedicatedServer)).unwrap();
         let rotation = |p: &Playback| p.contacts(0.03)[0].pose.rot.rows[2].y.to_bits();
         assert_eq!(rotation(&client), 0x3ebb_231e);
         assert_eq!(rotation(&server), 0x3ebb_2320);

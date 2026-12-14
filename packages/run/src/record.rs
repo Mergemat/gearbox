@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use gearbox_engine::{Controls, Session, race::replay::InputState};
+use gearbox_engine::{Controls, Session, ghost::PlaybackTarget, race::replay::InputState};
 use gearbox_gbx::inputs::{DecodedInputs, EventKind};
 use gearbox_gbx::{Ghost, Map, Replay};
 use gearbox_packs::packs::PackSet;
@@ -148,18 +148,21 @@ impl Record {
         build.get(at..at + 10)
     }
 
-    fn options(&self) -> OpenOptions {
-        OpenOptions { t0: self.run.t0, seed: self.run.seed, car: None }
-    }
-
     pub fn open(&self, map: &Map, packs: &PackSet) -> Result<Session> {
-        gearbox_world::open(map, packs, self.options())
+        self.open_target(map, packs, PlaybackTarget::Client)
     }
 
+    /// Use the dedicated server's clone rotations with the host GNU math library.
+    /// Pass the replay's `embedded_map()` to include its author tracks.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     pub fn open_for_validation(&self, map: &Map, packs: &PackSet) -> Result<Session> {
-        gearbox_world::Prepared::new(map, packs)?
-            .open_with_clone_target(self.options(), gearbox_engine::ghost::PlaybackTarget::DedicatedServer)
+        self.open_target(map, packs, PlaybackTarget::DedicatedServer)
+    }
+
+    fn open_target(&self, map: &Map, packs: &PackSet, target: PlaybackTarget) -> Result<Session> {
+        let options = OpenOptions { t0: self.run.t0, seed: self.run.seed, car: None };
+        let target = self.uses_author_clones().then_some(target);
+        gearbox_world::Prepared::new(map, packs)?.open_with_clone_target(options, target)
     }
 
     pub fn drive(&self, map: &Map, packs: &PackSet) -> Result<Driven> {
@@ -206,6 +209,7 @@ impl Record {
 
     pub fn step(&self, session: &mut Session, tick: usize) -> bool {
         session.seed = self.run.seed;
+        // A caller can also supply a session opened independently of this record.
         if tick == 0 && !self.uses_author_clones() && !session.config.ghosts.clones.is_empty() {
             std::sync::Arc::make_mut(&mut session.config).ghosts = Default::default();
         }
