@@ -96,7 +96,9 @@ impl Record {
         let countdown = ((offset - i64::from(t0)) / 10) as usize;
         let mut respawns = Vec::new();
         let mut actions = vec![0; countdown + inputs.ticks.len()];
-        for event in inputs.events.iter().filter(|e| e.tick != 0) {
+        // The race reads no input before 0 ms, so a respawn recorded during the countdown does nothing.
+        let read = |tick: usize| tick != 0 && offset + 10 * tick as i64 >= 0;
+        for event in inputs.events.iter().filter(|e| read(e.tick)) {
             let (standing, bits) = match event.kind {
                 EventKind::Respawn => (false, 0x20),
                 EventKind::SecondaryRespawn => (true, 0x1000),
@@ -346,6 +348,37 @@ mod tests {
         assert!(!original.uses_author_clones());
         assert!(with_clones.uses_author_clones());
         assert!(Record::from_run(original.run).unwrap().uses_author_clones());
+    }
+
+    #[test]
+    fn respawns_count_from_the_race_start_by_their_recorded_time() {
+        // Presses respawn at tick 1 and standing respawn at tick 3.
+        let data = vec![8, 0, 0, 0, 48, 2, 0, 0, 128, 172, 35, 0, 0, 0, 224, 8, 0, 0, 0, 240, 1];
+        for (start, expected) in [
+            (-10, vec![(0, false), (20, true)]),
+            (-20, vec![(10, true)]),
+            (-30, vec![(0, true)]),
+            (-40, vec![]),
+            (-1530, vec![]),
+        ] {
+            let ghost = Ghost {
+                race_time_ms: Some(60),
+                inputs: vec![gearbox_gbx::inputs::PlayerInputs {
+                    version: 12,
+                    start_offset_ms: Some(start),
+                    ticks: 6,
+                    data: data.clone(),
+                }],
+                ..Default::default()
+            };
+            let Record { run, respawns, .. } = Record::from_ghost(&ghost).unwrap();
+            let time = |tick: usize| run.t0 + 10 * tick as i32;
+            let pressed: Vec<_> = respawns.iter().map(|r| (time(r.tick), r.standing)).collect();
+            assert_eq!(pressed, expected, "inputs from {start} ms");
+            let actions = run.actions.iter().enumerate().filter(|&(_, &a)| a != 0);
+            let actions: Vec<_> = actions.map(|(tick, &a)| (time(tick), a == 0x1000)).collect();
+            assert_eq!(actions, expected, "actions from {start} ms");
+        }
     }
 
     #[test]
