@@ -233,7 +233,7 @@ impl LayerIds {
             match node.class_id {
                 0x2e025000 => ids.block(ctx, node.start)?,
                 0x09003000 => {
-                    read_layers(ctx, node.start, &mut |_| Ok([0, 0]), &mut ids, false)?;
+                    read_layers(ctx, node.start, &mut |_| Ok([0, 0]), &mut ids, ReadMode::CollectIds)?;
                 }
                 _ => {}
             }
@@ -340,13 +340,29 @@ fn material(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadMode {
+    CollectIds,
+    Compile,
+    Collision,
+}
+
+pub(crate) fn read_for_collision(
+    ctx: &Ctx<'_>,
+    start: usize,
+    mut resolve: impl FnMut(&str) -> Result<[u8; 2]>,
+) -> Result<Crystal> {
+    let mut ids = LayerIds::collector(ctx, start)?;
+    read_layers(ctx, start, &mut resolve, &mut ids, ReadMode::Collision)
+}
+
 pub fn read(
     ctx: &Ctx<'_>,
     start: usize,
     mut resolve: impl FnMut(&str) -> Result<[u8; 2]>,
 ) -> Result<Crystal> {
     let mut ids = LayerIds::collector(ctx, start)?;
-    read_layers(ctx, start, &mut resolve, &mut ids, true)
+    read_layers(ctx, start, &mut resolve, &mut ids, ReadMode::Compile)
 }
 
 fn modifier_refs(r: &mut Reader, ids: &mut LayerIds) -> Result<Vec<(u32, Option<String>)>> {
@@ -359,7 +375,7 @@ fn read_layers(
     start: usize,
     resolve: &mut impl FnMut(&str) -> Result<[u8; 2]>,
     ids: &mut LayerIds,
-    compile: bool,
+    mode: ReadMode,
 ) -> Result<Crystal> {
     let mut layers = Vec::<(Option<String>, Vec<u32>, bool, usize)>::new();
     let mut visual_layers = Vec::new();
@@ -388,7 +404,7 @@ fn read_layers(
                     r.bool32()?;
                     let layer_id = ids.read(&mut r)?;
                     r.string()?;
-                    let enabled = (if v >= 1 { r.bool32()? } else { true }) && compile;
+                    let enabled = (if v >= 1 { r.bool32()? } else { true }) && mode != ReadMode::CollectIds;
                     match kind {
                         13 => {
                             let voxels = crate::crystal_voxels::Voxels::read(&mut r)?;
@@ -456,17 +472,23 @@ fn read_layers(
                                 if !ids.complete && (!out.geometry.is_empty() || !out.triggers.is_empty()) {
                                     todo!("crystal modifier with an enclosing/parameter id table");
                                 }
-                                let selections = crate::crystal_modifiers::select(&out, &layers, &refs);
                                 if individually {
                                     todo!("individual-group crystal scale");
                                 }
-                                crate::crystal_modifiers::apply(&mut out, &selections, |positions| {
-                                    if kind == 4 {
+                                if kind == 4 {
+                                    let selections = crate::crystal_modifiers::select(&out, &layers, &refs);
+                                    crate::crystal_modifiers::apply(&mut out, &selections, |positions| {
                                         crate::crystal_modifiers::scale(positions, value);
-                                    } else {
-                                        crate::crystal_modifiers::translate(positions, value);
-                                    }
-                                });
+                                    });
+                                } else {
+                                    crate::crystal_modifiers::translate_layers(
+                                        &mut out,
+                                        &layers,
+                                        &visual_layers,
+                                        &refs,
+                                        value,
+                                    );
+                                }
                             }
                         }
                         3 => {
@@ -493,7 +515,7 @@ fn read_layers(
                         }
                         12 => {
                             let refs = modifier_refs(&mut r, ids)?;
-                            let modifier = crate::crystal_deformation::read(&mut r)?;
+                            let modifier = crate::crystal_deformation::read(&mut r, mode)?;
                             if enabled {
                                 ensure!(
                                     ids.complete,
@@ -554,13 +576,8 @@ fn read_layers(
                         }
                         9 => {
                             let refs = modifier_refs(&mut r, ids)?;
-                            let version = r.u32()?;
-                            ensure!(version == 1, "crystal chaos version {version}");
-                            let from = r.f32()?;
-                            let seed = r.u32()?;
-                            let to = r.f32()?;
+                            let chaos = crate::crystal_modifiers::Chaos::read(&mut r)?;
                             if enabled {
-                                let chaos = crate::crystal_modifiers::Chaos { from, to, seed };
                                 crate::crystal_modifiers::chaos(&mut out, &layers, &refs, &chaos);
                             }
                         }
@@ -625,12 +642,7 @@ fn read_layers(
 }
 
 pub fn trigger(c: &Crystal) -> Result<Surface> {
-    collision(&Crystal {
-        materials: c.materials.clone(),
-        geometry: c.triggers.clone(),
-        triggers: Vec::new(),
-        visual_geometry: Vec::new(),
-    })
+    surface(&c.materials, &c.triggers)
 }
 
 pub(crate) fn face_triangles(size: usize) -> Result<&'static [[usize; 3]]> {
@@ -642,11 +654,16 @@ pub(crate) fn face_triangles(size: usize) -> Result<&'static [[usize; 3]]> {
 }
 
 pub fn collision(c: &Crystal) -> Result<Surface> {
+    // The server builds no collision for a crystal without materials. If it has
+    // any, faces without one still collide, as material 0.
+    surface(&c.materials, if c.materials.is_empty() { &[] } else { &c.geometry })
+}
+
+fn surface(materials: &[[u8; 2]], geometry: &[Geometry]) -> Result<Surface> {
     let mut vertices = Vec::<[f32; 3]>::new();
     let mut triangles = Vec::new();
     let mut material_slots = Vec::new();
-    let mut order: Vec<_> = c
-        .geometry
+    let mut order: Vec<_> = geometry
         .iter()
         .flat_map(|g| g.faces.iter().zip(&g.ages).map(move |(face, age)| (*age, g, face)))
         .collect();
@@ -655,7 +672,7 @@ pub fn collision(c: &Crystal) -> Result<Surface> {
         let ids = if *material < 0 {
             [0, 0]
         } else {
-            *c.materials.get(*material as usize).context("crystal face material")?
+            *materials.get(*material as usize).context("crystal face material")?
         };
         let slot = material_slots.iter().position(|m| m == material).unwrap_or_else(|| {
             material_slots.push(*material);
@@ -708,7 +725,7 @@ pub fn collision(c: &Crystal) -> Result<Surface> {
         material_ids: material_slots
             .iter()
             .map(|&slot| {
-                let ids = if slot < 0 { [0, 0] } else { c.materials[slot as usize] };
+                let ids = if slot < 0 { [0, 0] } else { materials[slot as usize] };
                 u16::from_le_bytes(ids)
             })
             .collect(),
@@ -742,6 +759,28 @@ mod tests {
         assert_eq!(reader.pos(), bytes.len());
         assert_eq!(g.faces, [(vec![0, 1, 2], 1), (vec![0, 1, 2], -1)]);
         assert_eq!(g.face_groups, [0, 0]);
+    }
+
+    #[test]
+    fn crystal_without_materials_has_no_collision() {
+        let g = Geometry {
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 0., 1.]],
+            faces: vec![(vec![0, 1, 2], -1)],
+            face_uvs: vec![vec![[0.; 2]; 3]],
+            face_groups: vec![0],
+            group_parents: vec![0],
+            edges: vec![[0, 1], [1, 2], [0, 2]],
+            normals: vec![[0., 1., 0.]],
+            ages: vec![(0, 0)],
+        };
+        let c = Crystal { geometry: vec![g.clone()], triggers: vec![g], ..Default::default() };
+        assert!(collision(&c).unwrap().surf.is_none());
+        assert!(trigger(&c).unwrap().surf.is_some());
+
+        // One material is enough, even if no face uses it.
+        let surface = collision(&Crystal { materials: vec![[9, 0]], ..c }).unwrap();
+        assert!(surface.surf.is_some());
+        assert_eq!(surface.material_ids, [0]);
     }
 
     type Run = dyn Fn(&mut Crystal, &mut Vec<Layer>, &[(u32, Option<String>)], &[&str]);
@@ -859,5 +898,34 @@ mod tests {
         matches_recorded("subdivide", &|c, layers, refs, _| {
             crate::crystal_subdivision::subdivide(c, layers, refs);
         });
+    }
+
+    #[test]
+    fn translation_uses_independent_visual_indices_and_moves_shared_vertices_once() {
+        use crate::crystal_modifiers::translate_layers;
+
+        let g = Geometry {
+            positions: vec![[0., 0., 16.]; 4],
+            faces: vec![(vec![0, 1, 2], 0), (vec![2, 1, 3], 0)],
+            face_groups: vec![0, 1],
+            group_parents: vec![u32::MAX, 0],
+            face_uvs: vec![],
+            normals: vec![],
+            edges: vec![],
+            ages: vec![],
+        };
+        let mut c =
+            Crystal { geometry: vec![g.clone()], visual_geometry: vec![g.clone(), g], ..Crystal::default() };
+        let layers = [(None, vec![1, 2], false, 0)];
+        let visual = [(None, vec![0], false, 0), (None, vec![1, 2], false, 1)];
+        translate_layers(&mut c, &layers, &visual, &[(1, None), (2, None)], [0., 0., -32.]);
+        assert_eq!(c.visual_geometry[0].positions, [[0., 0., 16.]; 4]);
+        assert_eq!(c.geometry[0].positions, [[0., 0., -16.]; 4]);
+        assert_eq!(c.visual_geometry[1].positions, c.geometry[0].positions);
+
+        // Selecting just the parent must also move the child-only vertex.
+        translate_layers(&mut c, &layers, &visual, &[(1, None)], [0., 0., 32.]);
+        assert_eq!(c.geometry[0].positions, [[0., 0., 16.]; 4]);
+        assert_eq!(c.visual_geometry[1].positions, c.geometry[0].positions);
     }
 }

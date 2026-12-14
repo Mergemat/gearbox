@@ -199,7 +199,7 @@ impl Crawler<'_> {
                     }
                 })
             } else if let Some(start) = mobil.crystal.filter(|_| !item.compiled) {
-                let crystal = crate::crystal::read(&ctx, start, |p| self.crystal_material(p))?;
+                let crystal = crate::crystal::read_for_collision(&ctx, start, |p| self.crystal_material(p))?;
                 if !crystal.triggers.is_empty() {
                     let s = crate::crystal::trigger(&crystal)?;
                     trigger =
