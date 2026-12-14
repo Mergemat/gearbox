@@ -554,13 +554,8 @@ fn read_layers(
                         }
                         9 => {
                             let refs = modifier_refs(&mut r, ids)?;
-                            let version = r.u32()?;
-                            ensure!(version == 1, "crystal chaos version {version}");
-                            let from = r.f32()?;
-                            let seed = r.u32()?;
-                            let to = r.f32()?;
+                            let chaos = crate::crystal_modifiers::Chaos::read(&mut r)?;
                             if enabled {
-                                let chaos = crate::crystal_modifiers::Chaos { from, to, seed };
                                 crate::crystal_modifiers::chaos(&mut out, &layers, &refs, &chaos);
                             }
                         }

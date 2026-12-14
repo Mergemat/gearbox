@@ -172,6 +172,18 @@ pub(crate) struct Chaos {
     pub seed: u32,
 }
 
+impl Chaos {
+    // The archive stores the upper distance first.
+    pub fn read(r: &mut gearbox_gbx::reader::Reader) -> anyhow::Result<Self> {
+        let version = r.u32()?;
+        anyhow::ensure!(version == 1, "crystal chaos version {version}");
+        let to = r.f32()?;
+        let seed = r.u32()?;
+        let from = r.f32()?;
+        Ok(Self { from, to, seed })
+    }
+}
+
 struct Lcg(u32);
 
 impl Lcg {
@@ -354,5 +366,26 @@ pub(crate) fn apply(c: &mut Crystal, selections: &[Selection], transform: impl F
                 c.geometry[g].positions[p] = position;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chaos_archive_stores_the_upper_distance_before_the_seed() {
+        // The layer of a custom block on TMX map 23289, traced in the dedicated server.
+        let mut bytes = 1u32.to_le_bytes().to_vec();
+        bytes.extend(0.2f32.to_le_bytes());
+        bytes.extend(3041934647u32.to_le_bytes());
+        bytes.extend((-0.05f32).to_le_bytes());
+        let mut r = gearbox_gbx::reader::Reader::new(&bytes);
+        let chaos = Chaos::read(&mut r).unwrap();
+        assert_eq!(r.pos(), bytes.len());
+        assert_eq!((chaos.from, chaos.to, chaos.seed), (-0.05, 0.2, 3041934647));
+        // The server's first draw for this layer.
+        let drawn = Lcg(chaos.seed).between(chaos.from, chaos.to);
+        assert_eq!(drawn.to_bits(), 0x3e37_84a2);
     }
 }
