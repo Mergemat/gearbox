@@ -228,3 +228,12 @@ fn skinned_turnstiles_follow_dedicated_traces() {
         assert_eq!(states.next(), None);
     }
 }
+
+#[test]
+#[ignore = "requires GBX_TEST_DATA/135897.Replay.Gbx and local game packs"]
+fn rope_bridge_survives_overlapping_deformation_groups() {
+    let replay = Replay::parse(&std::fs::read(data().join("135897.Replay.Gbx")).unwrap()).unwrap();
+    let record = Record::from_replay(&replay).unwrap();
+    let driven = record.drive(&replay.embedded_map().unwrap(), &packs()).unwrap();
+    assert!(driven.finish_ms.is_some(), "{driven:?}");
+}

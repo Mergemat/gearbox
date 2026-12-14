@@ -258,6 +258,7 @@ fn apply_frames(frames: &[Frame], points: &[LocalPoint]) -> Vec<[f32; 3]> {
         .collect()
 }
 
+#[derive(Clone)]
 pub(crate) struct Deformation {
     mode: ReadMode,
     center: [f32; 3],
@@ -294,7 +295,6 @@ pub(crate) fn apply_layers(
     for (group, id) in refs {
         if let Some((_, groups, _, index)) = layers.iter().find(|l| &l.0 == id && l.2 == trigger)
             && let Some(group) = groups.iter().position(|g| g == group)
-            && (modifier.mode == ReadMode::Collision || !selected.contains(&(*index, group)))
         {
             selected.push((*index, group));
         }
@@ -302,11 +302,21 @@ pub(crate) fn apply_layers(
     if modifier.mode == ReadMode::Collision {
         return apply(geometry, &selected, modifier);
     }
+    apply_compiled(geometry, selected, modifier)
+}
+
+fn apply_compiled(
+    geometry: &mut [Geometry],
+    mut selected: Vec<(usize, usize)>,
+    modifier: &Deformation,
+) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    selected.retain(|&group| seen.insert(group));
     let mut cursor = 0;
     while cursor < selected.len() {
         let (index, parent) = selected[cursor];
         for (group, &p) in geometry[index].group_parents.iter().enumerate() {
-            if p as usize == parent && !selected.contains(&(index, group)) {
+            if p as usize == parent && seen.insert((index, group)) {
                 selected.push((index, group));
             }
         }
@@ -491,7 +501,15 @@ fn apply(geometry: &mut [Geometry], selected: &[(usize, usize)], modifier: &Defo
     discard_marked(&mut originals, &internal);
     discard_marked(&mut face_groups, &internal);
     discard_marked(&mut paired, &internal);
-    check_cleanup(&positions, &faces, &face_groups, groups, &paired)?;
+    if let Err(error) = check_cleanup(&positions, &faces, &face_groups, groups, &paired) {
+        if modifier.mode != ReadMode::Collision {
+            return Err(error);
+        }
+        // Overlapping references can leave seams that need edge insertion. The source is
+        // still untouched, so try the compiler's unique groups with the same cleanup checks.
+        let compiled = Deformation { mode: ReadMode::Compile, ..modifier.clone() };
+        return apply_compiled(geometry, selected.to_vec(), &compiled);
+    }
     if repeats > 0 {
         let uvs = originals.iter().map(|&(i, f)| geometry[i].face_uvs[f].clone()).collect();
         replace_faces(geometry, selected, &ids, positions, faces, uvs, face_groups);
