@@ -1,6 +1,7 @@
 use crate::crystal::{Geometry, next_age};
 use crate::crystal_modifiers::Layer;
 use crate::reader_math::{angle_approx, matrix_to_quat_values, maxss, minss, quat_matrix};
+use anyhow::{Result, bail, ensure};
 
 #[derive(Clone, Copy, Debug)]
 struct Frame {
@@ -34,16 +35,14 @@ fn normalize(mut p: [f32; 3], y_first: bool) -> [f32; 3] {
     }
     p
 }
-fn basis(forward: [f32; 3], up: [f32; 3]) -> [f32; 9] {
+fn basis(forward: [f32; 3], up: [f32; 3]) -> Result<[f32; 9]> {
     let right = cross(up, forward);
     let n = right[1] * right[1] + right[0] * right[0] + right[2] * right[2];
-    if !(n > TINY && n < f32::MAX) {
-        todo!("degenerate crystal deformation frame");
-    }
+    ensure!(n > TINY && n < f32::MAX, "degenerate crystal deformation frame");
     let right = normalize(right, true);
     let forward = normalize(forward, false);
     let up = cross(forward, right);
-    [right[0], up[0], forward[0], right[1], up[1], forward[1], right[2], up[2], forward[2]]
+    Ok([right[0], up[0], forward[0], right[1], up[1], forward[1], right[2], up[2], forward[2]])
 }
 fn column(r: [f32; 9], i: usize) -> [f32; 3] {
     [r[i], r[3 + i], r[6 + i]]
@@ -70,7 +69,7 @@ fn tangent(angle: f32) -> f32 {
     }
     if angle < 0.0 { -x } else { x }
 }
-fn handles(a: Frame, b: Frame, limit: f32) -> ([f32; 3], [f32; 3]) {
+fn handles(a: Frame, b: Frame, limit: f32) -> Result<([f32; 3], [f32; 3])> {
     let f0 = column(a.rotation, 2);
     let f1 = column(b.rotation, 2);
     let axis = cross(f1, f0);
@@ -90,9 +89,10 @@ fn handles(a: Frame, b: Frame, limit: f32) -> ([f32; 3], [f32; 3]) {
         } else {
             (v[2] * u[1] - v[1] * u[2], d[1] * v[2] - d[2] * v[1], d[2] * u[1] - d[1] * u[2])
         };
-        if !(det.abs() * 100000.0 > n0.abs() && det.abs() * 100000.0 > n1.abs()) {
-            todo!("singular crystal deformation handles");
-        }
+        ensure!(
+            det.abs() * 100000.0 > n0.abs() && det.abs() * 100000.0 > n1.abs(),
+            "singular crystal deformation handles"
+        );
         let inv = 1.0 / det;
         let h0 = minss((inv * n0).abs(), limit);
         let h1 = minss((inv * n1).abs(), limit);
@@ -102,12 +102,12 @@ fn handles(a: Frame, b: Frame, limit: f32) -> ([f32; 3], [f32; 3]) {
         let factor = tangent(angle_approx(c_len, dot) * 0.25) * 1.3333334;
         ((factor * h1).abs(), (factor * h0).abs())
     };
-    (std::array::from_fn(|i| a.position[i] + f0[i] * h0), std::array::from_fn(|i| b.position[i] - f1[i] * h1))
+    Ok((
+        std::array::from_fn(|i| a.position[i] + f0[i] * h0),
+        std::array::from_fn(|i| b.position[i] - f1[i] * h1),
+    ))
 }
-fn transform_frames(frames: &mut [Frame], guides: &[Frame], limit: f32) {
-    if guides.is_empty() {
-        return;
-    }
+fn transform_frames(frames: &mut [Frame], guides: &[Frame], limit: f32) -> Result<()> {
     let first = frames[0];
     let mut path = vec![Frame { rotation: quat_matrix(matrix_to_quat_values(first.rotation)), ..first }];
     path.extend_from_slice(guides);
@@ -116,6 +116,7 @@ fn transform_frames(frames: &mut [Frame], guides: &[Frame], limit: f32) {
         distances.push(distances.last().unwrap() + length(difference(pair[1].position, pair[0].position)));
     }
     let total = *distances.last().unwrap();
+    ensure!(total.is_finite() && total > 0., "invalid crystal deformation guide length {total}");
     let distances: Vec<_> = distances.iter().map(|v| v / total).collect();
     for f in frames {
         let (segment, t) = if f.parameter <= 0.0 {
@@ -127,7 +128,7 @@ fn transform_frames(frames: &mut [Frame], guides: &[Frame], limit: f32) {
             (i, (f.parameter - distances[i - 1]) / (distances[i] - distances[i - 1]))
         };
         let (a, b) = (path[segment - 1], path[segment]);
-        let (h0, h1) = handles(a, b, limit);
+        let (h0, h1) = handles(a, b, limit)?;
         let s = 1.0 - t;
         f.position = if t.abs() < EPS {
             a.position
@@ -155,8 +156,9 @@ fn transform_frames(frames: &mut [Frame], guides: &[Frame], limit: f32) {
         let up0 = column(a.rotation, 1);
         let up1 = column(b.rotation, 1);
         let up = normalize(std::array::from_fn(|i| (up1[i] - up0[i]) * t + up0[i]), true);
-        f.rotation = basis(tangent, up);
+        f.rotation = basis(tangent, up)?;
     }
+    Ok(())
 }
 
 fn bounds(positions: &[[f32; 3]]) -> ([f32; 3], [f32; 3]) {
@@ -181,7 +183,7 @@ fn source_frames(
     anchor: [f32; 3],
     direction: [f32; 3],
     width: f32,
-) -> (Vec<Frame>, Vec<LocalPoint>, f32) {
+) -> Result<(Vec<Frame>, Vec<LocalPoint>, f32)> {
     let (mut center, mut half) = bounds(positions);
     for i in 0..3 {
         if half[i] == 0.0 && direction[i] != 0.0 {
@@ -198,14 +200,16 @@ fn source_frames(
     let delta = std::array::from_fn::<_, 3, _>(|i| if i == axis { end[i] - start[i] } else { 0.0 });
     let origin = std::array::from_fn::<_, 3, _>(|i| if i == axis { start[i] } else { anchor[i] });
     let len = (delta[2] * delta[2] + delta[0] * delta[0]).sqrt();
+    ensure!(len.is_finite() && len > 0., "invalid crystal deformation source length {len}");
     let inv = 1.0 / (len * len);
     let coefficients = [inv * delta[0], inv * delta[2]];
-    let rotation = basis(direction, [0.0, 1.0, 0.0]);
+    let rotation = basis(direction, [0.0, 1.0, 0.0])?;
     let transpose = std::array::from_fn(|i| rotation[(i % 3) * 3 + i / 3]);
     let mut frames = Vec::<Frame>::new();
     let mut points = Vec::new();
     for &p in positions {
         let t = (p[2] - start[2]) * coefficients[1] + (p[0] - start[0]) * coefficients[0];
+        ensure!(t.is_finite(), "non-finite crystal deformation parameter");
         let plane = [delta[0] * t + origin[0], t * 0.0 + origin[1], t * delta[2] + origin[2]];
         let index =
             frames.iter().position(|f| (0..3).all(|i| near(f.position[i], plane[i]))).unwrap_or_else(|| {
@@ -235,7 +239,7 @@ fn source_frames(
             (scale * delta[2]) * f.parameter + first[2],
         ];
     }
-    (frames, points, len)
+    Ok((frames, points, len))
 }
 fn arc_length(frames: &[Frame]) -> f32 {
     frames.windows(2).fold(0.0, |sum, p| sum + length(difference(p[0].position, p[1].position)))
@@ -257,8 +261,8 @@ pub(crate) struct Deformation {
     transform: [f32; 12],
     guides: Vec<[f32; 12]>,
 }
-pub(crate) fn read(r: &mut gearbox_gbx::reader::Reader<'_>) -> anyhow::Result<Deformation> {
-    anyhow::ensure!(r.u32()? == 0, "crystal deformation version");
+pub(crate) fn read(r: &mut gearbox_gbx::reader::Reader<'_>) -> Result<Deformation> {
+    ensure!(r.u32()? == 0, "crystal deformation version");
     let center = r.vec3()?;
     let half = r.vec3()?;
     let mut transform = [0.; 12];
@@ -281,7 +285,7 @@ pub(crate) fn apply_layers(
     refs: &[(u32, Option<String>)],
     modifier: &Deformation,
     trigger: bool,
-) {
+) -> Result<()> {
     let mut selected = Vec::new();
     for (group, id) in refs {
         if let Some((_, groups, _, index)) = layers.iter().find(|l| &l.0 == id && l.2 == trigger)
@@ -301,10 +305,10 @@ pub(crate) fn apply_layers(
         }
         cursor += 1;
     }
-    apply(geometry, &selected, modifier);
+    apply(geometry, &selected, modifier)
 }
 
-fn apply(geometry: &mut [Geometry], selected: &[(usize, usize)], modifier: &Deformation) {
+fn apply(geometry: &mut [Geometry], selected: &[(usize, usize)], modifier: &Deformation) -> Result<()> {
     let mut ids = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut source_faces = Vec::new();
@@ -322,11 +326,13 @@ fn apply(geometry: &mut [Geometry], selected: &[(usize, usize)], modifier: &Defo
         }
     }
     if ids.is_empty() {
-        return;
+        return Ok(());
     }
-    if modifier.guides.len() != 1 {
-        todo!("multi-guide or implicit crystal deformation");
-    }
+    ensure!(
+        modifier.guides.len() == 1,
+        "crystal deformation needs one explicit guide, found {}",
+        modifier.guides.len()
+    );
     let at = |&(i, v): &(usize, u32)| geometry[i].positions[v as usize];
     let positions: Vec<_> = ids.iter().map(at).collect();
     let (mut center, mut half) = bounds(&positions);
@@ -365,12 +371,11 @@ fn apply(geometry: &mut [Geometry], selected: &[(usize, usize)], modifier: &Defo
             parameter: 0.,
         })
         .collect();
-    let (mut frames, _, limit) = source_frames(&positions, anchor, direction, width);
-    transform_frames(&mut frames, &guides, limit);
+    let (mut frames, _, limit) = source_frames(&positions, anchor, direction, width)?;
+    transform_frames(&mut frames, &guides, limit)?;
     let copies = if width == 0.0 { 1 } else { (arc_length(&frames) / width).round() as usize };
-    if copies == 0 {
-        todo!("zero-repeat crystal deformation");
-    }
+    ensure!(copies > 0, "crystal deformation guide yields zero repeats");
+    ensure!(copies <= u32::MAX as usize / ids.len(), "crystal deformation vertex count exceeds u32 indices");
     let mut lo = [f32::MAX; 3];
     let mut hi = [-f32::MAX; 3];
     for p in &positions {
@@ -393,8 +398,8 @@ fn apply(geometry: &mut [Geometry], selected: &[(usize, usize)], modifier: &Defo
             repeated.push(std::array::from_fn(|i| (p[i] - export_center[i]) + origin[i]));
         }
     }
-    let (mut frames, points, limit) = source_frames(&repeated, anchor, direction, width);
-    transform_frames(&mut frames, &guides, limit);
+    let (mut frames, points, limit) = source_frames(&repeated, anchor, direction, width)?;
+    transform_frames(&mut frames, &guides, limit)?;
     let positions = apply_frames(&frames, &points);
     let mut faces = Vec::new();
     let mut face_uvs = Vec::new();
@@ -464,8 +469,9 @@ fn apply(geometry: &mut [Geometry], selected: &[(usize, usize)], modifier: &Defo
     }
     let internal = tiled_caps(&positions, &faces, &face_groups, groups);
     discard(internal, &mut faces, &mut face_groups);
-    check_cleanup(&positions, &faces, &face_groups, groups);
+    check_cleanup(&positions, &faces, &face_groups, groups)?;
     replace_faces(geometry, selected, &ids, positions, faces, face_uvs, face_groups);
+    Ok(())
 }
 
 fn replace_faces(
@@ -661,7 +667,12 @@ fn tiled_caps(
     internal
 }
 
-fn check_cleanup(positions: &[[f32; 3]], faces: &[(Vec<u32>, i32)], face_groups: &[usize], groups: &[usize]) {
+fn check_cleanup(
+    positions: &[[f32; 3]],
+    faces: &[(Vec<u32>, i32)],
+    face_groups: &[usize],
+    groups: &[usize],
+) -> Result<()> {
     for &group in groups {
         let part: Vec<_> =
             faces.iter().zip(face_groups).filter(|(_, g)| **g == group).map(|(f, _)| &f.0).collect();
@@ -680,7 +691,7 @@ fn check_cleanup(positions: &[[f32; 3]], faces: &[(Vec<u32>, i32)], face_groups:
                     }
                     let p = positions[b[0] as usize];
                     if (((n[1] * p[1] + n[0] * p[0]) + n[2] * p[2]) - plane).abs() <= EPS {
-                        todo!("crystal deformation coplanar face surgery");
+                        bail!("unsupported coplanar crystal deformation faces {i} and {j} in group {group}");
                     }
                 }
             }
@@ -709,17 +720,18 @@ fn check_cleanup(positions: &[[f32; 3]], faces: &[(Vec<u32>, i32)], face_groups:
                 if v == a || v == b {
                     continue;
                 }
-                let a = positions[a as usize];
-                let b = positions[b as usize];
-                if (0..3).all(|i| near(p[i], a[i])) || (0..3).all(|i| near(p[i], b[i])) {
+                let start = positions[a as usize];
+                let end = positions[b as usize];
+                if (0..3).all(|i| near(p[i], start[i])) || (0..3).all(|i| near(p[i], end[i])) {
                     continue;
                 }
-                if on_edge(p, a, b) {
-                    todo!("crystal deformation point/edge surgery");
+                if on_edge(p, start, end) {
+                    bail!("unsupported crystal deformation vertex {v} on edge {a}-{b} in group {group}");
                 }
             }
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -752,7 +764,7 @@ mod tests {
     fn repeated_seams_are_welded_before_edge_checks() {
         let mut g = strip(0.0015);
         let uvs = g.face_uvs[0].clone();
-        apply(std::slice::from_mut(&mut g), &[(0, 0)], &straight(0.00075, 2.));
+        apply(std::slice::from_mut(&mut g), &[(0, 0)], &straight(0.00075, 2.)).unwrap();
         assert_eq!(g.faces.len(), 2);
         assert_eq!(g.faces[0].0[2], g.faces[1].0[1]);
         assert_eq!(g.faces[0].0[3], g.faces[1].0[0]);
@@ -793,7 +805,7 @@ mod tests {
         }
         let layers = [(Some("a".into()), vec![5], false, 0), (Some("b".into()), vec![5], false, 1)];
         let refs = [(5, Some("b".into())), (5, Some("a".into()))];
-        apply_layers(&mut geometry, &layers, &refs, &straight(0., 2.), false);
+        apply_layers(&mut geometry, &layers, &refs, &straight(0., 2.), false).unwrap();
         let [a, b] = &geometry;
         for (i, g) in geometry.iter().enumerate() {
             assert_eq!(g.faces.len(), 2);
@@ -823,7 +835,7 @@ mod tests {
         let original = g.clone();
         let layers = [(Some("road".into()), vec![5, 6, 7, 8], false, 0)];
         let refs = [(5, Some("road".into())), (6, Some("road".into()))];
-        apply_layers(std::slice::from_mut(&mut g), &layers, &refs, &straight(0., 2.), false);
+        apply_layers(std::slice::from_mut(&mut g), &layers, &refs, &straight(0., 2.), false).unwrap();
         assert_eq!(g.group_parents, original.group_parents);
         assert_eq!(g.face_groups, [3, 2, 2]);
         assert_eq!(g.faces[0], original.faces[1]);
@@ -833,5 +845,33 @@ mod tests {
         assert_eq!(g.positions[2..5], original.positions[2..5]);
         assert_eq!(g.edges, [[2, 3], [3, 4]]);
         assert_eq!(g.positions[g.faces[2].0[2] as usize][2], 2.);
+    }
+
+    #[test]
+    fn invalid_guides_fail_before_replacing_faces() {
+        let mut g = strip(0.);
+        let original = g.clone();
+        for (length, expected) in [(0., "guide length"), (0.1, "zero repeats")] {
+            let error = apply(std::slice::from_mut(&mut g), &[(0, 0)], &straight(0., length)).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+        let mut modifier = straight(0., 1.);
+        modifier.guides.push(modifier.guides[0]);
+        let error = apply(std::slice::from_mut(&mut g), &[(0, 0)], &modifier).unwrap_err();
+        assert!(error.to_string().contains("found 2"), "{error}");
+        assert_eq!(g.positions, original.positions);
+        assert_eq!(g.faces, original.faces);
+        assert_eq!(g.ages, original.ages);
+    }
+
+    #[test]
+    fn unsupported_intersections_report_the_group_and_elements() {
+        let positions = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0.5, 0., 0.], [0., 0., 1.]];
+        let mut faces = [(vec![0, 1, 2], 0), (vec![3, 2, 4], 0)];
+        let error = check_cleanup(&positions, &faces, &[1, 1], &[1]).unwrap_err();
+        assert!(error.to_string().contains("vertex 3 on edge 0-1 in group 1"), "{error}");
+        faces[1].0 = vec![2, 3, 0];
+        let error = check_cleanup(&positions, &faces, &[1, 1], &[1]).unwrap_err();
+        assert!(error.to_string().contains("faces 1 and 0 in group 1"), "{error}");
     }
 }

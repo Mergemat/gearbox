@@ -499,30 +499,23 @@ fn read_layers(
                             let refs = modifier_refs(&mut r, ids)?;
                             let modifier = crate::crystal_deformation::read(&mut r)?;
                             if enabled {
-                                if !ids.complete {
-                                    todo!("crystal deformation with an enclosing/parameter id table");
+                                ensure!(
+                                    ids.complete,
+                                    "crystal deformation with an enclosing/parameter id table in {}",
+                                    ctx.path
+                                );
+                                for (geometry, source, trigger, kind) in [
+                                    (&mut out.geometry, &layers, false, "collision"),
+                                    (&mut out.triggers, &layers, true, "trigger"),
+                                    (&mut out.visual_geometry, &visual_layers, false, "visual"),
+                                ] {
+                                    crate::crystal_deformation::apply_layers(
+                                        geometry, source, &refs, &modifier, trigger,
+                                    )
+                                    .with_context(|| {
+                                        format!("deforming {kind} layer {layer_id:?} in {}", ctx.path)
+                                    })?;
                                 }
-                                crate::crystal_deformation::apply_layers(
-                                    &mut out.geometry,
-                                    &layers,
-                                    &refs,
-                                    &modifier,
-                                    false,
-                                );
-                                crate::crystal_deformation::apply_layers(
-                                    &mut out.triggers,
-                                    &layers,
-                                    &refs,
-                                    &modifier,
-                                    true,
-                                );
-                                crate::crystal_deformation::apply_layers(
-                                    &mut out.visual_geometry,
-                                    &visual_layers,
-                                    &refs,
-                                    &modifier,
-                                    false,
-                                );
                             }
                         }
                         15 | 18 => {
