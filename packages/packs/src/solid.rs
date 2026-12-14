@@ -100,7 +100,7 @@ fn visual(ctx: &Ctx<'_>, index: u32) -> Result<(Vec<[f32; 3]>, Vec<u32>)> {
     let stream = reference(&mut r, ctx)?;
     let vertices = positions(ctx, stream)?;
     ensure!(vertices.len() == count, "visual/stream vertex count differs");
-    let mut r = cursor(ctx.buf, chunk(ctx.buf, n.start, end, 0x0906a001)?)?;
+    let mut r = Reader::new(crate::nodes::visual_indices(ctx.buf, &ctx.layout.nodes, n.start)?);
     ensure!(r.bool32()?, "collision visual without index buffer");
     let kind = r.u32()?;
     ensure!(matches!(kind, 0x09057000 | 0x09057001), "index buffer chunk {kind:#x}");

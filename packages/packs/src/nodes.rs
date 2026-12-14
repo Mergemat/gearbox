@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 
 use crate::unpack::{GbxHead, is_class, is_node_class, parse_head};
 
@@ -16,6 +16,23 @@ pub struct Layout {
     pub head: GbxHead,
     pub nodes: Vec<NodeSpan>,
     pub by_start: HashMap<usize, usize>,
+}
+
+// Packed vertex attributes can contain the bytes of a VisualIndexed chunk.
+// Only accept the direct index buffer recorded inside this visual by layout().
+pub(crate) fn visual_indices<'a>(buf: &'a [u8], nodes: &[NodeSpan], start: usize) -> Result<&'a [u8]> {
+    let i = nodes.partition_point(|n| n.start < start);
+    let end = nodes.get(i).filter(|n| n.start == start).and_then(|n| n.end).context("visual without end")?;
+    let buffer = nodes[i + 1..]
+        .iter()
+        .take_while(|n| n.start < end)
+        .find(|n| n.class_id == 0x09057000 && n.index == u32::MAX)
+        .context("visual without direct index buffer")?;
+    let header = buffer.start.checked_sub(8).filter(|&p| p >= start).context("invalid index buffer start")?;
+    let stop = buffer.end.filter(|&p| p <= end).context("invalid index buffer end")?;
+    let chunk = buf.get(header..stop).context("index buffer bounds")?;
+    ensure!(chunk.starts_with(&0x0906a001u32.to_le_bytes()), "invalid index buffer header");
+    Ok(&chunk[4..])
 }
 
 const FACADE: [u8; 4] = 0xfacade01u32.to_le_bytes();
@@ -99,4 +116,31 @@ pub fn layout(buf: &[u8]) -> Result<Layout> {
     }
     let by_start = nodes.iter().enumerate().map(|(i, n)| (n.start, i)).collect();
     Ok(Layout { head, nodes, by_start })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visual_index_buffer_ignores_a_chunk_id_in_vertex_data() {
+        use gearbox_gbx::reader::FACADE;
+        let mut buf = b"GBX\x06\0BUUR".to_vec();
+        let words = [
+            0x0901e000, 0, 2, 0, // Header
+            0x0900600f, 1, 0x09056000, 0x09056000, // Visual with an inline stream
+            0x0906a001, 154824706, FACADE, // Packed normals containing a false chunk ID
+            0x0906a001, 1, 0x09057001, 0, 0, FACADE, FACADE,
+        ];
+        buf.extend(words.into_iter().flat_map(u32::to_le_bytes));
+        let mut nodes = layout(&buf).unwrap().nodes;
+        let start = nodes[0].start;
+        assert_eq!(nodes.len(), 3);
+        assert_eq!(visual_indices(&buf, &nodes, start).unwrap(), &buf[buf.len() - 24..buf.len() - 4]);
+        assert!(visual_indices(&buf, &nodes, nodes[1].start).is_err());
+        nodes[2].end = Some(buf.len() + 1);
+        assert!(visual_indices(&buf, &nodes, start).is_err());
+        nodes[2].end = None;
+        assert!(visual_indices(&buf, &nodes, start).is_err());
+    }
 }

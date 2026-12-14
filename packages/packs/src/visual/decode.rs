@@ -208,7 +208,7 @@ fn visual(ctx: &Ctx<'_>, start: usize) -> Result<Mesh> {
         }
     }
     ensure!(mesh.positions.len() == count, "visual/vertex count {} != {count}", mesh.positions.len());
-    let mut r = cursor(ctx.buf, chunk(ctx, start, 0x0906a001)?)?;
+    let mut r = Reader::new(crate::nodes::visual_indices(ctx.buf, &ctx.layout.nodes, start)?);
     ensure!(r.bool32()?, "visual without index buffer");
     let kind = r.u32()?;
     ensure!(matches!(kind, 0x09057000 | 0x09057001), "index chunk {kind:#x}");
