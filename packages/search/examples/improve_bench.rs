@@ -46,7 +46,7 @@ fn main() -> Result<()> {
     let s = gearbox_world::open_file(
         &dir.join("map.Map.Gbx"),
         &packs,
-        gearbox_world::OpenOptions { t0: wr.t0, seed: wr.seed, car: None },
+        gearbox_world::OpenOptions { t0: wr.t0, seed: wr.seed, car: None, start_landmark: None },
     )?;
     let start = s.save();
     let mut n = start.native()?;

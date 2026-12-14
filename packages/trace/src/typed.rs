@@ -19,7 +19,7 @@ impl TypedFactory {
         Ok(gearbox_world::open_file(
             map,
             packs.unwrap_or(&self.packs),
-            gearbox_world::OpenOptions { t0, seed, car: None },
+            gearbox_world::OpenOptions { t0, seed, car: None, start_landmark: None },
         )?)
     }
 }

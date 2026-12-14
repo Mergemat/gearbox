@@ -26,10 +26,12 @@ pub(crate) struct Layout {
     waypoints: Vec<RaceWaypoint>,
     checkpoints_per_lap: u32,
     spawn: u32,
+    /// Waypoint index of each landmark in the order replays number them.
+    recorded: Vec<u32>,
 }
 
 pub fn build(map: &gearbox_gbx::Map, assets: &MapAssets<'_>, start: u32, now: u32) -> Result<Gameplay> {
-    Ok(layout(map, assets)?.gameplay(map, start, now))
+    layout(map, assets)?.gameplay(map, start, now, None)
 }
 
 pub(crate) fn layout(map: &gearbox_gbx::Map, assets: &MapAssets<'_>) -> Result<Layout> {
@@ -43,6 +45,7 @@ pub(crate) fn layout(map: &gearbox_gbx::Map, assets: &MapAssets<'_>) -> Result<L
             !assets.assets.block_in(&block.name, environment).block().is_some_and(|info| info.no_respawn);
         landmarks.push(landmark(&kind, block.waypoint.as_ref(), pose, pose, respawn)?);
     }
+    let blocks = landmarks.len();
     let item_waypoints = crate::statics::item_waypoint_tags(map, &assets.assets, assets.packs)?;
     for (item, kind) in map.items.iter().zip(item_waypoints) {
         let Some(kind) = kind else { continue };
@@ -50,13 +53,26 @@ pub(crate) fn layout(map: &gearbox_gbx::Map, assets: &MapAssets<'_>) -> Result<L
         landmarks.push(landmark(&kind, item.waypoint.as_ref(), pose, respawn_pose, true)?);
     }
     let spawn = select_spawn(&landmarks)?;
+    let recorded = recorded_order(&landmarks, blocks);
     let (waypoints, checkpoints_per_lap) = groups(landmarks);
-    Ok(Layout { waypoints, checkpoints_per_lap, spawn })
+    Ok(Layout { waypoints, checkpoints_per_lap, spawn, recorded })
 }
 
 impl Layout {
-    pub(crate) fn gameplay(&self, map: &gearbox_gbx::Map, start: u32, now: u32) -> Gameplay {
-        let Layout { waypoints, checkpoints_per_lap, spawn } = self.clone();
+    pub(crate) fn gameplay(
+        &self,
+        map: &gearbox_gbx::Map,
+        start: u32,
+        now: u32,
+        start_landmark: Option<u32>,
+    ) -> Result<Gameplay> {
+        let Layout { waypoints, checkpoints_per_lap, spawn, recorded } = self.clone();
+        let spawn = match start_landmark {
+            Some(landmark) => *recorded
+                .get(landmark as usize)
+                .with_context(|| format!("the map has no start landmark {landmark}"))?,
+            None => spawn,
+        };
         let initial_pose = Iso::from_array([0.0; 12]);
         let settings = race::RaceRules {
             start,
@@ -64,7 +80,7 @@ impl Layout {
             checkpoints: checkpoints_per_lap,
             ..Default::default()
         };
-        Gameplay {
+        Ok(Gameplay {
             race: Race {
                 rules: Rules {
                     mode: race::Mode::Race,
@@ -83,7 +99,7 @@ impl Layout {
             ghost: Default::default(),
             spawn,
             initial_pose,
-        }
+        })
     }
 }
 
@@ -140,6 +156,14 @@ fn select_spawn(landmarks: &[(RaceWaypoint, bool)]) -> Result<u32> {
         .context("map has no start")
 }
 
+/// The game numbers the landmarks on blocks first, with those that can start a run last, then the ones on items.
+fn recorded_order(landmarks: &[(RaceWaypoint, bool)], blocks: usize) -> Vec<u32> {
+    let starts = |index: usize| landmarks[index].0.flags.contains(WaypointFlags::SPAWN);
+    let mut order: Vec<_> = (0..landmarks.len()).collect();
+    order[..blocks].sort_by_key(|&index| starts(index));
+    order.into_iter().map(|index| index as u32).collect()
+}
+
 fn groups(landmarks: Vec<(RaceWaypoint, bool)>) -> (Vec<RaceWaypoint>, u32) {
     let keys: Vec<_> = landmarks
         .iter()
@@ -170,4 +194,50 @@ fn groups(landmarks: Vec<(RaceWaypoint, bool)>) -> (Vec<RaceWaypoint>, u32) {
         }
     }
     (waypoints, checkpoints.len() as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layout(blocks: &[&str], items: &[&str]) -> Layout {
+        let landmarks: Vec<_> = blocks
+            .iter()
+            .chain(items)
+            .map(|kind| landmark(kind, None, [0; 12], [0; 12], true).unwrap())
+            .collect();
+        let spawn = select_spawn(&landmarks).unwrap();
+        let recorded = recorded_order(&landmarks, blocks.len());
+        let (waypoints, checkpoints_per_lap) = groups(landmarks);
+        Layout { waypoints, checkpoints_per_lap, spawn, recorded }
+    }
+
+    fn start(layout: &Layout, landmark: Option<u32>) -> Result<u32> {
+        let gameplay = layout.gameplay(&gearbox_gbx::Map::default(), 0, 0, landmark)?;
+        assert_eq!(gameplay.race.players[0].player.landmark, gameplay.spawn);
+        Ok(gameplay.spawn)
+    }
+
+    #[test]
+    fn a_run_starts_from_the_landmark_it_recorded() {
+        // A Royal map's five starts and their goals, in block order.
+        let royal = layout(
+            &[
+                "Spawn", "Goal", "Spawn", "Spawn", "Goal", "Goal", "Goal", "Goal", "Spawn", "Goal", "Spawn",
+                "Goal",
+            ],
+            &[],
+        );
+        assert_eq!(start(&royal, None).unwrap(), 0);
+        for (landmark, spawn) in [(7, 0), (8, 2), (9, 3), (10, 8), (11, 10)] {
+            assert_eq!(start(&royal, Some(landmark)).unwrap(), spawn);
+        }
+        assert!(start(&royal, Some(12)).is_err());
+    }
+
+    #[test]
+    fn recorded_landmarks_list_block_starts_last_and_items_in_place() {
+        let mixed = layout(&["StartFinish", "Checkpoint", "Spawn", "Goal"], &["Checkpoint", "Spawn", "Goal"]);
+        assert_eq!(mixed.recorded, [1, 3, 0, 2, 4, 5, 6]);
+    }
 }

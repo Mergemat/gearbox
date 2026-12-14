@@ -11,6 +11,7 @@ pub fn open(packs: &Path, map: &Path, inputs: Option<&Timeline>) -> Result<Sessi
             t0: inputs.map_or(-1500, |t| t.t0),
             seed: inputs.and_then(|t| t.seed),
             car: None,
+            start_landmark: None,
         },
     )
     .with_context(|| format!("opening {}", map.display()))

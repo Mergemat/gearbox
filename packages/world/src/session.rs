@@ -27,10 +27,12 @@ pub struct OpenOptions {
     pub t0: i32,
     pub seed: Option<u32>,
     pub car: Option<Car>,
+    /// Where the run starts, as `Ghost::start_landmark` numbers it; `None` is the map's default start.
+    pub start_landmark: Option<u32>,
 }
 impl Default for OpenOptions {
     fn default() -> Self {
-        Self { t0: DEFAULT_INPUT_START_MS, seed: None, car: None }
+        Self { t0: DEFAULT_INPUT_START_MS, seed: None, car: None, start_landmark: None }
     }
 }
 
@@ -102,7 +104,7 @@ impl<'a> Prepared<'a> {
         target: Option<PlaybackTarget>,
     ) -> Result<Session> {
         let clock = Clock::new(options.t0).map_err(anyhow::Error::msg)?;
-        let gameplay = self.layout.gameplay(self.map, clock.start, clock.now);
+        let gameplay = self.layout.gameplay(self.map, clock.start, clock.now, options.start_landmark)?;
         let mut world = World { water: self.water.clone(), ..World::default() };
         let mut state = State::default();
         let mut dyna = bodies::manager(clock.start);

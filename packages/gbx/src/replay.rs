@@ -34,6 +34,8 @@ pub struct Ghost {
     pub exe_version: Option<String>,
     pub exe_checksum: Option<u32>,
     pub validation_seed: Option<i32>,
+    /// The landmark the run started from, in the game's order, or `None` for the map's default start.
+    pub start_landmark: Option<u32>,
     pub validate_with_clones: bool,
     pub race_settings: Option<String>,
     pub inputs: Vec<PlayerInputs>,
@@ -255,6 +257,10 @@ fn ghost_chunk(r: &mut Reader, id: u32, g: &mut Ghost) -> Result<bool> {
             g.validation_seed = Some(r.i32()?);
             r.bool32()?;
         }
+        0x0309_202A => {
+            r.u32()?;
+            g.start_landmark = u32::try_from(r.i32()?).ok();
+        }
         0x0309_202D => {
             if r.u32()? != 0 {
                 return Ok(false);
@@ -262,7 +268,9 @@ fn ghost_chunk(r: &mut Reader, id: u32, g: &mut Ghost) -> Result<bool> {
             r.data()?;
             r.skip(5 * 4)?;
             r.data()?;
-            r.skip(32 + 8 + 4)?;
+            r.skip(32 + 4)?;
+            g.start_landmark = u32::try_from(r.i32()?).ok();
+            r.skip(4)?;
             g.validate_with_clones = r.u32()? & 0x10 != 0;
             r.data()?;
         }
@@ -374,6 +382,28 @@ mod tests {
             body.extend(payload);
             let replay = Replay::parse(&gbx(CLASS_GHOST, &body)).unwrap();
             assert_eq!(replay.ghosts[0].validate_with_clones, expected);
+        }
+    }
+
+    #[test]
+    fn validation_data_replaces_the_start_landmark_of_older_ghosts() {
+        let older = |landmark: i32| [0x0309_202A, SKIP, 8, 0x00ff_0231, landmark as u32].to_vec();
+        let newer = |landmark: i32| {
+            let mut words = vec![0x0309_202D, SKIP, 84];
+            words.extend([0; 16]);
+            words.extend([0x00ff_0231, landmark as u32, 0, 0, 0]);
+            words
+        };
+        for (chunks, expected) in [
+            (vec![], None),
+            (older(-1), None),
+            (older(8), Some(8)),
+            ([older(7), newer(8)].concat(), Some(8)),
+            ([older(8), newer(-1)].concat(), None),
+        ] {
+            let body: Vec<_> = chunks.into_iter().flat_map(u32::to_le_bytes).collect();
+            let replay = Replay::parse(&gbx(CLASS_GHOST, &body)).unwrap();
+            assert_eq!(replay.ghosts[0].start_landmark, expected);
         }
     }
 
