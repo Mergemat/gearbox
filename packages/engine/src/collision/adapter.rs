@@ -66,27 +66,34 @@ impl dyna::Collision for DynaCollision<'_> {
     }
 
     fn cache(&mut self, handles: &Handles, bodies: &[Body]) -> Vec<CollisionRecord> {
+        let mut out = Vec::new();
+        self.cache_into(handles, bodies, &mut out);
+        out
+    }
+
+    fn cache_into(&mut self, handles: &Handles, bodies: &[Body], out: &mut Vec<CollisionRecord>) {
         self.refresh_bodies(handles, bodies);
         let geometry = Geometry::new(self.world, self.state);
         let manager = &self.state.collision_world[self.manager];
-        cache::create_dyna_cache(
+        let statuses = BodyStatuses(bodies);
+        let records = cache::item_cache(
             geometry,
             &manager.discrete_items,
             manager.shape_entries.clone(),
             &super::layers::MASKS,
-            &BodyStatuses(bodies),
-        )
-        .into_iter()
-        .map(|record| CollisionRecord {
-            mask: record.layer_mask,
-            layer_bit: record.layer_bit,
-            item_id: record.flags.bits(),
-            body_slot: record.body_slot,
-            class: record.layer,
-            flags: record.body_flags,
-            boxes: geometry.placed_entries(record.entries.clone()).map(|(_, entry)| entry.bounds).collect(),
-        })
-        .collect()
+            &statuses,
+        );
+        out.resize_with(records.len(), CollisionRecord::default);
+        for (slot, record) in out.iter_mut().zip(records) {
+            slot.mask = record.layer_mask;
+            slot.layer_bit = record.layer_bit;
+            slot.item_id = record.flags.bits();
+            slot.body_slot = record.body_slot;
+            slot.class = record.layer;
+            slot.flags = record.body_flags;
+            slot.boxes.clear();
+            slot.boxes.extend(geometry.placed_entries(record.entries).map(|(_, entry)| entry.bounds));
+        }
     }
 
     fn detect(&mut self, records: &[CollisionRecord], _: bool, work: &mut SolverWork) {

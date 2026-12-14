@@ -95,25 +95,33 @@ pub fn schedule(vehicle: &Vehicle, tuning: &Tuning, dyna: &Dyna, dt: f32) -> Sch
 
 pub fn substeps(ctx: &mut StepCtx<'_>) -> Vec<CollisionFrame> {
     let mut frames = Vec::new();
-    for_each_substep(ctx, |frame| frames.push(frame));
+    if prepare_substeps(ctx.vehicle, ctx.dyna) {
+        for_each_substep(ctx, |frame| frames.push(frame));
+    }
     frames
 }
 
-pub(crate) fn for_each_substep(ctx: &mut StepCtx<'_>, mut emit: impl FnMut(CollisionFrame)) {
-    if ControlFlags(ctx.vehicle.control_flags).phase() == ControlPhase::Forced {
-        return;
+pub(crate) fn collision_enabled(vehicle: &Vehicle, tick: u32) -> bool {
+    ControlFlags(vehicle.control_flags).phase() != ControlPhase::Countdown
+        || (tick.wrapping_sub(vehicle.race_start) as i32) >= -50
+}
+
+pub(crate) fn prepare_substeps(vehicle: &mut Vehicle, dyna: &Dyna) -> bool {
+    if ControlFlags(vehicle.control_flags).phase() == ControlPhase::Forced {
+        return false;
     }
-    let mut flags = contacts::ContactFlags(ctx.vehicle.flags);
+    let mut flags = contacts::ContactFlags(vehicle.flags);
     flags.set(contacts::ContactFlags::HARD, false);
     flags.set(contacts::ContactFlags::OPPOSING, false);
-    ctx.vehicle.flags = flags.0;
-    if ctx.vehicle.zone_mode != 0 && ctx.vehicle.zone_mode != 3 {
-        ctx.vehicle.previous_controls = ctx.vehicle.controls;
-        return;
+    vehicle.flags = flags.0;
+    if vehicle.zone_mode != 0 && vehicle.zone_mode != 3 {
+        vehicle.previous_controls = vehicle.controls;
+        return false;
     }
-    if ctx.vehicle.body == u32::MAX || !ctx.dyna.is_dynamic_body(BodyHandle(ctx.vehicle.body)) {
-        return;
-    }
+    vehicle.body != u32::MAX && dyna.is_dynamic_body(BodyHandle(vehicle.body))
+}
+
+pub(crate) fn for_each_substep(ctx: &mut StepCtx<'_>, mut emit: impl FnMut(CollisionFrame)) {
     let plan = schedule(ctx.vehicle, ctx.assets.tuning, ctx.dyna, ctx.dt);
     let mut remaining = plan.remaining;
     let mut now = ctx.tick as i64 * NS_PER_MS;
@@ -185,8 +193,7 @@ fn substep(ctx: &mut StepCtx<'_>, now: i64, dt: f32, remaining: f32) -> Collisio
 pub fn collision_step(ctx: &mut StepCtx<'_>, now: i64, dt: f32, clip: f32) -> CollisionFrame {
     let handle = BodyHandle(ctx.vehicle.body);
     assert!(!ctx.dyna.body(handle).record.has_pre_collision_callback, "body pre-collision callback");
-    let run = ControlFlags(ctx.vehicle.control_flags).phase() != ControlPhase::Countdown
-        || (ctx.tick.wrapping_sub(ctx.vehicle.race_start) as i32) >= -50;
+    let run = collision_enabled(ctx.vehicle, ctx.tick);
     let mut list = ContactList::new(contacts::CONTACT_CAPACITY);
     let mut output = contacts::Output::default();
     if run && let Some(vehicle_item) = ctx.vehicle.item {

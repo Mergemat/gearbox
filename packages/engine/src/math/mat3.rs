@@ -104,6 +104,7 @@ impl Mul<Vec3> for Mat3 {
 
 impl Mul for Mat3 {
     type Output = Mat3;
+    #[inline]
     fn mul(self, b: Mat3) -> Mat3 {
         let (c0, c1, c2) = (b.col(0), b.col(1), b.col(2));
         let row = |r: Vec3| Vec3::new(r.dot(c0), r.dot(c1), r.dot(c2));

@@ -24,6 +24,9 @@ pub trait Collision {
         self.cache(handles, bodies);
     }
     fn cache(&mut self, handles: &Handles, bodies: &[Body]) -> Vec<CollisionRecord>;
+    fn cache_into(&mut self, handles: &Handles, bodies: &[Body], out: &mut Vec<CollisionRecord>) {
+        *out = self.cache(handles, bodies);
+    }
     fn detect(&mut self, records: &[CollisionRecord], skip_flagged: bool, work: &mut SolverWork);
 }
 
@@ -86,9 +89,11 @@ impl Dyna {
         if all_external {
             collision.refresh_bodies(&self.handles, &self.bodies);
         } else {
-            let cache = collision.cache(&self.handles, &self.bodies);
+            let mut cache = std::mem::take(&mut self.work.records);
+            collision.cache_into(&self.handles, &self.bodies, &mut cache);
             let now = (crate::math::cvtt64(tick.dt * 1000.0) as u32).wrapping_mul(self.step_count);
             solver::internal_step(self, now, &cache, collision);
+            self.work.records = cache;
         }
         for body in &mut self.bodies {
             body.record.added_mass = 0.0;
@@ -98,6 +103,10 @@ impl Dyna {
 
     pub fn step(&mut self, tick: Tick, collision: &mut impl Collision) {
         self.kinematic_update(tick.ms as i64 * 1_000_000, collision);
+        self.finish_step(tick, collision);
+    }
+
+    pub(crate) fn finish_step(&mut self, tick: Tick, collision: &mut impl Collision) {
         self.update(tick, collision);
         if self.props_count != 0 {
             todo!("attached props");

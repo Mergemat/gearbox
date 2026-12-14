@@ -1,9 +1,10 @@
 use crate::{
-    arena,
+    ShapeId, arena,
     collision::{DynaCollision, Geometry},
     dyna::Tick,
     race::{self, replay::InputState},
     session::{Controls, Session},
+    shape::Shape,
     vehicle::{before, contacts::TriggerContact, post, step, vis},
 };
 
@@ -16,8 +17,7 @@ impl Session {
         self.arena_begin(now);
         self.apply_controls(now, controls);
         self.before_dyna(now);
-        let triggers = self.vehicle_substeps(now);
-        self.dyna_step(now);
+        let triggers = self.physics(now);
         self.after_dyna();
         self.post(now);
         let crossed = self.respawns.is_some().then(|| self.crossing_waypoints().len());
@@ -93,22 +93,44 @@ impl Session {
         }
     }
 
-    fn vehicle_substeps(&mut self, now: u32) -> Vec<TriggerContact> {
+    fn physics(&mut self, now: u32) -> Vec<TriggerContact> {
         self.continuous();
-        self.rebuild_entries();
-        let contacts = self.config.ghosts.contacts(self.clock.race_ms as f32 * 0.001);
-        let mut context = self.step_context(now);
-        context.ghost_contacts = &contacts;
+        let active = step::prepare_substeps(&mut self.vehicle, &self.dyna);
+        if !active || !step::collision_enabled(&self.vehicle, now) || !self.reuse_vehicle_entries() {
+            self.rebuild_entries();
+        }
         let mut triggers = Vec::new();
-        step::for_each_substep(&mut context, |mut frame| triggers.append(&mut frame.output.triggers));
+        let mut last_sample = None;
+        if active {
+            let contacts = self.config.ghosts.contacts(self.clock.race_ms as f32 * 0.001);
+            let mut context = self.step_context(now);
+            context.ghost_contacts = &contacts;
+            step::for_each_substep(&mut context, |mut frame| {
+                last_sample = Some(frame.time_ns);
+                triggers.append(&mut frame.output.triggers);
+            });
+        }
+        self.dyna_step(now, last_sample);
         triggers
     }
 
-    fn dyna_step(&mut self, now: u32) {
-        self.dyna.step(
-            Tick { ms: now, dt: DT },
-            &mut DynaCollision { world: &self.world, state: &mut self.state, manager: self.config.manager },
-        );
+    fn dyna_step(&mut self, now: u32, last_sample: Option<i64>) {
+        let tick = Tick { ms: now, dt: DT };
+        let current = last_sample == Some(now as i64 * 1_000_000)
+            && self.dyna.constraints.iter().all(|row| {
+                row.body.0 != self.vehicle.body
+                    && self.dyna.body(row.body).item.is_none_or(|item| {
+                        Some(item) != self.vehicle.item
+                            && matches!(self.state.dynamic_item[item.index()].shape, ShapeId::Shared(_))
+                    })
+            });
+        let mut collision =
+            DynaCollision { world: &self.world, state: &mut self.state, manager: self.config.manager };
+        if current {
+            self.dyna.finish_step(tick, &mut collision);
+        } else {
+            self.dyna.step(tick, &mut collision);
+        }
     }
 
     fn after_dyna(&mut self) {
@@ -182,6 +204,31 @@ impl Session {
 
     fn continuous(&mut self) {
         self.state.collision_world[self.config.manager].update_continuous(&mut self.state.dynamic_item);
+    }
+
+    fn reuse_vehicle_entries(&self) -> bool {
+        let Some(id) = self.vehicle.item else { return false };
+        let manager = &self.state.collision_world[self.config.manager];
+        let entries = &self.state.shape_entry;
+        if manager.discrete_items != [id] || manager.shape_entries != (0..entries.len() as u32) {
+            return false;
+        }
+        let item = &self.state.dynamic_item[id.index()];
+        if item.layer == 0 || item.entry_start != 0 || item.entry_count as usize != entries.len() {
+            return false;
+        }
+        let geometry = Geometry::new(&self.world, &self.state);
+        let Shape::CompoundInstance(instance) = geometry.shape(item.shape) else {
+            return false;
+        };
+        let Shape::Compound(base) = geometry.shape(instance.base) else { return false };
+        entries.len() == instance.tags.len()
+            && entries.iter().enumerate().all(|(i, e)| {
+                matches!(e.shape, ShapeId::Ellipsoid(_) | ShapeId::Sphere(_))
+                    && e.shape == base.children[i]
+                    && e.tag == instance.tags[i]
+                    && e.item == Some(id.into())
+            })
     }
 
     fn rebuild_entries(&mut self) {

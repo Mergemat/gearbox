@@ -37,7 +37,7 @@ pub fn build_item_islands(items: &mut [IslandItem], ids: &[u32]) -> Islands {
             items[parent].link = i as u32;
         }
     }
-    let mut out = Islands::default();
+    let mut out = Islands { ids: Vec::with_capacity(n), ends: Vec::with_capacity(n) };
     for i in 0..n {
         if (items[i].link as i32) < 0 {
             continue;

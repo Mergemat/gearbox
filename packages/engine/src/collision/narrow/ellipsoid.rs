@@ -40,8 +40,6 @@ pub fn mesh(
         local.rot.rows[row] *= inv[row];
         local.pos[row] *= inv[row];
     }
-    let world = a.iso * Iso::diagonal(radii, Vec3::ZERO);
-    let normals = a.iso * Iso::diagonal(inv, Vec3::ZERO);
     for id in std::iter::once(first).chain(hits) {
         let tri = &mesh.cooked[id as usize];
         let vertex = |i: u32| local.transform_point(mesh.vertices[i as usize]);
@@ -61,6 +59,8 @@ pub fn mesh(
         let Some(hit) = touch(&triangle) else {
             continue;
         };
+        let world = a.iso * Iso::diagonal(radii, Vec3::ZERO);
+        let normals = a.iso * Iso::diagonal(inv, Vec3::ZERO);
         let contact = out.take_contact();
         let direction = Vec3::from(hit.direction);
         contact.point = world.transform_point(-direction);
@@ -99,6 +99,7 @@ struct Hit {
     face: bool,
 }
 
+#[inline(always)]
 fn touch(tr: &Tri) -> Option<Hit> {
     let normal = tr.normal;
     let p0 = tr.vertices[0];
