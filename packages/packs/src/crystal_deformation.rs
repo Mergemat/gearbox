@@ -444,6 +444,11 @@ fn apply(geometry: &mut [Geometry], selected: &[(usize, usize)], modifier: &Defo
             face_groups.push(part);
         }
     }
+    let weld_ends: Vec<_> = (0..selected.len())
+        .map(|group| {
+            modifier.mode == ReadMode::Collision && below_insertion_limit(&faces, &face_groups, group)
+        })
+        .collect();
     let groups = &(0..selected.len()).collect::<Vec<_>>();
     let (internal, mut paired) = internal_faces(&positions, &faces, &face_groups, groups, modifier.mode);
     discard_marked(&mut faces, &internal);
@@ -467,6 +472,9 @@ fn apply(geometry: &mut [Geometry], selected: &[(usize, usize)], modifier: &Defo
         if points.len() >= 3000 {
             continue;
         }
+        if weld_ends[group] {
+            weld_edge_ends(&positions, &mut points, &mut remap);
+        }
         let mut i = 0;
         while i < points.len() {
             let mut j = i + 1;
@@ -484,7 +492,8 @@ fn apply(geometry: &mut [Geometry], selected: &[(usize, usize)], modifier: &Defo
     }
     for (face, _) in &mut faces {
         for v in face {
-            *v = remap[*v as usize] as u32;
+            // The final weld can move a vertex that already took an edge end.
+            *v = remap[remap[*v as usize]] as u32;
         }
     }
     let internal = tiled_caps(&positions, &faces, &face_groups, groups, &paired);
@@ -495,6 +504,40 @@ fn apply(geometry: &mut [Geometry], selected: &[(usize, usize)], modifier: &Defo
     check_cleanup(&positions, &faces, &face_groups, groups, &paired)?;
     replace_faces(geometry, selected, &ids, positions, faces, face_uvs, face_groups);
     Ok(())
+}
+
+// The collision loader skips vertex insertion for larger groups. It counts the
+// group before removing any face.
+fn below_insertion_limit(faces: &[(Vec<u32>, i32)], face_groups: &[usize], group: usize) -> bool {
+    let mut points = std::collections::HashSet::new();
+    let mut edges = std::collections::HashSet::new();
+    for ((face, _), _) in faces.iter().zip(face_groups).filter(|(_, g)| **g == group) {
+        points.extend(face.iter().copied());
+        edges.extend(sides(face).map(|(a, b)| (a.min(b), a.max(b))));
+    }
+    points.len() < 1000 && edges.len() < 1000
+}
+
+// Vertex insertion runs before the final weld. A vertex takes over every edge
+// end that equals it and the list keeps its order, unlike in the final weld.
+fn weld_edge_ends(positions: &[[f32; 3]], points: &mut Vec<usize>, remap: &mut [usize]) {
+    let mut i = 0;
+    while i < points.len() {
+        let keep = points[i];
+        let mut at = 0;
+        points.retain(|&v| {
+            at += 1;
+            if at <= i + 1 || !(0..3).all(|k| near(positions[keep][k], positions[v][k])) {
+                return true;
+            }
+            // Another group may have welded the same pair the other way.
+            if remap[keep] != v {
+                remap[v] = keep;
+            }
+            false
+        });
+        i += 1;
+    }
 }
 
 fn replace_faces(
@@ -1016,6 +1059,59 @@ mod tests {
         apply(&mut geometry, &[(0, 0)], &straight(0., 2.)).unwrap();
         assert_eq!(geometry[0].ages, [(2, 0), (2, 1)]);
         assert_eq!(geometry[1].ages, [(1, 0)]);
+    }
+
+    // The final weld moves the last vertex into each gap, so after welding 3 into
+    // 0 it would keep 8 instead of 4. Edge ends are welded in list order first.
+    #[test]
+    fn edge_ends_are_welded_in_list_order_before_the_final_weld() {
+        let mut g = Geometry {
+            positions: vec![
+                [0., 0., 0.],
+                [-1., 0., 1.],
+                [-1., 1., 1.],
+                [0., 2e-6, 0.],
+                [2., 0., 0.],
+                [1., 1., 0.],
+                [3., 0., 1.],
+                [3., 1., 1.],
+                [2., 2e-6, 0.],
+            ],
+            ..strip(0.)
+        };
+        g.faces = [[0, 1, 2], [3, 4, 5], [6, 7, 8]].map(|f| (f.to_vec(), 0)).to_vec();
+        g.face_uvs = vec![vec![[0.; 2]; 3]; 3];
+        g.face_groups = vec![0; 3];
+        g.normals = g.faces.iter().map(|(f, _)| face_normal(&g.positions, f)).collect();
+        g.ages = vec![(0, 0), (0, 1), (0, 2)];
+        let modifier = Deformation {
+            mode: ReadMode::Collision,
+            center: [1., 0.5, 0.5],
+            half: [2., 0.5, 0.5],
+            ..straight(1., 1.)
+        };
+        apply(std::slice::from_mut(&mut g), &[(0, 0)], &modifier).unwrap();
+        let faces: Vec<_> = g.faces.iter().map(|(f, _)| f.clone()).collect();
+        // Collision output numbers source vertices in descending order.
+        assert_eq!(faces, [[2, 1, 4], [8, 4, 3], [8, 7, 6]]);
+    }
+
+    #[test]
+    fn nested_groups_keep_the_first_edge_end_weld() {
+        let mut g = strip(0.);
+        g.positions.push([0., 2e-6, 0.]);
+        g.group_parents = vec![u32::MAX, 0];
+        // The parent meets vertex 0 first and its child meets 4 first.
+        for first in [4, 0] {
+            g.faces.push((vec![first, 1, 2, 3], 7));
+            g.face_groups.push(1);
+            g.face_uvs.push(g.face_uvs[0].clone());
+            g.normals.push(g.normals[0]);
+            g.ages.push((0, g.ages.len() as u32));
+        }
+        let modifier = Deformation { mode: ReadMode::Collision, ..straight(0., 1.) };
+        apply(std::slice::from_mut(&mut g), &[(0, 0), (0, 1)], &modifier).unwrap();
+        assert_eq!(g.faces.iter().map(|f| f.0[0]).collect::<Vec<_>>(), [4; 5]);
     }
 
     #[test]
