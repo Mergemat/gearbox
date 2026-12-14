@@ -22,7 +22,7 @@ jobs:
 
   clippy:
     name: Clippy
-    runs-on: macos-14
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
@@ -43,7 +43,7 @@ jobs:
       matrix:
         include:
           - name: macOS
-            os: macos-14
+            os: macos-15-intel
             packages: --workspace
           - name: Linux
             os: ubuntu-latest
