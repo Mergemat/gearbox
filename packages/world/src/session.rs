@@ -52,6 +52,8 @@ impl<'a> Prepared<'a> {
     }
 
     /// Prepare the target's obstacle bodies even for recordings without author clones.
+    /// Open the result with `open_with_clone_target` and the same target, or with `None` to leave out the clones.
+    /// `open` always plays clones as the client, so it only suits `PlaybackTarget::Client`.
     pub fn new_for_target(
         map: &'a gearbox_gbx::Map,
         packs: &'a PackSet,
@@ -67,8 +69,9 @@ impl<'a> Prepared<'a> {
         })
     }
 
-    /// What `new` derived from the map and packs, as bytes and the static shapes apart from them (maps share
-    /// most shapes, so a cache stores each once); `decode` restores it for the same map, packs and code.
+    /// What `new_for_target` derived from the map, packs and target, as bytes and the static shapes apart from them
+    /// (maps share most shapes, so a cache stores each once); `decode` restores it for the same map, packs, target
+    /// and code.
     pub fn encode(&self) -> (Vec<u8>, &[Shape]) {
         let Built { statics, selection, gates, animations, instances } = &self.bodies;
         let StaticWorld { items, surfaces, shapes: _, tree, material14_alias } = statics;
@@ -87,6 +90,8 @@ impl<'a> Prepared<'a> {
         (postcard::to_stdvec(&rest).expect("a prepared map serializes"), &statics.shapes)
     }
 
+    /// Restore what `encode` returned. The bytes don't record their target and `decode` can't check it, so a cache
+    /// must include the target in its key and open the result as `new_for_target` describes.
     pub fn decode(
         map: &'a gearbox_gbx::Map,
         packs: &'a PackSet,
@@ -104,6 +109,7 @@ impl<'a> Prepared<'a> {
         self.open_with_clone_target(options, Some(PlaybackTarget::Client))
     }
 
+    /// Pass the target this was prepared for: it sets clone playback only, not the obstacle bodies.
     /// Pass `None` to skip decoding author tracks for a run without clone interactions.
     pub fn open_with_clone_target(
         &self,

@@ -220,3 +220,38 @@ fn skinned_turnstile_uses_the_original_body_for_validation() {
     }
     panic!("record ended before the turnstile");
 }
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+#[ignore = "requires GBX_TEST_DATA/216178.Replay.Gbx and local game packs"]
+fn validation_follows_the_server_after_hitting_a_skinned_turnstile() {
+    use gearbox_engine::Vec3;
+
+    let replay = Replay::parse(&std::fs::read(data().join("216178.Replay.Gbx")).unwrap()).unwrap();
+    let map = replay.embedded_map().unwrap();
+    let record = Record::from_replay(&replay).unwrap();
+    let packs = packs();
+    let mut client = record.open(&map, &packs).unwrap();
+    let mut server = record.open_for_validation(&map, &packs).unwrap();
+    client.track_respawns();
+    server.track_respawns();
+    // Positions and velocities from a trace of the dedicated server. The car hits the turnstile at 17,512 ms and
+    // respawns from 22,700 ms, which hides most of the client's drift by the finish.
+    let mut states = [
+        (17_510, Vec3::new(418.44144, 424.00705, 746.1071), Vec3::new(-136.2143, -0.5954181, 3.7980597)),
+        (17_520, Vec3::new(418.08383, 424.04013, 746.1437), Vec3::new(0.09188303, 4.0567784, 3.070372)),
+        (22_680, Vec3::new(142.56738, 508.37296, 681.50226), Vec3::new(-82.56877, -11.606722, -35.2522)),
+        (28_810, Vec3::new(31.962984, 426.0174, 746.6485), Vec3::new(-110.66286, 0.20936863, 4.794079)),
+    ]
+    .into_iter()
+    .peekable();
+    for tick in 0..record.run.controls.len() {
+        assert!(record.step(&mut client, tick));
+        assert!(record.step(&mut server, tick));
+        if let Some((ms, pos, vel)) = states.next_if(|(ms, ..)| *ms == server.race_ms()) {
+            assert_eq!((server.body().pos, server.body().vel), (pos, vel), "{ms} ms");
+            assert_eq!(client.body().vel == vel, ms == 17_510, "client at {ms} ms");
+        }
+    }
+    assert_eq!(states.next(), None);
+}

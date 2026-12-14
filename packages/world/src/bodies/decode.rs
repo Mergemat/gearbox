@@ -443,7 +443,110 @@ fn default_timing(period: f32, period_max: f32, phase: f32, phase_max: f32) -> b
 
 #[cfg(test)]
 mod tests {
-    use super::default_timing;
+    use super::*;
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn only_the_client_clones_a_body_whose_skin_changes_its_material() {
+        use gearbox_engine::Vec3;
+        use gearbox_gbx::map::{EmbeddedData, EmbeddedFile};
+        use gearbox_packs::{
+            assets::{Assets, PlacedSurface},
+            packs::PackSet,
+            prefab,
+            surface::{MeshTri, Surf, SurfNode, Surface},
+        };
+
+        let words = |words: &[u32]| words.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<u8>>();
+        let material = "Level.Material.Gbx";
+        let mut mesh = b"GBX\x06\0BUUR".to_vec();
+        mesh.extend(words(&[0x090bb000, 0, 2, 1, 0, 0, 0, material.len() as u32]));
+        mesh.extend(material.as_bytes());
+        mesh.extend(words(&[1, 0, 0]));
+        mesh.extend(words(&[0x090bb000, 29, u32::MAX, 0, 10, 0, 0, 0, 10, 1, 1]));
+        let map = gearbox_gbx::Map {
+            collection: Some("Stadium".into()),
+            embedded: EmbeddedData {
+                files: vec![EmbeddedFile { path: "Obstacle.Mesh.Gbx".into(), data: mesh, item_model: None }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let packs = PackSet::open(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")).unwrap();
+        let assets = statics::MapAssets { assets: Assets::from_catalog(Default::default()), packs: &packs };
+
+        let object = prefab::DynaObject {
+            version: 0,
+            mesh: NodeLink::External("Obstacle.Mesh.Gbx".into()),
+            is_static: false,
+            dyna_shape: NodeLink::Null,
+            static_shape: NodeLink::Null,
+            physics: gearbox_packs::map_model::Dyna {
+                dynamize_on_spawn: false,
+                mass: 6.0,
+                animation: None,
+                physical_animation: false,
+            },
+        };
+        let [off, one] = [(-1.0f32).to_bits(), 1.0f32.to_bits()];
+        let raw = prefab::Prefab {
+            version: 0,
+            url: String::new(),
+            ents: vec![prefab::Ent {
+                model_index: 0,
+                model: NodeLink::Inline(prefab::Model::DynaObject(object)),
+                rotation: Loc::IDENTITY.rotation,
+                position: Loc::IDENTITY.position,
+                params: Some((KINEMATIC_PARAMS, words(&[2, one, 0, 1, off, off, off]))),
+                name: String::new(),
+            }],
+        };
+        let surface = Surface {
+            version: 0,
+            surf_version: 0,
+            surf: Some(SurfNode {
+                kind: 0,
+                surf: Surf::Mesh {
+                    version: 0,
+                    vertices: vec![[0.0; 3], [8.0, 4.0, 0.0], [0.0, 0.0, 2.0]],
+                    triangles: vec![MeshTri { v: [0, 1, 2], flags: [0; 2], material: 0 }],
+                },
+                gameplay_main_dir: None,
+            }),
+            materials: vec![],
+            material_ids: vec![],
+        };
+        let surface = PlacedSurface {
+            id: 0,
+            role: Role::DynaShape,
+            surface: &surface,
+            loc: Loc::IDENTITY,
+            chain: vec![],
+            materials: vec![],
+            modified: false,
+            mergeable: false,
+            vertex_loc: None,
+        };
+        let placement =
+            Placement { parent: place::IDENTITY, phase: 0.0, modifier: Some("Skin"), chain: vec![] };
+        let model = |target, skinned: &str| {
+            let mut source = PackSource::for_map(&assets, &map).unwrap();
+            let mut decoder = Decoder::new(&map, &packs, target);
+            let skin = Skin { materials: [normalize(skinned)].into(), ..Default::default() };
+            decoder.skins.insert("Skin".into(), Rc::new(skin));
+            let prefab = Default::default();
+            decoder
+                .body(&mut source, "Obstacle", 0, &prefab, &raw, &placement, None, &surface, &mut 0)
+                .unwrap();
+            decoder.bodies.remove(0).model
+        };
+
+        let original = model(PlaybackTarget::Client, "Other.Material.Gbx");
+        assert_eq!((original.mass, original.center()), (6.0, Vec3::new(4.0, 2.0, 1.0)));
+        assert_eq!(model(PlaybackTarget::DedicatedServer, material), original);
+        let cloned = model(PlaybackTarget::Client, material);
+        assert_eq!((cloned.mass, cloned.center()), (1.0, Vec3::ZERO));
+    }
 
     #[test]
     fn only_default_animation_timing_is_supported() {
