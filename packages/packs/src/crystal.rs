@@ -13,7 +13,6 @@ pub struct Geometry {
     pub(crate) group_parents: Vec<u32>,
     pub(crate) edges: Vec<[u32; 2]>,
     pub(crate) ages: Vec<(u32, u32)>,
-    pub(crate) archive_version: u32,
 }
 
 impl Geometry {
@@ -215,17 +214,7 @@ fn geometry(r: &mut Reader) -> Result<Geometry> {
     }
     let normals =
         faces.iter().map(|(face, _)| crate::crystal_deformation::face_normal(&positions, face)).collect();
-    Ok(Geometry {
-        positions,
-        faces,
-        face_uvs,
-        face_groups,
-        normals,
-        group_parents,
-        edges,
-        ages: Vec::new(),
-        archive_version: v,
-    })
+    Ok(Geometry { positions, faces, face_uvs, face_groups, normals, group_parents, edges, ages: Vec::new() })
 }
 
 struct LayerIds {
@@ -508,30 +497,23 @@ fn read_layers(
                             let refs = modifier_refs(&mut r, ids)?;
                             let modifier = crate::crystal_deformation::read(&mut r)?;
                             if enabled {
-                                if !ids.complete {
-                                    todo!("crystal deformation with an enclosing/parameter id table");
+                                ensure!(
+                                    ids.complete,
+                                    "crystal deformation with an enclosing/parameter id table in {}",
+                                    ctx.path
+                                );
+                                for (geometry, source, trigger, kind) in [
+                                    (&mut out.geometry, &layers, false, "collision"),
+                                    (&mut out.triggers, &layers, true, "trigger"),
+                                    (&mut out.visual_geometry, &visual_layers, false, "visual"),
+                                ] {
+                                    crate::crystal_deformation::apply_layers(
+                                        geometry, source, &refs, &modifier, trigger,
+                                    )
+                                    .with_context(|| {
+                                        format!("deforming {kind} layer {layer_id:?} in {}", ctx.path)
+                                    })?;
                                 }
-                                crate::crystal_deformation::apply_layers(
-                                    &mut out.geometry,
-                                    &layers,
-                                    &refs,
-                                    &modifier,
-                                    false,
-                                );
-                                crate::crystal_deformation::apply_layers(
-                                    &mut out.triggers,
-                                    &layers,
-                                    &refs,
-                                    &modifier,
-                                    true,
-                                );
-                                crate::crystal_deformation::apply_layers(
-                                    &mut out.visual_geometry,
-                                    &visual_layers,
-                                    &refs,
-                                    &modifier,
-                                    false,
-                                );
                             }
                         }
                         15 | 18 => {

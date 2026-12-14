@@ -314,7 +314,6 @@ impl Voxels {
             group_parents: vec![u32::MAX; live],
             edges,
             ages: Vec::new(),
-            archive_version: 37,
         })
     }
 }

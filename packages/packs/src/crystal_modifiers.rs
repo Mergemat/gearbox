@@ -156,7 +156,6 @@ pub(crate) fn mirror(
                 group_parents: vec![u32::MAX; sources.len()],
                 edges: Vec::new(),
                 ages: Vec::new(),
-                archive_version: geometry[groups[0].1].archive_version,
             };
             crate::crystal::push_geometry(geometry, mirrored);
             let index = geometry.len() - 1;
