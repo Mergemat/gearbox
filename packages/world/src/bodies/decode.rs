@@ -153,7 +153,7 @@ impl<'a> Decoder<'a> {
             return Ok(false);
         };
         ensure!(
-            period == 1.0 && period_max < 0.0 && phase < 0.0 && phase_max < 0.0,
+            default_timing(period, period_max, phase, phase_max),
             "random or overridden animation timing: {path}"
         );
         ensure!(
@@ -424,4 +424,27 @@ impl<'a> Decoder<'a> {
 
 fn normalize(path: &str) -> String {
     path.replace('/', "\\").to_lowercase()
+}
+
+// A range with identical endpoints always samples the same period.
+// Some embedded items encode the default this way instead of omitting the maximum.
+fn default_timing(period: f32, period_max: f32, phase: f32, phase_max: f32) -> bool {
+    period == 1.0 && (period_max < 0.0 || period_max == period) && phase < 0.0 && phase_max < 0.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_timing;
+
+    #[test]
+    fn only_default_animation_timing_is_supported() {
+        assert!(default_timing(1.0, -1.0, -1.0, -1.0));
+        assert!(default_timing(1.0, 1.0, -1.0, -1.0));
+        assert!(!default_timing(1.0, 1.0001, -1.0, -1.0));
+        assert!(!default_timing(1.0, 0.5, -1.0, -1.0));
+        assert!(!default_timing(2.0, 2.0, -1.0, -1.0));
+        assert!(!default_timing(1.0, 1.0, 0.0, -1.0));
+        assert!(!default_timing(1.0, 1.0, -1.0, 0.0));
+        assert!(!default_timing(1.0, f32::NAN, -1.0, -1.0));
+    }
 }
