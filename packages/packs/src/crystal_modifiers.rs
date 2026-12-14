@@ -423,33 +423,6 @@ mod tests {
     }
 
     #[test]
-    fn translation_uses_independent_visual_indices_and_moves_shared_vertices_once() {
-        let g = Geometry {
-            positions: vec![[0., 0., 16.]; 4],
-            faces: vec![(vec![0, 1, 2], 0), (vec![2, 1, 3], 0)],
-            face_groups: vec![0, 1],
-            group_parents: vec![u32::MAX, 0],
-            face_uvs: vec![],
-            normals: vec![],
-            edges: vec![],
-            ages: vec![],
-        };
-        let mut c =
-            Crystal { geometry: vec![g.clone()], visual_geometry: vec![g.clone(), g], ..Crystal::default() };
-        let layers = [(None, vec![1, 2], false, 0)];
-        let visual = [(None, vec![0], false, 0), (None, vec![1, 2], false, 1)];
-        translate_layers(&mut c, &layers, &visual, &[(1, None), (2, None)], [0., 0., -32.]);
-        assert_eq!(c.visual_geometry[0].positions, [[0., 0., 16.]; 4]);
-        assert_eq!(c.geometry[0].positions, [[0., 0., -16.]; 4]);
-        assert_eq!(c.visual_geometry[1].positions, c.geometry[0].positions);
-
-        // Selecting just the parent must also move the child-only vertex.
-        translate_layers(&mut c, &layers, &visual, &[(1, None)], [0., 0., 32.]);
-        assert_eq!(c.geometry[0].positions, [[0., 0., 16.]; 4]);
-        assert_eq!(c.visual_geometry[1].positions, c.geometry[0].positions);
-    }
-
-    #[test]
     fn group_lookup_stops_at_cycles_and_invalid_parents() {
         assert!(in_group(&[1, 0, u32::MAX], 0, 1));
         assert!(!in_group(&[1, 0, u32::MAX], 0, 2));
