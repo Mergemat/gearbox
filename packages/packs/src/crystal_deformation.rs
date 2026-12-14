@@ -1,3 +1,5 @@
+use crate::crystal::{Geometry, next_age};
+use crate::crystal_modifiers::Layer;
 use crate::reader_math::{angle_approx, matrix_to_quat_values, maxss, minss, quat_matrix};
 
 #[derive(Clone, Copy, Debug)]
@@ -274,59 +276,59 @@ pub(crate) fn read(r: &mut gearbox_gbx::reader::Reader<'_>) -> anyhow::Result<De
     Ok(Deformation { center, half, transform, guides })
 }
 pub(crate) fn apply_layers(
-    geometry: &mut [crate::crystal::Geometry],
-    layers: &[(Option<String>, Vec<u32>, bool, usize)],
+    geometry: &mut [Geometry],
+    layers: &[Layer],
     refs: &[(u32, Option<String>)],
     modifier: &Deformation,
     trigger: bool,
 ) {
-    let mut selected = Vec::<(usize, Vec<usize>)>::new();
+    let mut selected = Vec::new();
     for (group, id) in refs {
         if let Some((_, groups, _, index)) = layers.iter().find(|l| &l.0 == id && l.2 == trigger)
             && let Some(group) = groups.iter().position(|g| g == group)
+            && !selected.contains(&(*index, group))
         {
-            let i = selected.iter().position(|s| s.0 == *index).unwrap_or_else(|| {
-                selected.push((*index, Vec::new()));
-                selected.len() - 1
-            });
-            if !selected[i].1.contains(&group) {
-                selected[i].1.push(group);
-            }
+            selected.push((*index, group));
         }
     }
-    if selected.len() > 1 {
-        todo!("crystal deformation spanning geometry layers");
+    let mut cursor = 0;
+    while cursor < selected.len() {
+        let (index, parent) = selected[cursor];
+        for (group, &p) in geometry[index].group_parents.iter().enumerate() {
+            if p as usize == parent && !selected.contains(&(index, group)) {
+                selected.push((index, group));
+            }
+        }
+        cursor += 1;
     }
-    for (i, groups) in selected {
-        apply(&mut geometry[i], &groups, modifier);
-    }
+    apply(geometry, &selected, modifier);
 }
-fn apply(g: &mut crate::crystal::Geometry, groups: &[usize], modifier: &Deformation) {
-    if g.positions.is_empty() {
-        return;
-    }
-    if modifier.guides.len() != 1 {
-        todo!("multi-guide or implicit crystal deformation");
-    }
-    if g.group_parents.iter().any(|&p| p != u32::MAX) {
-        todo!("nested crystal deformation groups");
-    }
-    if g.face_groups.iter().any(|i| !groups.contains(i)) {
-        todo!("partial-layer crystal deformation");
-    }
+
+fn apply(geometry: &mut [Geometry], selected: &[(usize, usize)], modifier: &Deformation) {
     let mut ids = Vec::new();
-    for &group in groups {
-        for ((face, _), &fg) in g.faces.iter().zip(&g.face_groups) {
+    let mut seen = std::collections::HashSet::new();
+    let mut source_faces = Vec::new();
+    for (part, &(index, group)) in selected.iter().enumerate() {
+        let g = &geometry[index];
+        for (f, &fg) in g.face_groups.iter().enumerate() {
             if fg == group {
-                for &id in face {
-                    if !ids.contains(&id) {
-                        ids.push(id);
+                source_faces.push((part, f));
+                for &v in &g.faces[f].0 {
+                    if seen.insert((index, v)) {
+                        ids.push((index, v));
                     }
                 }
             }
         }
     }
-    let positions: Vec<_> = ids.iter().map(|&i| g.positions[i as usize]).collect();
+    if ids.is_empty() {
+        return;
+    }
+    if modifier.guides.len() != 1 {
+        todo!("multi-guide or implicit crystal deformation");
+    }
+    let at = |&(i, v): &(usize, u32)| geometry[i].positions[v as usize];
+    let positions: Vec<_> = ids.iter().map(at).collect();
     let (mut center, mut half) = bounds(&positions);
     let forward = column(modifier.transform[..9].try_into().unwrap(), 2);
     for i in 0..3 {
@@ -378,17 +380,10 @@ fn apply(g: &mut crate::crystal::Geometry, groups: &[usize], modifier: &Deformat
         }
     }
     let export_center: [f32; 3] = std::array::from_fn(|i| (hi[i] - lo[i]) * 0.5 + lo[i]);
-    let mut source_ids = ids.clone();
-    source_ids.sort_unstable();
-    let mut source_map = vec![0; g.positions.len()];
-    let source: Vec<_> = source_ids
-        .iter()
-        .enumerate()
-        .map(|(new, &old)| {
-            source_map[old as usize] = new as u32;
-            g.positions[old as usize]
-        })
-        .collect();
+    ids.sort_unstable();
+    let source_map: std::collections::HashMap<_, _> =
+        ids.iter().copied().enumerate().map(|(i, v)| (v, i as u32)).collect();
+    let source: Vec<_> = ids.iter().map(at).collect();
     let mut repeated = Vec::with_capacity(source.len() * copies);
     for copy in 0..copies {
         let step = direction.map(|v| width * v);
@@ -405,22 +400,21 @@ fn apply(g: &mut crate::crystal::Geometry, groups: &[usize], modifier: &Deformat
     let mut face_uvs = Vec::new();
     let mut face_groups = Vec::new();
     for copy in 0..copies {
-        for &group in groups {
-            for (i, (face, material)) in g.faces.iter().enumerate() {
-                if g.face_groups[i] != group {
-                    continue;
-                }
-                faces.push((
-                    face.iter()
-                        .map(|&v| source_map[v as usize] + (copy * source.len()) as u32)
-                        .collect::<Vec<_>>(),
-                    *material,
-                ));
-                face_uvs.push(g.face_uvs[i].clone());
-                face_groups.push(group);
-            }
+        for &(part, f) in &source_faces {
+            let index = selected[part].0;
+            let g = &geometry[index];
+            let (face, material) = &g.faces[f];
+            faces.push((
+                face.iter()
+                    .map(|&v| source_map[&(index, v)] + (copy * source.len()) as u32)
+                    .collect::<Vec<_>>(),
+                *material,
+            ));
+            face_uvs.push(g.face_uvs[f].clone());
+            face_groups.push(part);
         }
     }
+    let groups = &(0..selected.len()).collect::<Vec<_>>();
     let mut discard =
         |internal: Vec<bool>, faces: &mut Vec<(Vec<u32>, i32)>, face_groups: &mut Vec<usize>| {
             for i in (0..faces.len()).rev() {
@@ -471,14 +465,66 @@ fn apply(g: &mut crate::crystal::Geometry, groups: &[usize], modifier: &Deformat
     let internal = tiled_caps(&positions, &faces, &face_groups, groups);
     discard(internal, &mut faces, &mut face_groups);
     check_cleanup(&positions, &faces, &face_groups, groups);
-    g.normals = faces.iter().map(|(face, _)| face_normal(&positions, face)).collect();
-    g.positions = positions;
-    g.faces = faces;
-    g.face_uvs = face_uvs;
-    g.face_groups = face_groups;
-    let age = g.ages.first().map_or(0, |a| a.0);
-    g.ages = (0..g.faces.len() as u32).map(|i| (age, i)).collect();
-    g.edges.clear();
+    replace_faces(geometry, selected, &ids, positions, faces, face_uvs, face_groups);
+}
+
+fn replace_faces(
+    geometry: &mut [Geometry],
+    selected: &[(usize, usize)],
+    ids: &[(usize, u32)],
+    positions: Vec<[f32; 3]>,
+    faces: Vec<(Vec<u32>, i32)>,
+    face_uvs: Vec<Vec<[f32; 2]>>,
+    face_groups: Vec<usize>,
+) {
+    let mut age = next_age(geometry);
+    let mut involved = Vec::new();
+    for &(i, _) in selected {
+        if !involved.contains(&i) {
+            involved.push(i);
+        }
+    }
+    for &i in &involved {
+        let g = &mut geometry[i];
+        let removed: Vec<_> = g
+            .face_groups
+            .iter()
+            .enumerate()
+            .filter_map(|(f, &group)| selected.contains(&(i, group)).then_some(f))
+            .collect();
+        if removed.len() == g.faces.len() && involved.len() == 1 {
+            age = g.ages.first().map_or(0, |a| a.0);
+        }
+        g.remove_faces(&removed);
+        if g.faces.is_empty() {
+            g.positions.clear();
+            g.edges.clear();
+        } else {
+            let remaining: std::collections::HashSet<_> =
+                g.faces.iter().flat_map(|(face, _)| sides(face)).collect();
+            g.edges.retain(|&[a, b]| remaining.contains(&(a, b)) || remaining.contains(&(b, a)));
+        }
+    }
+    let mut local = Vec::with_capacity(positions.len());
+    for (position, &(index, _)) in positions.into_iter().zip(ids.iter().cycle()) {
+        let g = &mut geometry[index];
+        local.push(g.positions.len() as u32);
+        g.positions.push(position);
+    }
+    for (f, (((mut face, material), uv), part)) in
+        faces.into_iter().zip(face_uvs).zip(face_groups).enumerate()
+    {
+        let (index, group) = selected[part];
+        let g = &mut geometry[index];
+        for v in &mut face {
+            *v = local[*v as usize];
+        }
+        g.normals.push(face_normal(&g.positions, &face));
+        g.faces.push((face, material));
+        g.face_groups.push(group);
+        g.face_uvs.push(uv);
+        g.ages.push((age, f as u32));
+    }
 }
 
 pub(crate) fn face_normal(positions: &[[f32; 3]], face: &[u32]) -> [f32; 3] {
@@ -679,7 +725,6 @@ fn check_cleanup(positions: &[[f32; 3]], faces: &[(Vec<u32>, i32)], face_groups:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crystal::Geometry;
 
     fn strip(x: f32) -> Geometry {
         let positions = vec![[x, 0., 0.], [x, 0.4, 0.], [0., 0.4, 1.], [0., 0., 1.]];
@@ -707,7 +752,7 @@ mod tests {
     fn repeated_seams_are_welded_before_edge_checks() {
         let mut g = strip(0.0015);
         let uvs = g.face_uvs[0].clone();
-        apply(&mut g, &[0], &straight(0.00075, 2.));
+        apply(std::slice::from_mut(&mut g), &[(0, 0)], &straight(0.00075, 2.));
         assert_eq!(g.faces.len(), 2);
         assert_eq!(g.faces[0].0[2], g.faces[1].0[1]);
         assert_eq!(g.faces[0].0[3], g.faces[1].0[0]);
@@ -734,5 +779,59 @@ mod tests {
         faces[0].0.reverse();
         positions[4][2] = 0.1;
         assert_eq!(tiled_caps(&positions, &faces, &[0; 5], &[0]), [false; 5]);
+    }
+
+    #[test]
+    fn layers_share_the_guide_and_keep_local_indices() {
+        let mut geometry = [strip(0.), strip(0.)];
+        for (i, g) in geometry.iter_mut().enumerate() {
+            for p in &mut g.positions {
+                p[2] = (p[2] + i as f32) * 0.5;
+            }
+            g.faces[0].1 = i as i32;
+            g.ages[0] = (i as u32, 0);
+        }
+        let layers = [(Some("a".into()), vec![5], false, 0), (Some("b".into()), vec![5], false, 1)];
+        let refs = [(5, Some("b".into())), (5, Some("a".into()))];
+        apply_layers(&mut geometry, &layers, &refs, &straight(0., 2.), false);
+        let [a, b] = &geometry;
+        for (i, g) in geometry.iter().enumerate() {
+            assert_eq!(g.faces.len(), 2);
+            assert_eq!(g.positions.len(), 8);
+            assert_eq!(g.faces[1].1, i as i32);
+            assert_eq!(g.face_groups, [0, 0]);
+        }
+        assert_eq!(a.positions[0][2], 0.);
+        assert_eq!(a.positions[2], b.positions[1]);
+        assert_eq!(a.positions[4], b.positions[3]);
+        assert_eq!(b.positions[6][2], 2.);
+        assert_eq!(a.ages, [(2, 1), (2, 3)]);
+        assert_eq!(b.ages, [(2, 0), (2, 2)]);
+    }
+
+    #[test]
+    fn nested_selection_preserves_unselected_faces_sharing_an_edge() {
+        let mut g = strip(0.);
+        g.group_parents = vec![u32::MAX, 0, 1, u32::MAX];
+        g.face_groups = vec![2, 3];
+        g.positions.push([1., 0., 1.]);
+        g.faces.push((vec![2, 3, 4], 5));
+        g.face_uvs.push(vec![[0.5, 0.5]; 3]);
+        g.normals.push(face_normal(&g.positions, &g.faces[1].0));
+        g.ages.push((0, 1));
+        g.edges = vec![[0, 1], [2, 3], [3, 4]];
+        let original = g.clone();
+        let layers = [(Some("road".into()), vec![5, 6, 7, 8], false, 0)];
+        let refs = [(5, Some("road".into())), (6, Some("road".into()))];
+        apply_layers(std::slice::from_mut(&mut g), &layers, &refs, &straight(0., 2.), false);
+        assert_eq!(g.group_parents, original.group_parents);
+        assert_eq!(g.face_groups, [3, 2, 2]);
+        assert_eq!(g.faces[0], original.faces[1]);
+        assert_eq!(g.face_uvs[0], original.face_uvs[1]);
+        assert_eq!(g.ages, [(0, 1), (1, 0), (1, 1)]);
+        assert_eq!(g.normals[0], original.normals[1]);
+        assert_eq!(g.positions[2..5], original.positions[2..5]);
+        assert_eq!(g.edges, [[2, 3], [3, 4]]);
+        assert_eq!(g.positions[g.faces[2].0[2] as usize][2], 2.);
     }
 }
