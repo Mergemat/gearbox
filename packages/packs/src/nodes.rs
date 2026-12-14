@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, ensure};
 
@@ -44,15 +44,40 @@ pub fn layout(buf: &[u8]) -> Result<Layout> {
         None => anyhow::bail!("truncated GBX header"),
     };
     ensure!(!head.body_compressed, "LZO-compressed body");
+    let nodes = scan(buf, &head)?;
+    let by_start = nodes.iter().enumerate().map(|(i, n)| (n.start, i)).collect();
+    Ok(Layout { head, nodes, by_start })
+}
+
+struct InlineNode {
+    index: u32,
+    class_id: u32,
+    chunked: bool,
+    versioned: bool,
+}
+
+fn inline_node(buf: &[u8], head: &GbxHead, p: usize) -> Option<InlineNode> {
+    let word = |p: usize| buf.get(p..p + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    let (index, class_id) = (word(p)?, word(p + 4)?);
+    if index == 0 || index >= head.num_nodes || head.refs.contains(&index) || !is_node_class(class_id) {
+        return None;
+    }
+    let start = word(p + 8);
+    Some(InlineNode {
+        index,
+        class_id,
+        chunked: start.is_some_and(|chunk| is_class(chunk & !0xfff)),
+        versioned: start.is_some_and(|version| version <= 0xff),
+    })
+}
+
+fn scan(buf: &[u8], head: &GbxHead) -> Result<Vec<NodeSpan>> {
     let mut nodes = Vec::new();
-    let mut next = 0u32;
-    let advance = |n: &mut u32| {
-        *n += 1;
-        while head.refs.contains(n) {
-            *n += 1;
-        }
-    };
-    advance(&mut next);
+    let mut seen = HashSet::new();
+    let mut next = 1;
+    while head.refs.contains(&next) {
+        next += 1;
+    }
     let main_chunked = buf.len() >= head.body_start + 4
         && is_class(
             u32::from_le_bytes(buf[head.body_start..head.body_start + 4].try_into().unwrap()) & !0xfff,
@@ -94,33 +119,104 @@ pub fn layout(buf: &[u8]) -> Result<Layout> {
             p += 4;
             continue;
         }
-        if p + 8 <= buf.len() {
-            let w = u32::from_le_bytes(buf[p..p + 4].try_into().unwrap());
-            if w == next && w < head.num_nodes {
-                let cid = u32::from_le_bytes(buf[p + 4..p + 8].try_into().unwrap());
-                if is_node_class(cid) {
-                    let chunked = buf
-                        .get(p + 8..p + 12)
-                        .is_some_and(|b| is_class(u32::from_le_bytes(b.try_into().unwrap()) & !0xfff));
-                    nodes.push(NodeSpan { index: w, class_id: cid, start: p + 8, end: None });
-                    if chunked {
-                        stack.push(nodes.len() - 1);
-                    }
-                    advance(&mut next);
-                    p += 8;
-                    continue;
-                }
+        let out_of_order = |n: &InlineNode| (n.chunked || n.versioned) && !seen.contains(&n.index);
+        let overlapped = || {
+            (p + 1..p + 4)
+                .any(|q| inline_node(buf, head, q).is_some_and(|n| n.index == next || out_of_order(&n)))
+        };
+        if let Some(node) = inline_node(buf, head, p)
+            && (node.index == next || out_of_order(&node) && !overlapped())
+        {
+            nodes.push(NodeSpan { index: node.index, class_id: node.class_id, start: p + 8, end: None });
+            if node.chunked {
+                stack.push(nodes.len() - 1);
             }
+            seen.insert(node.index);
+            while head.refs.contains(&next) || seen.contains(&next) {
+                next += 1;
+            }
+            p += 8;
+            continue;
         }
         p += 1;
     }
-    let by_start = nodes.iter().enumerate().map(|(i, n)| (n.start, i)).collect();
-    Ok(Layout { head, nodes, by_start })
+    Ok(nodes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_parent_can_have_a_higher_index_than_its_children() {
+        use gearbox_gbx::reader::FACADE;
+
+        let mut buf = b"GBX\x06\0BUUR".to_vec();
+        let header = [0x090bb000, 0, 4, 1, 0, 0, 4, 0, 2, 0];
+        let body = [
+            0x090bb000, 3, 0x0901d000, 0x0901d003, 1, 0x0400b000, 0x0400100a, FACADE, FACADE, 2, 0x0901d000,
+            3, 0x0901d000, FACADE,
+        ];
+        buf.extend(header.into_iter().chain(body).flat_map(u32::to_le_bytes));
+        let nodes = layout(&buf).unwrap().nodes;
+        assert_eq!(nodes.iter().map(|n| n.index).collect::<Vec<_>>(), [0, 3, 1]);
+        assert_eq!(nodes[0].end, Some(buf.len()));
+        assert_eq!(nodes[1].end, Some(buf.len() - 20));
+        assert_eq!(nodes[2].end, Some(buf.len() - 24));
+    }
+
+    #[test]
+    fn misaligned_bytes_do_not_replace_the_next_node() {
+        use gearbox_gbx::reader::FACADE;
+
+        let words = |w: &[u32]| w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        for out_of_order in [false, true] {
+            let mut buf = b"GBX\x06\0BUUR".to_vec();
+            let count = if out_of_order { 260 } else { 257 };
+            buf.extend(words(&[0x03051000, 0, count, 256 - 2]));
+            buf.extend(words(&[0, 0]));
+            for index in 2..256 {
+                buf.extend(words(&[4, 0, index, 0]));
+            }
+            buf.extend(words(&[0x0304e000]));
+            buf.push(0);
+            buf.extend(words(&[1, 0x03122000, 0x03122002, FACADE]));
+            if out_of_order {
+                buf.extend(words(&[
+                    259, 0x0901d000, 0x0901d003, 257, 0x0400b000, 0x0400100a, FACADE, FACADE,
+                ]));
+                buf.extend(words(&[258, 0x0901d000, 0x0901d003, FACADE]));
+            }
+            buf.extend(words(&[256, 0x03036000, 0x03036000, FACADE, FACADE]));
+            let nodes = layout(&buf).unwrap().nodes;
+            let found: Vec<_> = nodes.iter().map(|n| (n.index, n.class_id)).collect();
+            let mut expected = vec![(0, 0x03051000), (1, 0x03122000)];
+            if out_of_order {
+                expected.extend([(259, 0x0901d000), (257, 0x0400b000), (258, 0x0901d000)]);
+            }
+            expected.push((256, 0x03036000));
+            assert_eq!(found, expected);
+            assert!(nodes.iter().all(|n| n.end.is_some()));
+            assert_eq!(nodes[0].end, Some(buf.len()));
+        }
+    }
+
+    #[test]
+    fn unversioned_data_does_not_replace_a_later_node() {
+        use gearbox_gbx::reader::FACADE;
+
+        let mut buf = b"GBX\x06\0BUUR".to_vec();
+        let words = [
+            0x090bb000, 0, 3, 0, // Header
+            0x090bb000, 2, 0x0a040000, 0x00302060, // Data resembling node 2
+            1, 0x0901e000, 0x09006001, FACADE, 2, 0x09079000, 0x09079001, FACADE, FACADE,
+        ];
+        buf.extend(words.into_iter().flat_map(u32::to_le_bytes));
+        let nodes = layout(&buf).unwrap().nodes;
+        let found: Vec<_> = nodes.iter().map(|n| (n.index, n.class_id)).collect();
+        assert_eq!(found, [(0, 0x090bb000), (1, 0x0901e000), (2, 0x09079000)]);
+        assert_eq!(nodes[0].end, Some(buf.len()));
+    }
 
     #[test]
     fn visual_index_buffer_ignores_a_chunk_id_in_vertex_data() {

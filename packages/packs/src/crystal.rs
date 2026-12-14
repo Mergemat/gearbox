@@ -94,7 +94,7 @@ fn optimized_array(r: &mut Reader, count: usize, bound: usize) -> Result<Vec<u32
         .collect()
 }
 
-fn geometry(r: &mut Reader, materials: usize) -> Result<Geometry> {
+fn geometry(r: &mut Reader) -> Result<Geometry> {
     let v = r.u32()?;
     ensure!((25..=37).contains(&v), "crystal geometry version {v}");
     r.u32()?;
@@ -129,9 +129,7 @@ fn geometry(r: &mut Reader, materials: usize) -> Result<Geometry> {
     }
     let embedded = if v >= 34 { r.bool8()? } else { r.bool32()? };
     ensure!(embedded, "external crystal geometry");
-    if v >= 33 {
-        r.skip(8)?;
-    }
+    let (max_material, max_group) = if v >= 33 { (r.u32()?, r.u32()?) } else { (u32::MAX, u32::MAX) };
     let positions = (0..r.len()?).map(|_| r.vec3()).collect::<Result<Vec<_>>>()?;
     let n = r.len()?;
     let edges = if v < 35 {
@@ -187,8 +185,8 @@ fn geometry(r: &mut Reader, materials: usize) -> Result<Geometry> {
             values
         };
         face_uvs.push(uvs);
-        let material = if v >= 33 && materials > 0 { optimized(r, materials)? as i32 } else { r.i32()? };
-        let group = if v >= 33 { optimized(r, groups)? as usize } else { r.u32()? as usize };
+        let material = optimized(r, max_material as usize)? as i32;
+        let group = optimized(r, max_group as usize)? as usize;
         ensure!(group < groups, "crystal face group {group}/{groups}");
         ensure!(indices.iter().all(|&i| (i as usize) < positions.len()), "crystal face position index");
         faces.push((indices, material));
@@ -431,7 +429,7 @@ fn read_layers(
                         }
                         0 => {
                             let gv = r.u32()?;
-                            let g = geometry(&mut r, out.materials.len())?;
+                            let g = geometry(&mut r)?;
                             let group_ids = (0..r.len()?).map(|_| r.u32()).collect::<Result<Vec<_>>>()?;
                             let (visible, collidable) =
                                 if gv >= 1 { (r.bool32()?, r.bool32()?) } else { (true, true) };
@@ -451,7 +449,7 @@ fn read_layers(
                         }
                         14 => {
                             let tv = r.u32()?;
-                            let g = geometry(&mut r, out.materials.len())?;
+                            let g = geometry(&mut r)?;
                             let group_ids = if tv >= 1 {
                                 (0..r.len()?).map(|_| r.u32()).collect::<Result<Vec<_>>>()?
                             } else {
@@ -615,7 +613,7 @@ fn read_layers(
             }
             0x09003000 => {
                 r.u32()?;
-                let g = geometry(&mut r, out.materials.len())?;
+                let g = geometry(&mut r)?;
                 push_geometry(&mut out.visual_geometry, g.clone());
                 push_geometry(&mut out.geometry, g);
             }
@@ -739,6 +737,30 @@ mod tests {
     use super::*;
     use crate::crystal_modifiers::Layer;
 
+    #[test]
+    fn unassigned_material_keeps_full_width_face_indices() {
+        let mut bytes: Vec<u8> = [37, 0, 0, 0, 1, 0].into_iter().flat_map(u32::to_le_bytes).collect();
+        bytes.push(1);
+        bytes.extend([u32::MAX, 0, 0, 0].into_iter().flat_map(u32::to_le_bytes));
+        bytes.push(1);
+        bytes.extend([u32::MAX, 0, 3].into_iter().flat_map(u32::to_le_bytes));
+        let vertices = [0., 0., 0., 1., 0., 0., 0., 1., 0.];
+        bytes.extend(vertices.into_iter().flat_map(f32::to_le_bytes));
+        bytes.extend([0, 0, 2, 1, 0, 0, 6].into_iter().flat_map(u32::to_le_bytes));
+        bytes.extend([0; 6]);
+        for material in [1, u32::MAX] {
+            bytes.extend([0, 0, 1, 2]);
+            bytes.extend(material.to_le_bytes());
+            bytes.push(0);
+        }
+        bytes.extend(0u32.to_le_bytes());
+        let mut reader = Reader::new(&bytes);
+        let g = geometry(&mut reader).unwrap();
+        assert_eq!(reader.pos(), bytes.len());
+        assert_eq!(g.faces, [(vec![0, 1, 2], 1), (vec![0, 1, 2], -1)]);
+        assert_eq!(g.face_groups, [0, 0]);
+    }
+
     type Run = dyn Fn(&mut Crystal, &mut Vec<Layer>, &[(u32, Option<String>)], &[&str]);
 
     fn faces_newest_first(c: &Crystal) -> Vec<u8> {
@@ -783,7 +805,7 @@ mod tests {
             let params = std::fs::read_to_string(path.join("params.txt")).unwrap();
             let lines: Vec<&str> = params.lines().collect();
             let bytes = std::fs::read(path.join("geometry.bin")).unwrap();
-            let g = geometry(&mut Reader::new(&bytes), lines[2].parse().unwrap()).unwrap();
+            let g = geometry(&mut Reader::new(&bytes)).unwrap();
             let all: Vec<u32> = (0..g.group_parents.len() as u32).collect();
             let groups: Vec<u32> = match lines[1] {
                 "all" => all.clone(),
