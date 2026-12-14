@@ -22,7 +22,7 @@ jobs:
 
   clippy:
     name: Clippy
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
