@@ -26,10 +26,11 @@ pub(crate) struct Layout {
     waypoints: Vec<RaceWaypoint>,
     checkpoints_per_lap: u32,
     spawn: u32,
+    blocks: usize,
 }
 
 pub fn build(map: &gearbox_gbx::Map, assets: &MapAssets<'_>, start: u32, now: u32) -> Result<Gameplay> {
-    Ok(layout(map, assets)?.gameplay(map, start, now))
+    layout(map, assets)?.gameplay(map, start, now, None)
 }
 
 pub(crate) fn layout(map: &gearbox_gbx::Map, assets: &MapAssets<'_>) -> Result<Layout> {
@@ -43,6 +44,7 @@ pub(crate) fn layout(map: &gearbox_gbx::Map, assets: &MapAssets<'_>) -> Result<L
             !assets.assets.block_in(&block.name, environment).block().is_some_and(|info| info.no_respawn);
         landmarks.push(landmark(&kind, block.waypoint.as_ref(), pose, pose, respawn)?);
     }
+    let blocks = landmarks.len();
     let item_waypoints = crate::statics::item_waypoint_tags(map, &assets.assets, assets.packs)?;
     for (item, kind) in map.items.iter().zip(item_waypoints) {
         let Some(kind) = kind else { continue };
@@ -51,12 +53,38 @@ pub(crate) fn layout(map: &gearbox_gbx::Map, assets: &MapAssets<'_>) -> Result<L
     }
     let spawn = select_spawn(&landmarks)?;
     let (waypoints, checkpoints_per_lap) = groups(landmarks);
-    Ok(Layout { waypoints, checkpoints_per_lap, spawn })
+    Ok(Layout { waypoints, checkpoints_per_lap, spawn, blocks })
 }
 
 impl Layout {
-    pub(crate) fn gameplay(&self, map: &gearbox_gbx::Map, start: u32, now: u32) -> Gameplay {
-        let Layout { waypoints, checkpoints_per_lap, spawn } = self.clone();
+    // Recorded block starts come last among blocks. Items keep their original indices.
+    fn recorded_start(&self, index: u32) -> Option<u32> {
+        let starts = |w: &RaceWaypoint| w.flags.contains(WaypointFlags::SPAWN);
+        let i = index as usize;
+        if i >= self.blocks {
+            return starts(self.waypoints.get(i)?).then_some(index);
+        }
+        self.waypoints[..self.blocks]
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, w)| starts(w))
+            .nth(self.blocks - 1 - i)
+            .map(|(i, _)| i as u32)
+    }
+
+    pub(crate) fn gameplay(
+        &self,
+        map: &gearbox_gbx::Map,
+        start: u32,
+        now: u32,
+        start_landmark: Option<u32>,
+    ) -> Result<Gameplay> {
+        let spawn = match start_landmark {
+            None => self.spawn,
+            Some(i) => self.recorded_start(i).with_context(|| format!("invalid start landmark {i}"))?,
+        };
+        let checkpoints_per_lap = self.checkpoints_per_lap;
         let initial_pose = Iso::from_array([0.0; 12]);
         let settings = race::RaceRules {
             start,
@@ -64,14 +92,14 @@ impl Layout {
             checkpoints: checkpoints_per_lap,
             ..Default::default()
         };
-        Gameplay {
+        Ok(Gameplay {
             race: Race {
                 rules: Rules {
                     mode: race::Mode::Race,
                     checkpoints_per_lap,
                     lap_race: map.lap_race,
                     laps: if map.lap_race { map.laps } else { 0 },
-                    waypoints,
+                    waypoints: self.waypoints.clone(),
                     clear_untouched: false,
                 },
                 store: player::store(start),
@@ -83,7 +111,7 @@ impl Layout {
             ghost: Default::default(),
             spawn,
             initial_pose,
-        }
+        })
     }
 }
 
@@ -170,4 +198,18 @@ fn groups(landmarks: Vec<(RaceWaypoint, bool)>) -> (Vec<RaceWaypoint>, u32) {
         }
     }
     (waypoints, checkpoints.len() as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_start_landmarks_can_spawn_in_recorded_order() {
+        let kinds = ["StartFinish", "Checkpoint", "Spawn", "Goal", "Checkpoint", "Spawn", "Goal"];
+        let waypoints = kinds.map(|kind| landmark(kind, None, [0; 12], [0; 12], true).unwrap().0);
+        let layout = Layout { waypoints: waypoints.into(), blocks: 4, checkpoints_per_lap: 0, spawn: 2 };
+        let starts = (0..=7).map(|i| layout.recorded_start(i)).collect::<Vec<_>>();
+        assert_eq!(starts, [None, None, Some(0), Some(2), None, Some(5), None, None]);
+    }
 }

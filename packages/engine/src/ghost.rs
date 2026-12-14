@@ -5,6 +5,7 @@ pub use trig::sin_cos;
 use crate::{Iso, Mat3, Quat, Vec3, vehicle::ghost::Contact};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum PlaybackTarget {
     #[default]
     Client,

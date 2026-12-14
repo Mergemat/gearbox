@@ -180,3 +180,51 @@ fn applied_controls_advance_a_restored_session_without_a_second_steer_limit() {
     assert_eq!(session.vehicle, replay.vehicle);
     assert_eq!(session.body(), replay.body());
 }
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+#[ignore = "requires GBX_TEST_DATA replays 233624 and 216178 and local game packs"]
+fn skinned_turnstiles_follow_dedicated_traces() {
+    use gearbox_engine::{Vec3, ghost::PlaybackTarget};
+    use gearbox_world::{OpenOptions, Prepared};
+
+    let packs = packs();
+    for (id, states) in [
+        (233624, &[(92_930, Vec3::new(-11.961007, 0.15081868, 24.87465))][..]),
+        (
+            216178,
+            &[
+                (17_510, Vec3::new(-136.2143, -0.5954181, 3.7980597)),
+                (17_520, Vec3::new(0.09188303, 4.0567784, 3.070372)),
+                (22_680, Vec3::new(-82.56877, -11.606722, -35.2522)),
+                (28_810, Vec3::new(-110.66286, 0.20936863, 4.794079)),
+            ],
+        ),
+    ] {
+        let replay = Replay::parse(&std::fs::read(data().join(format!("{id}.Replay.Gbx"))).unwrap()).unwrap();
+        let map = replay.embedded_map().unwrap();
+        let record = Record::from_replay(&replay).unwrap();
+        let mut client = record.open(&map, &packs).unwrap();
+        let prepared = Prepared::new_for_target(&map, &packs, PlaybackTarget::DedicatedServer).unwrap();
+        let (bytes, shapes) = prepared.encode();
+        let cached = Prepared::decode(&map, &packs, &bytes, shapes.to_vec()).unwrap();
+        let options = OpenOptions { t0: record.run.t0, seed: record.run.seed, car: None };
+        assert!(cached.open_with_clone_target(options, Some(PlaybackTarget::Client)).is_err());
+        let mut server = cached.open(options).unwrap();
+        client.track_respawns();
+        server.track_respawns();
+        let mut states = states.iter().peekable();
+        for tick in 0..record.run.controls.len() {
+            assert!(record.step(&mut client, tick));
+            assert!(record.step(&mut server, tick));
+            if let Some(&(ms, vel)) = states.next_if(|(ms, _)| *ms == server.race_ms()) {
+                assert_eq!(server.body().vel, vel, "{id} at {ms} ms");
+                assert_eq!(client.body().vel == vel, ms == 17_510);
+                if states.peek().is_none() {
+                    break;
+                }
+            }
+        }
+        assert_eq!(states.next(), None);
+    }
+}

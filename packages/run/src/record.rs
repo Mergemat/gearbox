@@ -22,6 +22,7 @@ pub struct Record {
     pub checkpoints_ms: Vec<i32>,
     pub player: Option<String>,
     pub build: Option<String>,
+    pub start_landmark: Option<u32>,
     playback: Playback,
 }
 
@@ -70,6 +71,7 @@ impl Record {
             checkpoints_ms: Vec::new(),
             player: None,
             build: None,
+            start_landmark: None,
             playback: Playback::Controls,
         })
     }
@@ -87,7 +89,9 @@ impl Record {
         let time_ms = ghost.race_time_ms.context("the ghost didn't finish")?;
         let inputs = ghost.inputs.first().context("the ghost has no inputs")?.decode()?;
         ensure!(!inputs.ticks.is_empty(), "the ghost has no input ticks");
-        let t0 = if inputs.start_offset_ms >= 0 { COUNTDOWN_MS } else { inputs.start_offset_ms };
+        let start = if inputs.start_offset_ms >= 0 { COUNTDOWN_MS } else { inputs.start_offset_ms };
+        // The session starts at least two ticks before the race, even for a −10 ms input offset.
+        let t0 = gearbox_engine::session::Clock::new(start).map_err(anyhow::Error::msg)?.race_ms;
         let offset = i64::from(inputs.start_offset_ms);
         ensure!(
             offset + 10 * inputs.ticks.len() as i64 <= i64::from(i32::MAX),
@@ -96,7 +100,9 @@ impl Record {
         let countdown = ((offset - i64::from(t0)) / 10) as usize;
         let mut respawns = Vec::new();
         let mut actions = vec![0; countdown + inputs.ticks.len()];
-        for event in inputs.events.iter().filter(|e| e.tick != 0) {
+        // The race reads no input before 0 ms, so a respawn recorded during the countdown does nothing.
+        let read = |tick: usize| tick != 0 && offset + 10 * tick as i64 >= 0;
+        for event in inputs.events.iter().filter(|e| read(e.tick)) {
             let (standing, bits) = match event.kind {
                 EventKind::Respawn => (false, 0x20),
                 EventKind::SecondaryRespawn => (true, 0x1000),
@@ -134,6 +140,7 @@ impl Record {
             checkpoints_ms: ghost.checkpoints_ms.iter().flatten().copied().collect(),
             player: ghost.nickname.clone().or_else(|| ghost.login.clone()),
             build: ghost.exe_version.clone(),
+            start_landmark: ghost.start_landmark,
             playback: Playback::Ghost {
                 states: input_states,
                 starting_steer_limit,
@@ -152,7 +159,7 @@ impl Record {
         self.open_target(map, packs, PlaybackTarget::Client)
     }
 
-    /// Use the dedicated server's clone rotations with the host GNU math library.
+    /// Use the dedicated server's obstacle bodies and GNU math for clone rotations.
     /// Pass the replay's `embedded_map()` to include its author tracks.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     pub fn open_for_validation(&self, map: &Map, packs: &PackSet) -> Result<Session> {
@@ -161,8 +168,11 @@ impl Record {
 
     fn open_target(&self, map: &Map, packs: &PackSet, target: PlaybackTarget) -> Result<Session> {
         let options = OpenOptions { t0: self.run.t0, seed: self.run.seed, car: None };
-        let target = self.uses_author_clones().then_some(target);
-        gearbox_world::Prepared::new(map, packs)?.open_with_clone_target(options, target)
+        gearbox_world::Prepared::new_for_target(map, packs, target)?.open_record(
+            options,
+            self.start_landmark,
+            self.uses_author_clones(),
+        )
     }
 
     pub fn drive(&self, map: &Map, packs: &PackSet) -> Result<Driven> {
@@ -324,6 +334,7 @@ mod tests {
             checkpoints_ms: vec![],
             player: None,
             build: Some(build.into()),
+            start_landmark: None,
             playback: Playback::Controls,
         }
     }
@@ -349,8 +360,8 @@ mod tests {
     }
 
     #[test]
-    fn action_presses_do_not_repeat_on_unchanged_input_ticks() {
-        let ghost = Ghost {
+    fn respawns_count_from_the_race_start_by_their_recorded_time() {
+        let mut ghost = Ghost {
             race_time_ms: Some(60),
             inputs: vec![gearbox_gbx::inputs::PlayerInputs {
                 version: 12,
@@ -360,16 +371,50 @@ mod tests {
             }],
             ..Default::default()
         };
+        // Respawn at tick 1 and standing respawn at tick 3. Keep presses at exactly 0 ms.
+        for (start, expected) in [
+            (0, vec![(10, false), (30, true)]),
+            (-10, vec![(0, false), (20, true)]),
+            (-20, vec![(10, true)]),
+            (-30, vec![(0, true)]),
+            (-40, vec![]),
+            (-1530, vec![]),
+        ] {
+            ghost.inputs[0].start_offset_ms = Some(start);
+            let Record { run, respawns, .. } = Record::from_ghost(&ghost).unwrap();
+            let time = |tick: usize| run.t0 + 10 * tick as i32;
+            let pressed: Vec<_> = respawns.iter().map(|r| (time(r.tick), r.standing)).collect();
+            assert_eq!(pressed, expected, "inputs from {start} ms");
+            let actions = run.actions.iter().enumerate().filter(|&(_, &a)| a != 0);
+            let actions: Vec<_> = actions.map(|(tick, &a)| (time(tick), a)).collect();
+            let bits: Vec<_> =
+                expected.iter().map(|&(ms, standing)| (ms, if standing { 0x1000 } else { 0x20 })).collect();
+            assert_eq!(actions, bits);
+        }
+    }
+
+    #[test]
+    fn short_countdown_aligns_controls_and_respawns_with_the_session_clock() {
+        let ghost = Ghost {
+            race_time_ms: Some(20),
+            inputs: vec![gearbox_gbx::inputs::PlayerInputs {
+                version: 12,
+                start_offset_ms: Some(-10),
+                ticks: 3,
+                data: vec![8, 0, 0, 0, 16, 64, 8, 0, 0, 0, 242, 1],
+            }],
+            ..Default::default()
+        };
         let record = Record::from_ghost(&ghost).unwrap();
-        assert_eq!(record.run.action_at(10), 32);
-        assert_eq!(record.run.action_at(20), 0);
-        assert_eq!(record.run.action_at(30), 4096);
-        assert_eq!(record.run.action_at(40), 0);
-        assert_eq!(record.run.action_at(50), 0);
-        assert_eq!(
-            record.respawns,
-            vec![Respawn { tick: 151, standing: false }, Respawn { tick: 153, standing: true }]
-        );
+        assert_eq!(record.run.t0, -20);
+        assert_eq!(record.run.end_ms(), 20);
+        assert_eq!(record.run.at(-20), Controls::default());
+        assert_eq!(record.run.at(-10).gas, 1.0);
+        assert_eq!(record.run.actions, [0, 0, 0x20, 0]);
+        assert_eq!(record.respawns, [Respawn { tick: 2, standing: false }]);
+        let Playback::Ghost { states, .. } = record.playback else { panic!() };
+        assert_eq!(states[0], InputState::default());
+        assert_eq!(states[1].axes[1], 1.0);
     }
 
     #[test]
