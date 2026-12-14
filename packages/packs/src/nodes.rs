@@ -38,6 +38,20 @@ pub(crate) fn visual_indices<'a>(buf: &'a [u8], nodes: &[NodeSpan], start: usize
 const FACADE: [u8; 4] = 0xfacade01u32.to_le_bytes();
 const SPRITE_PARAMS: [u8; 4] = 0x0901_0008u32.to_le_bytes();
 
+// A shared reference can introduce an inline child. Only skip unshared
+// attributes that end exactly at the stream's closing marker.
+fn vertex_stream_end(data: &[u8]) -> Option<usize> {
+    let mut r = gearbox_gbx::reader::Reader::new(data);
+    let count = crate::vertex::header(&mut r).ok()?;
+    if r.u32().ok()? != u32::MAX {
+        return None;
+    }
+    for (_, _, bytes) in crate::vertex::declarations(&mut r, count).ok()? {
+        r.skip(bytes).ok()?;
+    }
+    data[r.pos()..].starts_with(&FACADE).then_some(r.pos())
+}
+
 pub fn layout(buf: &[u8]) -> Result<Layout> {
     let head = match parse_head(buf) {
         Some(h) => h?,
@@ -89,6 +103,13 @@ fn scan(buf: &[u8], head: &GbxHead) -> Result<Vec<NodeSpan>> {
     }
     let mut p = head.body_start;
     while p + 4 <= buf.len() {
+        if let Some(&i) = stack.last()
+            && nodes[i].start == p
+            && nodes[i].class_id == crate::vertex::CLASS
+            && let Some(size) = vertex_stream_end(&buf[p..])
+        {
+            p += size;
+        }
         if buf.get(p..p + 8) == Some(&[4, 0x30, 0, 9, b'P', b'I', b'K', b'S']) {
             let size = buf.get(p + 8..p + 12).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
             let end = size.and_then(|n| (p + 12).checked_add(n)).filter(|&e| e <= buf.len());
@@ -249,6 +270,38 @@ mod tests {
             assert_eq!(found, [(0, 0x090bb000), (1, 0x0901e000), (2, 0x09079000)]);
             assert_eq!(nodes[0].end, Some(buf.len()));
         }
+    }
+
+    #[test]
+    fn packed_attributes_do_not_introduce_nodes_or_end_the_stream() {
+        use gearbox_gbx::reader::FACADE;
+
+        let mut buf = b"GBX\x06\0BUUR".to_vec();
+        let header = [0x0901e000, 0, 4, 0, 0x0900600f, 1, 0x09056000];
+        let stream = [0x09056000, 1, 4, 1, u32::MAX, 1, 0x10a01c12, 0x80, 0x240000, 1];
+        let packed = [3, 0x08010000, 0x08010008, FACADE];
+        let end = [FACADE, 2, 0x090fd000, 0x090fd000, FACADE, FACADE];
+        let words = header.into_iter().chain(stream).chain(packed).chain(end);
+        buf.extend(words.flat_map(u32::to_le_bytes));
+        let nodes = layout(&buf).unwrap().nodes;
+        assert_eq!(nodes.iter().map(|n| n.index).collect::<Vec<_>>(), [0, 1, 2]);
+        assert_eq!(nodes[1].end, Some(buf.len() - 20));
+        assert_eq!(nodes[0].end, Some(buf.len()));
+    }
+
+    #[test]
+    fn shared_vertex_stream_keeps_its_inline_child() {
+        use gearbox_gbx::reader::FACADE;
+
+        let mut buf = b"GBX\x06\0BUUR".to_vec();
+        let parent = [0x09056000, 0, 2, 0, 0x09056000, 2, 1, 1];
+        let child = [1, 0x09056000, 0x09056000, 2, 1, 1, u32::MAX, 1, 0x400, 0, 1];
+        let words = parent.into_iter().chain(child).chain([0, 0, 0, FACADE, FACADE]);
+        buf.extend(words.flat_map(u32::to_le_bytes));
+        let nodes = layout(&buf).unwrap().nodes;
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[1].end, Some(buf.len() - 4));
+        assert_eq!(nodes[0].end, Some(buf.len()));
     }
 
     #[test]

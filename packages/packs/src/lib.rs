@@ -32,6 +32,7 @@ pub mod solid;
 pub mod block_triggers;
 
 pub mod crystal_modifiers;
+mod vertex;
 pub mod visual;
 
 mod crystal_deformation;

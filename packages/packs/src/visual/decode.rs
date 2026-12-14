@@ -55,26 +55,12 @@ fn rgba(v: u32) -> [f32; 4] {
 fn stream(ctx: &Ctx<'_>, start: usize, mesh: &mut Mesh, depth: usize) -> Result<()> {
     ensure!(depth < 16, "shared stream recursion");
     let mut r = cursor(ctx.buf, start)?;
-    ensure!(r.u32()? == 0x09056000, "vertex stream chunk");
-    let version = r.u32()?;
-    ensure!((1..=2).contains(&version), "vertex stream version {version}");
-    let count = r.len()?;
-    r.u32()?;
+    let count = crate::vertex::header(&mut r)?;
     let shared = reference(ctx, &mut r)?;
     if !matches!(shared, NodeLink::Null) {
         return stream(ctx, resolve_start(ctx, shared)?, mesh, depth + 1);
     }
-    let mut decls = Vec::new();
-    for _ in 0..r.len()? {
-        let flags = r.u32()?;
-        let flags2 = r.u32()?;
-        if flags2 & 0xffc != 0 {
-            r.skip(4)?;
-        }
-        decls.push((flags & 511, flags >> 9 & 511));
-    }
-    r.bool32()?;
-    for (semantic, ty) in decls {
+    for (semantic, ty, bytes) in crate::vertex::declarations(&mut r, count)? {
         match (semantic, ty) {
             (4, 5) => {
                 mesh.joint_indices = (0..count).map(|_| Ok(r.u32()?.to_le_bytes())).collect::<Result<_>>()?;
@@ -106,16 +92,7 @@ fn stream(ctx: &Ctx<'_>, start: usize, mesh: &mut Mesh, depth: usize) -> Result<
                 mesh.colors.resize_with(mesh.colors.len().max(channel + 1), Vec::new);
                 mesh.colors[channel] = (0..count).map(|_| Ok(rgba(r.u32()?))).collect::<Result<_>>()?;
             }
-            _ => {
-                let size = match ty {
-                    1 => 8,
-                    2 => 12,
-                    3 => 16,
-                    4 | 5 | 14 => 4,
-                    _ => bail!("vertex type {ty}, semantic {semantic}"),
-                };
-                r.skip(size * count)?;
-            }
+            _ => r.skip(bytes)?,
         }
     }
     Ok(())
