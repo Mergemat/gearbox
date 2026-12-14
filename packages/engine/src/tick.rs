@@ -1,10 +1,11 @@
 use crate::{
-    arena,
+    ShapeId, arena,
     collision::{DynaCollision, Geometry},
     dyna::Tick,
     race::{self, replay::InputState},
     session::{Controls, Session},
-    vehicle::{before, post, step, vis},
+    shape::Shape,
+    vehicle::{before, contacts::TriggerContact, post, step, vis},
 };
 
 pub const DT: f32 = 0.010000001;
@@ -16,12 +17,11 @@ impl Session {
         self.arena_begin(now);
         self.apply_controls(now, controls);
         self.before_dyna(now);
-        let frames = self.vehicle_substeps(now);
-        self.dyna_step(now);
+        let triggers = self.physics(now);
         self.after_dyna();
         self.post(now);
         let crossed = self.respawns.is_some().then(|| self.crossing_waypoints().len());
-        self.race_contacts(now, &frames);
+        self.race_contacts(now, &triggers);
         if let Some(crossed) = crossed {
             self.remember_for_respawn(now, crossed);
         }
@@ -93,20 +93,47 @@ impl Session {
         }
     }
 
-    fn vehicle_substeps(&mut self, now: u32) -> Vec<step::CollisionFrame> {
+    fn physics(&mut self, now: u32) -> Vec<TriggerContact> {
         self.continuous();
-        self.rebuild_entries();
-        let contacts = self.config.ghosts.contacts(self.clock.race_ms as f32 * 0.001);
-        let mut context = self.step_context(now);
-        context.ghost_contacts = &contacts;
-        step::substeps(&mut context)
+        let active = step::prepare_substeps(&mut self.vehicle, &self.dyna);
+        if !active || !step::collision_enabled(&self.vehicle, now) || !self.reuse_vehicle_entries() {
+            self.rebuild_entries();
+        }
+        let mut triggers = Vec::new();
+        let mut last_sample = None;
+        if active {
+            let contacts = self.config.ghosts.contacts(self.clock.race_ms as f32 * 0.001);
+            let mut context = self.step_context(now);
+            context.ghost_contacts = &contacts;
+            step::for_each_substep(&mut context, |mut frame, work| {
+                last_sample = Some(frame.time_ns);
+                triggers.append(&mut frame.output.triggers);
+                work.vehicle_records = frame.contacts.recycle();
+                frame.output.pushes.clear();
+                work.pushes = frame.output.pushes;
+            });
+        }
+        self.dyna_step(now, last_sample);
+        triggers
     }
 
-    fn dyna_step(&mut self, now: u32) {
-        self.dyna.step(
-            Tick { ms: now, dt: DT },
-            &mut DynaCollision { world: &self.world, state: &mut self.state, manager: self.config.manager },
-        );
+    fn dyna_step(&mut self, now: u32, last_sample: Option<i64>) {
+        let tick = Tick { ms: now, dt: DT };
+        let current = last_sample == Some(now as i64 * 1_000_000)
+            && self.dyna.constraints.iter().all(|row| {
+                row.body.0 != self.vehicle.body
+                    && self.dyna.body(row.body).item.is_none_or(|item| {
+                        Some(item) != self.vehicle.item
+                            && matches!(self.state.dynamic_item[item.index()].shape, ShapeId::Shared(_))
+                    })
+            });
+        let mut collision =
+            DynaCollision { world: &self.world, state: &mut self.state, manager: self.config.manager };
+        if current {
+            self.dyna.finish_step(tick, &mut collision);
+        } else {
+            self.dyna.step(tick, &mut collision);
+        }
     }
 
     fn after_dyna(&mut self) {
@@ -182,35 +209,86 @@ impl Session {
         self.state.collision_world[self.config.manager].update_continuous(&mut self.state.dynamic_item);
     }
 
-    fn rebuild_entries(&mut self) {
-        let (entries, ranges) = self.state.collision_world[self.config.manager]
-            .rebuild_entries(Geometry::new(&self.world, &self.state));
-        self.state.collision_world[self.config.manager].shape_entries = 0..entries.len() as u32;
-        self.state.shape_entry = entries;
-        for (index, start, count) in ranges {
-            let item = &mut self.state.dynamic_item[index as usize];
-            item.entry_start = start;
-            item.entry_count = count;
+    fn reuse_vehicle_entries(&self) -> bool {
+        let Some(id) = self.vehicle.item else { return false };
+        let manager = &self.state.collision_world[self.config.manager];
+        let entries = &self.state.shape_entry;
+        let Some((&last, moving)) = manager.discrete_items.split_last() else { return false };
+        if last != id || manager.shape_entries != (0..entries.len() as u32) {
+            return false;
         }
+        let item = &self.state.dynamic_item[id.index()];
+        if item.layer == 0
+            || item.entry_start as usize != moving.len()
+            || moving.len() + item.entry_count as usize != entries.len()
+        {
+            return false;
+        }
+        let geometry = Geometry::new(&self.world, &self.state);
+        if !moving.is_empty() {
+            if moving.len() != self.dyna.constraints.len() {
+                return false;
+            }
+            for (i, (&other, row)) in moving.iter().zip(&self.dyna.constraints).enumerate() {
+                let moving_item = &self.state.dynamic_item[other.index()];
+                let entry = &entries[i];
+                if self.dyna.body(row.body).item != Some(other)
+                    || moving_item.layer == 0
+                    || moving_item.entry_start as usize != i
+                    || moving_item.entry_count != 1
+                    || entry.item != Some(other.into())
+                    || entry.shape != moving_item.shape
+                    || entry.tag != crate::static_world::NO_CHILD_TAG
+                    || !matches!(geometry.shape(entry.shape), Shape::Mesh(_) | Shape::Convex(_))
+                {
+                    return false;
+                }
+            }
+        }
+        let entries = &entries[moving.len()..];
+        let Shape::CompoundInstance(instance) = geometry.shape(item.shape) else {
+            return false;
+        };
+        let Shape::Compound(base) = geometry.shape(instance.base) else { return false };
+        entries.len() == instance.tags.len()
+            && entries.iter().enumerate().all(|(i, e)| {
+                matches!(e.shape, ShapeId::Ellipsoid(_) | ShapeId::Sphere(_))
+                    && e.shape == base.children[i]
+                    && e.tag == instance.tags[i]
+                    && e.item == Some(id.into())
+            })
     }
 
-    fn race_contacts(&mut self, now: u32, frames: &[step::CollisionFrame]) {
+    fn rebuild_entries(&mut self) {
+        let mut entries = std::mem::take(&mut self.state.shape_entry);
+        entries.clear();
+        for &id in &self.state.collision_world[self.config.manager].discrete_items {
+            let geometry = Geometry::new(&self.world, &self.state);
+            if let Some((start, count)) = geometry.add_item_entries(id, &mut entries) {
+                let item = &mut self.state.dynamic_item[id.index()];
+                item.entry_start = start;
+                item.entry_count = count;
+            }
+        }
+        self.state.collision_world[self.config.manager].shape_entries = 0..entries.len() as u32;
+        self.state.shape_entry = entries;
+    }
+
+    fn race_contacts(&mut self, now: u32, triggers: &[TriggerContact]) {
         let geometry = Geometry::new(&self.world, &self.state);
         let mut raw = Vec::new();
-        for frame in frames {
-            for contact in &frame.output.triggers {
-                if geometry.entry(contact.contact.source_entry()).tag != crate::static_world::NO_CHILD_TAG {
-                    continue;
-                }
-                let Some(item) = contact.item.static_item() else {
-                    continue;
-                };
-                raw.push(race::trigger::Contact {
-                    item: item.0,
-                    vehicle: crate::ids::VehicleId::new(0),
-                    time: contact.time,
-                });
+        for contact in triggers {
+            if geometry.entry(contact.contact.source_entry()).tag != crate::static_world::NO_CHILD_TAG {
+                continue;
             }
+            let Some(item) = contact.item.static_item() else {
+                continue;
+            };
+            raw.push(race::trigger::Contact {
+                item: item.0,
+                vehicle: crate::ids::VehicleId::new(0),
+                time: contact.time,
+            });
         }
         let mut contacts = race::Contacts::default();
         contacts.begin();

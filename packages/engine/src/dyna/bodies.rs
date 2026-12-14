@@ -33,6 +33,7 @@ impl Default for Handles {
 }
 
 impl Handles {
+    #[inline]
     pub fn slot(&self, handle: BodyHandle) -> u32 {
         assert_eq!(self.next[handle.0 as usize], ACTIVE_HANDLE, "inactive body handle");
         self.slots[handle.0 as usize]
@@ -139,20 +140,20 @@ impl BodyState {
     pub fn kinematic(current: Iso, past: Iso, dt: f32) -> Self {
         let a = crate::Quat::from_mat3(&past.rot);
         let b = crate::Quat::from_mat3(&current.rot);
-        let inv = 1.0 / dt;
-        Self {
-            rot: current.rot,
-            pos: current.pos,
-            quat: b,
-            vel: Vec3::new(
-                inv * (current.pos.x - past.pos.x),
-                inv * (current.pos.y - past.pos.y),
-                inv * (current.pos.z - past.pos.z),
-            ),
-            ang_vel: a.angular_velocity_to(b, dt),
-        }
+        Self { rot: current.rot, quat: b, ang_vel: a.angular_velocity_to(b, dt), ..Default::default() }
+            .translated(current.pos, past.pos, dt)
     }
 
+    #[inline]
+    pub(super) fn translated(mut self, current: Vec3, past: Vec3, dt: f32) -> Self {
+        let inv = 1.0 / dt;
+        self.pos = current;
+        self.vel =
+            Vec3::new(inv * (current.x - past.x), inv * (current.y - past.y), inv * (current.z - past.z));
+        self
+    }
+
+    #[inline]
     pub fn point_velocity(&self, p: Vec3) -> Vec3 {
         let r = p - self.pos;
         let w = self.ang_vel;
@@ -176,10 +177,12 @@ impl BodyState {
 }
 
 impl Body {
+    #[inline]
     pub fn center_of_mass(&self) -> Vec3 {
         self.state.pose().transform_y_first(self.model.center())
     }
 
+    #[inline]
     pub fn velocity_at(&self, point: Vec3) -> Vec3 {
         let r = point - self.center_of_mass();
         let w = self.state.ang_vel;
@@ -277,14 +280,17 @@ impl Dyna {
         }
     }
 
+    #[inline]
     pub fn body(&self, h: BodyHandle) -> &Body {
         &self.bodies[self.handles.slot(h) as usize]
     }
+    #[inline]
     pub fn body_mut(&mut self, h: BodyHandle) -> &mut Body {
         let slot = self.handles.slot(h);
         &mut self.bodies[slot as usize]
     }
 
+    #[inline]
     pub fn state(&self, h: BodyHandle) -> &BodyState {
         &self.body(h).state
     }
@@ -300,25 +306,30 @@ impl Dyna {
         b.wake();
     }
 
+    #[inline]
     pub fn add_force(&mut self, h: BodyHandle, force: Vec3) {
         let b = self.body_mut(h);
         b.acc.force += force;
         b.wake();
     }
 
+    #[inline]
     pub fn local_velocity(&self, h: BodyHandle) -> Vec3 {
         local(self.state(h).rot, self.state(h).vel)
     }
 
+    #[inline]
     pub fn local_angular_velocity(&self, h: BodyHandle) -> Vec3 {
         local(self.state(h).rot, self.state(h).ang_vel)
     }
 
+    #[inline]
     pub fn local_force(&self, h: BodyHandle) -> Vec3 {
         let b = self.body(h);
         local(b.state.rot, b.acc.force)
     }
 
+    #[inline]
     pub fn add_local_force(&mut self, h: BodyHandle, force: Vec3) {
         let force = self.state(h).rot * force;
         self.add_force(h, force);
@@ -331,6 +342,7 @@ impl Dyna {
         self.add_force_at(h, force, point);
     }
 
+    #[inline]
     pub fn add_local_torque(&mut self, h: BodyHandle, torque: Vec3) {
         let b = self.body_mut(h);
         b.acc.torque += b.state.rot.transform_y_first(torque);

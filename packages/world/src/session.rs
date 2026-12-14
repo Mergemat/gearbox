@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use gearbox_engine::{
     Iso, State, World, arena,
     dyna::Dyna,
-    ghost::Playback,
+    ghost::{Playback, PlaybackTarget},
     race::RaceRules,
     session::{Clock, Session, SessionConfig, VehicleAssets, VehicleModel},
     static_world::{Shape, StaticWorld},
@@ -92,6 +92,15 @@ impl<'a> Prepared<'a> {
     }
 
     pub fn open(&self, options: OpenOptions) -> Result<Session> {
+        self.open_with_clone_target(options, Some(PlaybackTarget::Client))
+    }
+
+    /// Pass `None` to skip decoding author tracks for a run without clone interactions.
+    pub fn open_with_clone_target(
+        &self,
+        options: OpenOptions,
+        target: Option<PlaybackTarget>,
+    ) -> Result<Session> {
         let clock = Clock::new(options.t0).map_err(anyhow::Error::msg)?;
         let gameplay = self.layout.gameplay(self.map, clock.start, clock.now);
         let mut world = World { water: self.water.clone(), ..World::default() };
@@ -103,7 +112,7 @@ impl<'a> Prepared<'a> {
             spawn_car(&car, &gameplay, clock.now, &mut world, &mut state, &mut dyna)?;
         let models = load_models(self.packs, car, assets, &mut world, &mut state)?;
         state.scene.push(gameplay.scene);
-        let ghosts = crate::ghost::build(self.map)?;
+        let ghosts = crate::ghost::build_for(self.map, target)?;
         let config = session_config(models, &gameplay.settings, gameplay.initial_pose, ghosts);
         Ok(Session {
             world: Arc::new(world),

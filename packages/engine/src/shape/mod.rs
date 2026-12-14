@@ -44,6 +44,7 @@ impl<'a> Geometry<'a> {
         Self { world, state }
     }
 
+    #[inline(always)]
     pub fn shape(self, r: ShapeId) -> Shape<'a> {
         match r {
             ShapeId::Sphere(id) => Shape::Sphere(&self.state.sphere_shape[id.index()]),
@@ -72,8 +73,14 @@ impl<'a> Geometry<'a> {
         }
     }
 
+    #[inline]
     pub fn local_box(self, shape: ShapeId) -> Aabb {
-        match self.shape(shape) {
+        self.local_bounds(self.shape(shape))
+    }
+
+    #[inline(always)]
+    fn local_bounds(self, shape: Shape<'_>) -> Aabb {
+        match shape {
             Shape::Mesh(s) => {
                 if !s.cooked.is_empty() {
                     s.tree.bounds
@@ -95,8 +102,14 @@ impl<'a> Geometry<'a> {
         }
     }
 
+    #[inline]
     pub fn world_box(self, shape: ShapeId, iso: Iso) -> Aabb {
-        match self.shape(shape) {
+        self.world_bounds(self.shape(shape), iso)
+    }
+
+    #[inline(always)]
+    fn world_bounds(self, shape: Shape<'_>, iso: Iso) -> Aabb {
+        match shape {
             Shape::Sphere(s) => Aabb::new(iso.pos, Vec3::new(s.radius, s.radius, s.radius)),
             Shape::CompoundInstance(s) => {
                 let Shape::Compound(base) = self.shape(s.base) else {
@@ -105,7 +118,7 @@ impl<'a> Geometry<'a> {
                 self.compound_box(base, &s.transforms[..base.children.len()], Some(iso))
             }
             Shape::Compound(_) => todo!("compound world box method"),
-            _ => self.local_box(shape).transform(&iso),
+            _ => self.local_bounds(shape).transform(&iso),
         }
     }
 
@@ -124,7 +137,7 @@ impl<'a> Geometry<'a> {
         out
     }
 
-    fn add_entries(
+    pub(crate) fn add_entries(
         self,
         shape: ShapeId,
         iso: Iso,
@@ -140,8 +153,8 @@ impl<'a> Geometry<'a> {
                 };
                 (&base.children[..s.tags.len()], &s.transforms[..s.tags.len()], Some(&s.tags))
             }
-            _ => {
-                out.push(ShapeEntry { shape, iso, item, tag, bounds: self.world_box(shape, iso) });
+            leaf => {
+                out.push(ShapeEntry { shape, iso, item, tag, bounds: self.world_bounds(leaf, iso) });
                 return;
             }
         };
@@ -170,10 +183,14 @@ impl Geometry<'_> {
                 };
                 (&base.children[..s.tags.len()], &s.transforms[..s.tags.len()])
             }
-            _ => {
+            leaf => {
                 let entry = &mut entries[index as usize];
                 entry.iso = iso;
-                entry.bounds = self.world_box(entry.shape, iso);
+                entry.bounds = if entry.shape == shape {
+                    self.world_bounds(leaf, iso)
+                } else {
+                    self.world_box(entry.shape, iso)
+                };
                 return;
             }
         };

@@ -8,9 +8,11 @@ pub struct VehicleBody<'a> {
 }
 
 impl VehicleBody<'_> {
+    #[inline]
     pub fn state(&self) -> BodyState {
         self.dyna.state(self.handle).clone()
     }
+    #[inline]
     pub fn center_of_mass(&self) -> Vec3 {
         self.dyna.body(self.handle).center_of_mass()
     }
@@ -23,12 +25,15 @@ impl VehicleBody<'_> {
 }
 
 impl VehicleBody<'_> {
+    #[inline]
     pub fn local_velocity(&self) -> Vec3 {
         self.dyna.local_velocity(self.handle)
     }
+    #[inline]
     pub fn local_angular_velocity(&self) -> Vec3 {
         self.dyna.local_angular_velocity(self.handle)
     }
+    #[inline]
     pub fn local_force(&self) -> Vec3 {
         self.dyna.local_force(self.handle)
     }
@@ -44,21 +49,26 @@ impl VehicleBody<'_> {
     pub fn set_local_torque(&mut self, torque: Vec3) {
         self.dyna.set_local_torque(self.handle, torque)
     }
+    #[inline]
     pub fn add_force(&mut self, force: Vec3) {
         self.dyna.add_force(self.handle, force)
     }
     pub fn add_torque(&mut self, torque: Vec3) {
         self.dyna.add_torque(self.handle, torque)
     }
+    #[inline]
     pub fn add_local_force(&mut self, force: Vec3) {
         self.dyna.add_local_force(self.handle, force)
     }
+    #[inline]
     pub fn add_local_torque(&mut self, torque: Vec3) {
         self.dyna.add_local_torque(self.handle, torque)
     }
+    #[inline]
     pub fn add_local_force_at(&mut self, force: Vec3, point: Vec3) {
         self.dyna.add_local_force_at(self.handle, force, point)
     }
+    #[inline]
     pub fn velocity_at(&self, point: Vec3) -> Vec3 {
         self.dyna.body(self.handle).velocity_at(point)
     }

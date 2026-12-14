@@ -41,7 +41,6 @@ impl RadixSorter {
         }
         let invalid = self.size & 0x8000_0000 != 0;
         let byte = |i: usize, b: usize| keys[i].to_bits().to_le_bytes()[b] as usize;
-        let mut hist = [[0u32; 256]; 4];
         let mut p = 0usize;
         let mut sorted = true;
         let first = if invalid { 0 } else { self.ranks[0] as usize };
@@ -52,9 +51,6 @@ impl RadixSorter {
             if prev > v {
                 sorted = false;
                 break;
-            }
-            for (b, h) in hist.iter_mut().enumerate() {
-                h[byte(p, b)] += 1;
             }
             prev = v;
             p += 1;
@@ -68,11 +64,11 @@ impl RadixSorter {
             }
             return;
         }
-        while p < keys.len() {
+        let mut hist = [[0u32; 256]; 4];
+        for p in 0..keys.len() {
             for (b, h) in hist.iter_mut().enumerate() {
                 h[byte(p, b)] += 1;
             }
-            p += 1;
         }
         for (j, h) in hist.iter().enumerate() {
             let first = byte(0, j);
@@ -158,11 +154,20 @@ pub fn union_box(a: &mut Aabb, b: Aabb) {
     *a = Aabb::new(Vec3::new(x.0, y.0, z.0), Vec3::new(x.1, y.1, z.1));
 }
 
-#[derive(Clone, Debug, Default)]
-struct Group {
-    keys: Vec<(u32, u32)>,
-    yz: Vec<[f32; 4]>,
-    ids: Vec<u32>,
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Workspace {
+    pub(super) boxes: Vec<Bounds>,
+    pub(super) indices: Vec<u32>,
+    keys: Vec<f32>,
+    groups: [Vec<Entry>; 5],
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Entry {
+    min: u32,
+    max: u32,
+    yz: [f32; 4],
+    id: u32,
 }
 
 fn query_lanes(b: [f32; 4]) -> [f32; 4] {
@@ -172,70 +177,82 @@ fn yz_overlap(b: [f32; 4], q: [f32; 4]) -> bool {
     (0..4).all(|i| !(b[i] < q[i]))
 }
 
-fn complete(group: &Group, pairs: &mut Vec<(u32, u32)>) {
-    let n = group.ids.len();
+fn complete(group: &[Entry], pairs: &mut Vec<(u32, u32)>) {
     let mut running = 0;
-    for i in 0..n {
-        let min = group.keys[i].0;
-        loop {
-            let k = running;
+    for a in group {
+        while group[running].min < a.min {
             running += 1;
-            if group.keys[k].0 >= min {
+        }
+        running += 1;
+        let query = query_lanes(a.yz);
+        for b in &group[running..] {
+            if b.min > a.max {
                 break;
             }
-        }
-        let max = group.keys[i].1;
-        let query = query_lanes(group.yz[i]);
-        let mut j = running;
-        while group.keys[j].0 <= max {
-            if yz_overlap(group.yz[j], query) {
-                pairs.push((group.ids[i], group.ids[j]));
+            if yz_overlap(b.yz, query) {
+                pairs.push((a.id, b.id));
             }
-            j += 1;
         }
-        if running >= n {
+        if running >= group.len() {
             break;
         }
     }
 }
 
-fn bipartite(strict: bool, a: &Group, b: &Group, pairs: &mut Vec<(u32, u32)>) {
-    if b.ids.is_empty() {
-        return;
-    }
+fn bipartite(strict: bool, a: &[Entry], b: &[Entry], pairs: &mut Vec<(u32, u32)>) {
     let mut running = 0;
-    for i in 0..a.ids.len() {
-        let min = a.keys[i].0;
-        loop {
-            let k = b.keys[running].0;
-            let beyond_min = if strict { k >= min } else { k > min };
+    for entry in a {
+        while let Some(next) = b.get(running) {
+            let beyond_min = if strict { next.min >= entry.min } else { next.min > entry.min };
             if beyond_min {
                 break;
             }
             running += 1;
         }
-        let max = a.keys[i].1;
-        let query = query_lanes(a.yz[i]);
-        let mut j = running;
-        while b.keys[j].0 <= max {
-            if yz_overlap(b.yz[j], query) {
-                pairs.push((a.ids[i], b.ids[j]));
-            }
-            j += 1;
-        }
-        if running >= b.ids.len() {
+        if running >= b.len() {
             break;
+        }
+        let query = query_lanes(entry.yz);
+        for other in &b[running..] {
+            if other.min > entry.max {
+                break;
+            }
+            if yz_overlap(other.yz, query) {
+                pairs.push((entry.id, other.id));
+            }
         }
     }
 }
 
 pub fn box_pruning(sorter: &mut RadixSorter, boxes: &[Bounds]) -> Vec<(u32, u32)> {
+    let mut pairs = Vec::new();
+    prune(sorter, boxes, &mut Vec::new(), &mut Default::default(), &mut pairs);
+    pairs
+}
+
+impl Workspace {
+    pub(super) fn prune(&mut self, sorter: &mut RadixSorter, pairs: &mut Vec<(u32, u32)>) {
+        prune(sorter, &self.boxes, &mut self.keys, &mut self.groups, pairs);
+        self.keys.clear();
+        for group in &mut self.groups {
+            group.clear();
+        }
+    }
+}
+
+fn prune(
+    sorter: &mut RadixSorter,
+    boxes: &[Bounds],
+    keys: &mut Vec<f32>,
+    groups: &mut [Vec<Entry>; 5],
+    pairs: &mut Vec<(u32, u32)>,
+) {
     let Some(first) = boxes.first() else {
-        return Vec::new();
+        return;
     };
     let mut lo = [first.min.y, first.min.z];
     let mut hi = [first.max.y, first.max.z];
-    let mut keys = Vec::with_capacity(boxes.len() + 1);
+    keys.reserve(boxes.len() + 1);
     keys.push(first.min.x);
     for b in &boxes[1..] {
         keys.push(b.min.x);
@@ -243,44 +260,69 @@ pub fn box_pruning(sorter: &mut RadixSorter, boxes: &[Bounds]) -> Vec<(u32, u32)
         hi = [maxss(hi[0], b.max.y), maxss(hi[1], b.max.z)];
     }
     keys.push(f32::MAX);
-    sorter.sort(&keys);
+    sorter.sort(keys);
     let cy = (lo[0] + hi[0]) * 0.5;
     let cz = (lo[1] + hi[1]) * 0.5;
-    let mut group_ids = Vec::with_capacity(boxes.len());
-    for b in boxes {
-        let code = ((cz > b.max.z) as usize) << 3
-            | ((b.min.z > cz) as usize) << 2
-            | ((cy > b.max.y) as usize) << 1
-            | (b.min.y > cy) as usize;
-        group_ids.push(SPLIT_GROUP[code] as usize);
-    }
-    let mut groups: [Group; 5] = std::array::from_fn(|_| Group::default());
     let encode = |v: f32| {
         let bits = v.to_bits();
         bits ^ (((bits as i32) >> 31) as u32 | 0x8000_0000)
     };
     for &rank in &sorter.ranks[..boxes.len()] {
         let b = boxes[rank as usize];
-        let g = &mut groups[group_ids[rank as usize]];
-        g.keys.push((encode(b.min.x + 0.0), encode(b.max.x + 0.0)));
-        g.yz.push([-b.min.y, -b.min.z, b.max.y, b.max.z]);
-        g.ids.push(rank);
+        let code = ((cz > b.max.z) as usize) << 3
+            | ((b.min.z > cz) as usize) << 2
+            | ((cy > b.max.y) as usize) << 1
+            | (b.min.y > cy) as usize;
+        let g = &mut groups[SPLIT_GROUP[code] as usize];
+        g.push(Entry {
+            min: encode(b.min.x + 0.0),
+            max: encode(b.max.x + 0.0),
+            yz: [-b.min.y, -b.min.z, b.max.y, b.max.z],
+            id: rank,
+        });
     }
-    for g in &mut groups {
-        g.keys.extend([(u32::MAX, 0); 6]);
-    }
-    let mut pairs = Vec::new();
-    for g in &groups {
-        complete(g, &mut pairs);
+    for g in groups.iter() {
+        complete(g, pairs);
     }
     for g in 0..4 {
-        if groups[g].ids.is_empty() || groups[4].ids.is_empty() {
+        if groups[g].is_empty() || groups[4].is_empty() {
             continue;
         }
-        bipartite(true, &groups[g], &groups[4], &mut pairs);
-        bipartite(false, &groups[4], &groups[g], &mut pairs);
+        bipartite(true, &groups[g], &groups[4], pairs);
+        bipartite(false, &groups[4], &groups[g], pairs);
     }
-    pairs
 }
 
 const SPLIT_GROUP: [u8; 16] = [4, 4, 4, 0xff, 4, 3, 2, 0xff, 4, 1, 0, 0xff, 0xff, 0xff, 0xff, 0xff];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordered_pairs_survive_group_and_count_changes() {
+        let bounds = |x, y, z, side| {
+            let min = Vec3::new(x, y, z);
+            Bounds { min, max: min + Vec3::new(side, side, side) }
+        };
+        let low = bounds(-2.0, -3.0, -3.0, 2.0);
+        let middle = bounds(-2.0, -2.0, -2.0, 4.0);
+        let high = bounds(1.0, 1.0, 1.0, 2.0);
+        let mut sorter = RadixSorter::default();
+        let mut work = Workspace::default();
+        let mut pairs = Vec::new();
+        let mut check = |boxes: &[Bounds], expected: &[(u32, u32)]| {
+            work.boxes.clear();
+            work.boxes.extend_from_slice(boxes);
+            pairs.clear();
+            work.prune(&mut sorter, &mut pairs);
+            assert_eq!(pairs, expected);
+        };
+        check(&[high, middle, low, low], &[(3, 2), (3, 1), (2, 1), (1, 0)]);
+        check(&[high, middle, low, low], &[(3, 2), (3, 1), (2, 1), (1, 0)]);
+        check(&[], &[]);
+        check(&[low], &[]);
+        check(&[high, low], &[]);
+        check(&[low, middle, high], &[(0, 1), (1, 2)]);
+    }
+}

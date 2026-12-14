@@ -16,6 +16,7 @@ impl Aabb {
         Self { center, half }
     }
 
+    #[inline]
     pub fn transform(&self, t: &Iso) -> Aabb {
         Aabb::new(t.transform_point(self.center), t.rot.abs() * self.half)
     }

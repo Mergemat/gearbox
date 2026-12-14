@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use gearbox_engine::{Controls, Session, race::replay::InputState};
+use gearbox_engine::{Controls, Session, ghost::PlaybackTarget, race::replay::InputState};
 use gearbox_gbx::inputs::{DecodedInputs, EventKind};
 use gearbox_gbx::{Ghost, Map, Replay};
 use gearbox_packs::packs::PackSet;
@@ -28,7 +28,7 @@ pub struct Record {
 #[derive(Clone, Debug, PartialEq)]
 enum Playback {
     Controls,
-    Ghost { states: Vec<InputState>, starting_steer_limit: Option<(usize, f32)> },
+    Ghost { states: Vec<InputState>, starting_steer_limit: Option<(usize, f32)>, author_clones: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,7 +134,11 @@ impl Record {
             checkpoints_ms: ghost.checkpoints_ms.iter().flatten().copied().collect(),
             player: ghost.nickname.clone().or_else(|| ghost.login.clone()),
             build: ghost.exe_version.clone(),
-            playback: Playback::Ghost { states: input_states, starting_steer_limit },
+            playback: Playback::Ghost {
+                states: input_states,
+                starting_steer_limit,
+                author_clones: ghost.validate_with_clones,
+            },
         })
     }
 
@@ -145,7 +149,20 @@ impl Record {
     }
 
     pub fn open(&self, map: &Map, packs: &PackSet) -> Result<Session> {
-        gearbox_world::open(map, packs, OpenOptions { t0: self.run.t0, seed: self.run.seed, car: None })
+        self.open_target(map, packs, PlaybackTarget::Client)
+    }
+
+    /// Use the dedicated server's clone rotations with the host GNU math library.
+    /// Pass the replay's `embedded_map()` to include its author tracks.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub fn open_for_validation(&self, map: &Map, packs: &PackSet) -> Result<Session> {
+        self.open_target(map, packs, PlaybackTarget::DedicatedServer)
+    }
+
+    fn open_target(&self, map: &Map, packs: &PackSet, target: PlaybackTarget) -> Result<Session> {
+        let options = OpenOptions { t0: self.run.t0, seed: self.run.seed, car: None };
+        let target = self.uses_author_clones().then_some(target);
+        gearbox_world::Prepared::new(map, packs)?.open_with_clone_target(options, target)
     }
 
     pub fn drive(&self, map: &Map, packs: &PackSet) -> Result<Driven> {
@@ -186,8 +203,16 @@ impl Record {
         }
     }
 
+    fn uses_author_clones(&self) -> bool {
+        !matches!(self.playback, Playback::Ghost { author_clones: false, .. })
+    }
+
     pub fn step(&self, session: &mut Session, tick: usize) -> bool {
         session.seed = self.run.seed;
+        // A caller can also supply a session opened independently of this record.
+        if tick == 0 && !self.uses_author_clones() && !session.config.ghosts.clones.is_empty() {
+            std::sync::Arc::make_mut(&mut session.config).ghosts = Default::default();
+        }
         if let Playback::Ghost { starting_steer_limit: Some((start, limit)), .. } = &self.playback
             && tick == *start
         {
@@ -301,6 +326,26 @@ mod tests {
             build: Some(build.into()),
             playback: Playback::Controls,
         }
+    }
+
+    #[test]
+    fn only_ghost_playback_requires_the_clone_validation_flag() {
+        let mut ghost = Ghost {
+            race_time_ms: Some(10),
+            inputs: vec![gearbox_gbx::inputs::PlayerInputs {
+                version: 12,
+                start_offset_ms: Some(0),
+                ticks: 1,
+                data: vec![0; 10],
+            }],
+            ..Default::default()
+        };
+        let original = Record::from_ghost(&ghost).unwrap();
+        ghost.validate_with_clones = true;
+        let with_clones = Record::from_ghost(&ghost).unwrap();
+        assert!(!original.uses_author_clones());
+        assert!(with_clones.uses_author_clones());
+        assert!(Record::from_run(original.run).unwrap().uses_author_clones());
     }
 
     #[test]

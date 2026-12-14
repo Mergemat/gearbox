@@ -47,9 +47,13 @@ pub fn vehicle_contacts(ctx: &mut ForceCtx<'_>, model: &ImpactModel, list: &mut 
     list.sort(geometry);
     let initial_yaw =
         if ctx.tuning.impact_yaw_enabled != 0 { ctx.body.local_angular_velocity().y } else { 0.0 };
-    let mut out = Output::default();
-    let mut contacts = Vec::new();
-    let mut weights = Vec::new();
+    let mut pushes = std::mem::take(&mut ctx.body.dyna.work.pushes);
+    pushes.clear();
+    let mut out = Output { pushes, triggers: Vec::new() };
+    let mut contacts = std::mem::take(&mut ctx.body.dyna.work.impulses);
+    let mut weights = std::mem::take(&mut ctx.body.dyna.work.weights);
+    contacts.clear();
+    weights.clear();
     let (mut solve, mut volume_contact) = (false, false);
     for source in list.as_mut_slice() {
         let other = geometry.entry(source.other_entry()).item.expect("entry without item");
@@ -105,6 +109,10 @@ pub fn vehicle_contacts(ctx: &mut ForceCtx<'_>, model: &ImpactModel, list: &mut 
         flags.set(ContactFlags::SOLVED, true);
         ctx.vehicle.contact_solve_residual = residual.abs();
     }
+    contacts.clear();
+    weights.clear();
+    ctx.body.dyna.work.impulses = contacts;
+    ctx.body.dyna.work.weights = weights;
     ctx.vehicle.flags = flags.0;
     let mut controls = ControlFlags(ctx.vehicle.control_flags);
     controls.set(ControlFlags::VOLUME_CONTACT, volume_contact);

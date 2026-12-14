@@ -670,19 +670,10 @@ pub struct Request {
 #[derive(Default)]
 struct Cache {
     track: track::Cache,
-    prefix: Mutex<Option<Prefix>>,
-}
-
-struct Prefix {
-    origin: Arc<Savestate>,
-    seed: Option<u32>,
-    controls: Vec<[u32; 3]>,
-    state: Arc<Savestate>,
+    replay: Mutex<gearbox_engine::ReplayCache>,
 }
 
 impl Cache {
-    // A goal edit usually leaves every tick leading to the search window intact.
-    // Fixed placements also change the state, so replay those from the origin.
     fn reach(
         &self,
         origin: &Arc<Savestate>,
@@ -694,22 +685,10 @@ impl Cache {
         if placement.is_some() {
             return reach(origin, inputs, tick, placement).map(Arc::new);
         }
-        let controls = (0..tick).map(|k| inputs.at(race_ms0 + 10 * k as i32).bits());
-        if let Some(p) = self.prefix.lock().unwrap().as_ref()
-            && Arc::ptr_eq(&p.origin, origin)
-            && p.seed == inputs.seed
-            && p.controls.len() == tick
-            && controls.clone().eq(p.controls.iter().copied())
-        {
-            return Ok(p.state.clone());
-        }
-        let state = Arc::new(reach(origin, inputs, tick, None)?);
-        *self.prefix.lock().unwrap() = Some(Prefix {
-            origin: origin.clone(),
-            seed: inputs.seed,
-            controls: controls.collect(),
-            state: state.clone(),
-        });
+        let controls = (0..tick).map(|k| inputs.at(race_ms0 + 10 * k as i32));
+        let mut replay = std::mem::take(&mut *self.replay.lock().unwrap());
+        let state = replay.reach(origin, inputs.seed, controls);
+        *self.replay.lock().unwrap() = replay;
         Ok(state)
     }
 }

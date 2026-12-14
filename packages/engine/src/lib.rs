@@ -18,6 +18,7 @@ pub mod consumer;
 pub mod dyna;
 pub mod ghost;
 pub mod race;
+mod replay;
 pub mod respawn;
 pub mod session;
 pub mod shape;
@@ -30,6 +31,7 @@ pub mod world;
 pub use curve::{Curve, Key};
 pub use ids::*;
 pub use math::{Aabb, Iso, Mat3, Quat, Vec3};
+pub use replay::ReplayCache;
 pub use session::{Controls, Savestate, Session};
 pub use world::{State, World};
 

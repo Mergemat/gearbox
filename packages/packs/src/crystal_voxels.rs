@@ -28,12 +28,19 @@ fn index(p: [usize; 3], size: [usize; 3]) -> usize {
 impl Voxels {
     pub(crate) fn read(r: &mut Reader<'_>) -> Result<Self> {
         let version = r.u32()?;
-        ensure!((6..=7).contains(&version), "crystal voxel version {version}");
+        ensure!((6..=8).contains(&version), "crystal voxel version {version}");
         let size = [r.len()?, r.len()?, r.len()?];
         ensure!(size.iter().all(|&n| n > 0), "crystal voxel dimensions");
         let width = r.f32()?;
         let origin = r.vec3()?;
         r.u32()?;
+        if version == 8 {
+            let transform = [r.vec3()?, r.vec3()?, r.vec3()?, r.vec3()?];
+            ensure!(
+                transform == [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [0.; 3]],
+                "unsupported crystal voxel transform"
+            );
+        }
         let mut cells = Vec::new();
         for _ in 0..r.len()? {
             let material = (r.u32()? & 0x7fff_ffff) as i32;
@@ -307,7 +314,6 @@ impl Voxels {
             group_parents: vec![u32::MAX; live],
             edges,
             ages: Vec::new(),
-            archive_version: 37,
         })
     }
 }
@@ -319,6 +325,24 @@ fn near(a: f32, b: f32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_eight_identity_preserves_mesh() {
+        let original = include_bytes!("../tests/data/voxel-connected.bin");
+        let mut bytes = original.to_vec();
+        bytes[..4].copy_from_slice(&8u32.to_le_bytes());
+        let identity = [1., 0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0.];
+        bytes.splice(36..36, identity.into_iter().flat_map(f32::to_le_bytes));
+        let expected = Voxels::read(&mut Reader::new(original)).unwrap().compile().unwrap();
+        let mut reader = Reader::new(&bytes);
+        let mesh = Voxels::read(&mut reader).unwrap().compile().unwrap();
+        assert_eq!(reader.pos(), bytes.len());
+        assert_eq!(mesh.positions, expected.positions);
+        assert_eq!(mesh.faces, expected.faces);
+        assert_eq!(mesh.face_groups, expected.face_groups);
+        bytes[36..40].copy_from_slice(&0f32.to_le_bytes());
+        assert!(Voxels::read(&mut Reader::new(&bytes)).is_err());
+    }
 
     #[test]
     fn voxel_meshes() {

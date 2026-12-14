@@ -4,8 +4,43 @@ pub use trig::sin_cos;
 
 use crate::{Iso, Mat3, Quat, Vec3, vehicle::ghost::Contact};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlaybackTarget {
+    #[default]
+    Client,
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    DedicatedServer,
+}
+
+impl PlaybackTarget {
+    pub fn sample_sin_cos(self, angle: f32) -> (f32, f32) {
+        match self {
+            Self::Client => sin_cos(angle),
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            Self::DedicatedServer => crate::math::sincos_precise(angle),
+        }
+    }
+
+    fn acos(self, x: f32) -> f32 {
+        match self {
+            Self::Client => trig::acos(x),
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            Self::DedicatedServer => x.acos(),
+        }
+    }
+
+    fn sin(self, angle: f32) -> f32 {
+        match self {
+            Self::Client => sin_cos(angle).0,
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            Self::DedicatedServer => angle.sin(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Playback {
+    pub target: PlaybackTarget,
     pub tracks: Vec<Track>,
     pub clones: Vec<CloneConfig>,
 }
@@ -42,7 +77,7 @@ impl Playback {
                     if ms < track.start_ms || track.end_ms < ms {
                         return None;
                     }
-                    let mut contact = track.sample(ms, local)?;
+                    let mut contact = track.sample(ms, local, self.target)?;
                     contact.velocity *= clone.speed;
                     Some(contact)
                 })
@@ -52,7 +87,7 @@ impl Playback {
 }
 
 impl Track {
-    fn sample(&self, ms: i32, time: f32) -> Option<Contact> {
+    fn sample(&self, ms: i32, time: f32, target: PlaybackTarget) -> Option<Contact> {
         let last = self.samples.len().checked_sub(1)?;
         let b = self.samples.partition_point(|s| s.time_ms <= ms).min(last);
         let a = if self.samples[b].time_ms > ms { b.saturating_sub(1) } else { b };
@@ -82,13 +117,13 @@ impl Track {
             }));
         }
         Some(Contact {
-            pose: Iso::new(rotation(a.contact.pose.rot, b.contact.pose.rot, k), position),
+            pose: Iso::new(rotation(a.contact.pose.rot, b.contact.pose.rot, k, target), position),
             velocity: (b.contact.velocity - a.contact.velocity) * k + a.contact.velocity,
         })
     }
 }
 
-fn rotation(a: Mat3, b: Mat3, k: f32) -> Mat3 {
+fn rotation(a: Mat3, b: Mat3, k: f32, target: PlaybackTarget) -> Mat3 {
     let original = Quat::from_mat3(&a).to_array();
     let mut qa = original;
     let qb = Quat::from_mat3(&b).to_array();
@@ -100,12 +135,12 @@ fn rotation(a: Mat3, b: Mat3, k: f32) -> Mat3 {
     let mut left = 1.0 - k;
     let mut right = k;
     if 0.00001 < k.abs().max(left.abs()) * (1.0 - dot) {
-        let angle = trig::acos(dot);
-        let sin = sin_cos(angle).0;
+        let angle = target.acos(dot);
+        let sin = target.sin(angle);
         if 0.00001 <= sin.abs() {
             let inv = 1.0 / sin;
-            left = sin_cos(angle * left).0 * inv;
-            right = sin_cos(angle * right).0 * inv;
+            left = target.sin(angle * left) * inv;
+            right = target.sin(angle * right) * inv;
         }
     }
     let q = std::array::from_fn(|i| right * qb[i] + left * qa[i]);

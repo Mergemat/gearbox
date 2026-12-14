@@ -17,6 +17,8 @@ pub struct Replay {
     pub author_nickname: Option<String>,
     #[serde(skip)]
     pub map_gbx: Option<Vec<u8>>,
+    #[serde(skip)]
+    pub map_parameters: Option<Vec<u8>>,
     pub ghosts: Vec<Ghost>,
 }
 
@@ -32,6 +34,7 @@ pub struct Ghost {
     pub exe_version: Option<String>,
     pub exe_checksum: Option<u32>,
     pub validation_seed: Option<i32>,
+    pub validate_with_clones: bool,
     pub race_settings: Option<String>,
     pub inputs: Vec<PlayerInputs>,
     #[serde(skip)]
@@ -59,6 +62,16 @@ impl Ghost {
 }
 
 impl Replay {
+    /// Parse the embedded map and apply this replay's challenge parameters,
+    /// including the author ghost used for clone interactions.
+    pub fn embedded_map(&self) -> Result<crate::Map> {
+        let mut map = crate::Map::parse(self.map_gbx.as_deref().context("replay has no embedded map")?)?;
+        if let Some(bytes) = &self.map_parameters {
+            map.read_parameters_node(&mut Reader::new(bytes)).context("replay map parameters")?;
+        }
+        Ok(map)
+    }
+
     pub fn parse(file: &[u8]) -> Result<Self> {
         let c = Container::parse(file)?;
         let mut replay = Replay {
@@ -66,6 +79,7 @@ impl Replay {
             author_login: None,
             author_nickname: None,
             map_gbx: None,
+            map_parameters: None,
             ghosts: vec![],
         };
         if c.class_id == CLASS_GHOST {
@@ -80,7 +94,7 @@ impl Replay {
         }
 
         let mut r = Reader::new(&c.body);
-        r.chunks("CGameCtnReplayRecord", |r, id, _| {
+        r.chunks("CGameCtnReplayRecord", |r, id, skippable| {
             match id {
                 0x0309_3002 => replay.map_gbx = Some(r.data()?.to_vec()),
                 0x0309_3014 => {
@@ -107,6 +121,7 @@ impl Replay {
                     ensure!(read_node(r)?.is_none(), "unexpected data tape node");
                     read_node(r)?;
                 }
+                0x0309_3029 if skippable => replay.map_parameters = Some(r.bytes(r.remaining())?.to_vec()),
                 _ => return Ok(false),
             }
             Ok(true)
@@ -240,6 +255,17 @@ fn ghost_chunk(r: &mut Reader, id: u32, g: &mut Ghost) -> Result<bool> {
             g.validation_seed = Some(r.i32()?);
             r.bool32()?;
         }
+        0x0309_202D => {
+            if r.u32()? != 0 {
+                return Ok(false);
+            }
+            r.data()?;
+            r.skip(5 * 4)?;
+            r.data()?;
+            r.skip(32 + 8 + 4)?;
+            g.validate_with_clones = r.u32()? & 0x10 != 0;
+            r.data()?;
+        }
         0x0303_F006 => {
             r.bool32()?;
             r.len()?;
@@ -273,6 +299,83 @@ pub(crate) fn skip_badge(r: &mut Reader) -> Result<()> {
 mod tests {
     use super::*;
     use crate::reader::{FACADE, SKIP};
+
+    fn gbx(class: u32, body: &[u8]) -> Vec<u8> {
+        let mut bytes = b"GBX\x06\0BUUR".to_vec();
+        bytes.extend([class, 0, 4, 0].into_iter().flat_map(u32::to_le_bytes));
+        bytes.extend(body);
+        bytes.extend(FACADE.to_le_bytes());
+        bytes
+    }
+
+    fn with_parameters(parameters: Option<&[u32]>) -> Replay {
+        let map = gbx(crate::map::CLASS_MAP, &[]);
+        let mut body: Vec<_> =
+            [0x0309_3002, map.len() as u32].into_iter().flat_map(u32::to_le_bytes).collect();
+        body.extend(map);
+        if let Some(words) = parameters {
+            body.extend([0x0309_3029, SKIP, words.len() as u32 * 4].into_iter().flat_map(u32::to_le_bytes));
+            body.extend(words.iter().copied().flat_map(u32::to_le_bytes));
+        }
+        Replay::parse(&gbx(CLASS_REPLAY, &body)).unwrap()
+    }
+
+    #[test]
+    fn embedded_map_uses_replay_parameters_for_the_author_clone() {
+        let replay = with_parameters(Some(&[
+            3,
+            0x0305_B000,
+            0x0305_B004,
+            0,
+            0,
+            0,
+            2593,
+            0,
+            0x0305_B00F,
+            SKIP,
+            24,
+            0,
+            16,
+            CLASS_GHOST,
+            0x0309_2005,
+            2593,
+            FACADE,
+            FACADE,
+        ]));
+        let map = replay.embedded_map().unwrap();
+        assert_eq!(map.author_time_ms, Some(2593));
+        assert_eq!(map.author_ghost.unwrap().race_time_ms, Some(2593));
+        assert!(replay.ghosts.is_empty());
+    }
+
+    #[test]
+    fn absent_or_null_replay_parameters_leave_the_map_unchanged() {
+        for replay in [with_parameters(None), with_parameters(Some(&[u32::MAX]))] {
+            let map = replay.embedded_map().unwrap();
+            assert!(map.author_ghost.is_none());
+            assert!(map.author_time_ms.is_none());
+        }
+    }
+
+    #[test]
+    fn clone_validation_uses_the_driver_flags() {
+        let absent = Replay::parse(&gbx(CLASS_GHOST, &[])).unwrap();
+        assert!(!absent.ghosts[0].validate_with_clones);
+        for (flags, expected) in [(0, false), (4, false), (16, true), (20, true)] {
+            let mut payload: Vec<u8> = [0, 3].into_iter().flat_map(u32::to_le_bytes).collect();
+            payload.extend(b"exe");
+            payload.extend([0; 20]);
+            payload.extend(5u32.to_le_bytes());
+            payload.extend(b"title");
+            payload.extend([0; 44]);
+            payload.extend([flags, 0].into_iter().flat_map(u32::to_le_bytes));
+            let mut body: Vec<u8> =
+                [0x0309_202D, SKIP, payload.len() as u32].into_iter().flat_map(u32::to_le_bytes).collect();
+            body.extend(payload);
+            let replay = Replay::parse(&gbx(CLASS_GHOST, &body)).unwrap();
+            assert_eq!(replay.ghosts[0].validate_with_clones, expected);
+        }
+    }
 
     #[test]
     fn ghost_ranges_include_skipped_bytes_and_keep_absolute_offsets() {

@@ -67,6 +67,12 @@ impl StepBuckets {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SolverWork {
     pub contact_pool: crate::collision::ContactList,
+    pub query_results: crate::collision::QueryResults,
+    pub vehicle_records: Vec<crate::collision::Contact>,
+    pub pushes: Vec<Vec3>,
+    pub impulses: Vec<ImpulseContact>,
+    pub weights: Vec<f32>,
+    pub contact_rows: Vec<ContactRow>,
     pub collision_entries: Vec<CollisionEntry>,
     pub static_entries: Vec<CollisionEntry>,
     pub narrow_pairs: Vec<(u32, u32)>,
@@ -75,6 +81,8 @@ pub struct SolverWork {
     pub group_sizes: Vec<u8>,
     pub solver_entries: Vec<SolverEntry>,
     pub radix: pruning::RadixSorter,
+    pub records: Vec<CollisionRecord>,
+    pub pruning: pruning::Workspace,
     pub buckets: StepBuckets,
 }
 
@@ -207,8 +215,11 @@ fn center_bodies(dyna: &mut Dyna) {
 
 fn broad_phase(dyna: &mut Dyna, cache: &[CollisionRecord]) {
     let count = dyna.bodies.len();
-    dyna.work.buckets.island_items =
-        (0..count as u32).map(|i| islands::IslandItem { parent: i, link: 0 }).collect();
+    dyna.work.buckets.island_items.clear();
+    dyna.work
+        .buckets
+        .island_items
+        .extend((0..count as u32).map(|i| islands::IslandItem { parent: i, link: 0 }));
     dyna.work.reset_collision(1);
     for body in &dyna.bodies {
         if !body.record.flags.contains(SolverFlags::SKIP_STATIC_COLLISION) {
@@ -216,8 +227,9 @@ fn broad_phase(dyna: &mut Dyna, cache: &[CollisionRecord]) {
         }
     }
     let skip_flagged = dyna.dynamic_registered;
-    let mut boxes = Vec::new();
-    let mut indices = Vec::new();
+    let scratch = &mut dyna.work.pruning;
+    scratch.boxes.clear();
+    scratch.indices.clear();
     for (i, record) in cache.iter().enumerate() {
         if skip_flagged && record.flags & 2 != 0 {
             continue;
@@ -226,12 +238,14 @@ fn broad_phase(dyna: &mut Dyna, cache: &[CollisionRecord]) {
         for b in &record.boxes {
             pruning::union_box(&mut bounds, *b);
         }
-        boxes.push(pruning::Bounds::from_aabb(bounds));
-        indices.push(i as u32);
+        scratch.boxes.push(pruning::Bounds::from_aabb(bounds));
+        scratch.indices.push(i as u32);
     }
-    dyna.work.broad_pairs = pruning::box_pruning(&mut dyna.work.radix, &boxes);
-    dyna.work.narrow_pairs =
-        dyna.work.broad_pairs.iter().map(|&(a, b)| (indices[a as usize], indices[b as usize])).collect();
+    scratch.prune(&mut dyna.work.radix, &mut dyna.work.broad_pairs);
+    let indices = &scratch.indices;
+    dyna.work
+        .narrow_pairs
+        .extend(dyna.work.broad_pairs.iter().map(|&(a, b)| (indices[a as usize], indices[b as usize])));
 }
 
 fn detect(dyna: &mut Dyna, cache: &[CollisionRecord], collision: &mut impl Collision) {
@@ -315,7 +329,9 @@ impl Dyna {
             diagonal: Vec3::new(scale * inverse.x, scale * inverse.y, scale * inverse.z),
             inverse_mass: mass,
         };
-        let mut rows = Vec::with_capacity(contacts.len());
+        let mut rows = std::mem::take(&mut self.work.contact_rows);
+        rows.clear();
+        rows.reserve(contacts.len());
         for (contact, weight) in contacts.iter().zip(weights) {
             let state = &self.bodies[slot].state;
             let velocity = state.point_velocity(contact.point);
@@ -344,6 +360,8 @@ impl Dyna {
             }
         }
         self.bodies[slot].place_at_center(true);
+        rows.clear();
+        self.work.contact_rows = rows;
         self.bodies[slot].inertia = saved;
         residual
     }

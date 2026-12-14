@@ -29,6 +29,26 @@ On macOS with Command Line Tools alone, add
 before any `--` separator. This compiles shaders at runtime when the Metal
 compiler is unavailable.
 
+## Engine benchmarks
+
+Run the same map, run count and tick count on both builds. An optional
+fourth argument points to the game folder.
+
+```sh
+cargo run --release --locked -p gearbox-world --example engine_bench -- tests/golden/maps/pf-364816.Map.Gbx 400 800
+```
+
+The first measurement times full-throttle physics after the countdown.
+It excludes loading, restoring the starting state and one warmup run.
+The other two compare replaying from the start with using `ReplayCache`
+when steering changes over the last eight ticks or the target advances
+one tick at a time. Each comparison includes its first uncached request
+in the total and checks the resulting clock, controls, body and race.
+
+The cache keeps up to 32 savestates and the input history for one origin
+and seed. Only matching control bits can reuse a prefix. Fixed placements
+in the editor still run from the origin.
+
 ## Local fixtures
 
 The default suite uses checked-in fixtures. Tests that need a local game

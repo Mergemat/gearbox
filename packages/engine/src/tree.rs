@@ -27,6 +27,7 @@ impl<'a> AabbQuery<'a> {
 impl Iterator for AabbQuery<'_> {
     type Item = u32;
 
+    #[inline]
     fn next(&mut self) -> Option<u32> {
         while let Some(n) = self.nodes.get(self.cursor) {
             let (c, h) = (self.bounds.center, self.bounds.half);
@@ -100,6 +101,7 @@ impl<'a> SegmentQuery<'a> {
 impl Iterator for SegmentQuery<'_> {
     type Item = u32;
 
+    #[inline]
     fn next(&mut self) -> Option<u32> {
         while let Some(n) = self.nodes.get(self.cursor) {
             let hit = self.segment.crosses(n.bounds);

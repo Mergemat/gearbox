@@ -1,5 +1,6 @@
+use super::narrow::ellipsoid::PlacedMesh;
 use super::{CollisionWorld, ContactList, ContactPool, ItemFlags, Lists, ShapeEntry, SkipMaterial, Surface};
-use crate::shape::Geometry;
+use crate::shape::{Geometry, Shape};
 use crate::tree::{AabbQuery, overlap};
 use crate::{
     Aabb, ContinuousEntryId, DynamicItemId, EntryId, Iso, ItemId, ShapeEntryId, ShapeId, SharedShapeId,
@@ -55,11 +56,33 @@ pub struct QueryResults {
 }
 
 impl QueryResults {
+    fn clear(&mut self) {
+        self.surfaces.clear();
+        self.continuous.clear();
+        self.discrete.clear();
+    }
+
     pub fn is_empty(&self) -> bool {
         self.surfaces.is_empty() && self.continuous.is_empty() && self.discrete.is_empty()
     }
     pub fn iter(&self) -> impl Iterator<Item = EntryId> + '_ {
         self.surfaces.iter().chain(&self.continuous).chain(&self.discrete).copied()
+    }
+    fn prepare_meshes<'a, 'b>(
+        &self,
+        geometry: Geometry<'a>,
+        buffer: &'b mut [Option<PlacedMesh<'a>>],
+    ) -> &'b [Option<PlacedMesh<'a>>] {
+        let count = self.surfaces.len() + self.continuous.len() + self.discrete.len();
+        let Some(meshes) = buffer.get_mut(..count) else { return &[] };
+        for (slot, other) in meshes.iter_mut().zip(self.iter()) {
+            let surface = geometry.entry(other);
+            let Shape::Mesh(mesh) = geometry.shape(surface.shape) else {
+                return &[];
+            };
+            *slot = Some(PlacedMesh::new(geometry.mesh(mesh), other, &surface));
+        }
+        meshes
     }
 }
 
@@ -81,6 +104,7 @@ pub struct ItemView {
 }
 
 impl<'a> Geometry<'a> {
+    #[inline]
     pub fn item(self, id: ItemId) -> ItemView {
         match id {
             ItemId::Static(id) => {
@@ -108,6 +132,7 @@ impl<'a> Geometry<'a> {
         }
     }
 
+    #[inline]
     pub fn entry(self, id: EntryId) -> Surface {
         match id {
             EntryId::Surface(id) => {
@@ -130,6 +155,7 @@ impl<'a> Geometry<'a> {
         }
     }
 
+    #[inline]
     pub fn entry_item(self, id: EntryId) -> ItemView {
         self.item(self.entry(id).item.expect("entry without item"))
     }
@@ -137,7 +163,7 @@ impl<'a> Geometry<'a> {
     pub(crate) fn placed_entries(
         self,
         range: std::ops::Range<u32>,
-    ) -> impl Iterator<Item = (EntryId, &'a ShapeEntry)> {
+    ) -> impl ExactSizeIterator<Item = (EntryId, &'a ShapeEntry)> + Clone {
         let entries = &self.state.shape_entry;
         range.map(move |index| (EntryId::Discrete(ShapeEntryId(index)), &entries[index as usize]))
     }
@@ -146,7 +172,18 @@ impl<'a> Geometry<'a> {
 impl CollisionWorld {
     pub fn query_all(&self, geometry: Geometry<'_>, bounds: Aabb, filter: QueryFilter) -> Vec<EntryId> {
         let mut out = Vec::new();
-        self.collect_warp(geometry, bounds, filter, &mut out);
+        self.collect_surfaces(geometry, bounds, filter, &mut out);
+        out
+    }
+
+    fn collect_surfaces(
+        &self,
+        geometry: Geometry<'_>,
+        bounds: Aabb,
+        filter: QueryFilter,
+        out: &mut Vec<EntryId>,
+    ) {
+        self.collect_warp(geometry, bounds, filter, out);
         for (range, nodes) in self.surface_trees(geometry) {
             let start = range.start;
             let count = range.end - range.start;
@@ -161,20 +198,30 @@ impl CollisionWorld {
                 }
             }
         }
-        out
     }
 
     pub fn query_box(&self, geometry: Geometry<'_>, bounds: Aabb, filter: QueryFilter) -> QueryResults {
-        let surfaces = if filter.lists.contains(Lists::SURFACES) {
-            self.query_all(geometry, bounds, filter)
-        } else {
-            Vec::new()
-        };
-        let mut continuous = Vec::new();
+        let mut results = QueryResults::default();
+        self.query_box_into(geometry, bounds, filter, &mut results);
+        results
+    }
+
+    fn query_box_into(
+        &self,
+        geometry: Geometry<'_>,
+        bounds: Aabb,
+        filter: QueryFilter,
+        results: &mut QueryResults,
+    ) {
+        results.clear();
+        let QueryResults { surfaces, continuous, discrete } = results;
+        if filter.lists.contains(Lists::SURFACES) {
+            self.collect_surfaces(geometry, bounds, filter, surfaces);
+        }
         if filter.lists.contains(Lists::CONTINUOUS) && !self.continuous_entries.is_empty() {
             for i in self.continuous_entries.clone() {
                 let entry = &geometry.state.continuous_entry[i as usize];
-                if filter.accepts(geometry, entry.item) && overlap(entry.bounds, bounds) {
+                if overlap(entry.bounds, bounds) && filter.accepts(geometry, entry.item) {
                     if continuous.len() >= QUERY_CAPACITY {
                         break;
                     }
@@ -182,10 +229,9 @@ impl CollisionWorld {
                 }
             }
         }
-        let mut discrete = Vec::new();
         if filter.lists.contains(Lists::DISCRETE) {
             for (r, entry) in geometry.placed_entries(self.shape_entries.clone()) {
-                if filter.accepts(geometry, entry.item) && overlap(entry.bounds, bounds) {
+                if overlap(entry.bounds, bounds) && filter.accepts(geometry, entry.item) {
                     if discrete.len() >= QUERY_CAPACITY {
                         break;
                     }
@@ -193,7 +239,6 @@ impl CollisionWorld {
                 }
             }
         }
-        QueryResults { surfaces, continuous, discrete }
     }
 
     pub fn shape_contacts(
@@ -259,44 +304,87 @@ impl CollisionWorld {
         pool: &mut ContactList,
         out: &mut ContactList,
     ) {
+        self.append_item_queries(geometry, item, [filter], pool, out, &mut QueryResults::default());
+    }
+
+    pub(crate) fn append_item_queries(
+        &self,
+        geometry: Geometry<'_>,
+        item: DynamicItemId,
+        filters: impl IntoIterator<Item = QueryFilter>,
+        pool: &mut ContactList,
+        out: &mut ContactList,
+        candidates: &mut QueryResults,
+    ) {
         let item = &geometry.state.dynamic_item[item.index()];
-        let first =
-            if item.entry_count == 0 { 0 } else { self.shape_entries.start + item.entry_start as u32 };
+        if item.entry_count == 0 {
+            return;
+        }
+        let first = self.shape_entries.start + item.entry_start as u32;
         let entries = geometry.placed_entries(first..first + item.entry_count as u32);
-        self.append_contacts_from_entries(geometry, entries, filter, pool, out);
+        let bounds = crate::tree::union(entries.clone().map(|(_, entry)| entry.bounds));
+        for filter in filters {
+            self.query_box_into(geometry, bounds, filter, candidates);
+            self.append_contacts_from_entries(geometry, entries.clone(), candidates, pool, out);
+        }
+        candidates.clear();
     }
 
     fn contacts_from_entries<'a>(
         &self,
         geometry: Geometry<'_>,
-        entries: impl Iterator<Item = (EntryId, &'a ShapeEntry)>,
+        entries: impl ExactSizeIterator<Item = (EntryId, &'a ShapeEntry)> + Clone,
         filter: QueryFilter,
         capacity: usize,
     ) -> ContactList {
         let mut out = ContactList::new(capacity);
         let mut pool = ContactList::default();
-        self.append_contacts_from_entries(geometry, entries, filter, &mut pool, &mut out);
+        let bounds = crate::tree::union(entries.clone().map(|(_, entry)| entry.bounds));
+        let mut candidates = self.query_box(geometry, bounds, filter);
+        self.append_contacts_from_entries(geometry, entries, &mut candidates, &mut pool, &mut out);
         out
     }
 
     fn append_contacts_from_entries<'a>(
         &self,
         geometry: Geometry<'_>,
-        entries: impl Iterator<Item = (EntryId, &'a ShapeEntry)>,
-        filter: QueryFilter,
+        entries: impl ExactSizeIterator<Item = (EntryId, &'a ShapeEntry)>,
+        candidates: &mut QueryResults,
         pool: &mut ContactList,
         out: &mut ContactList,
     ) {
         let before = out.len();
-        let entries: Vec<_> = entries.collect();
-        let bounds = crate::tree::union(entries.iter().map(|(_, entry)| entry.bounds));
-        let mut candidates = self.query_box(geometry, bounds, filter);
+        if candidates.is_empty() && self.post_filter == 0 {
+            pool.clear();
+            return;
+        }
         crate::numeric::quicksort(&mut candidates.surfaces, |a, b| {
             super::item_compare(geometry, &geometry.entry(*a), &geometry.entry(*b))
         });
+        let mut buffer = [None; 4];
+        let meshes = if self.post_filter == 0 && entries.len() > 1 {
+            candidates.prepare_meshes(geometry, &mut buffer)
+        } else {
+            &[]
+        };
         for (source, entry) in entries {
-            let surface = Surface { shape: entry.shape, iso: entry.iso, item: entry.item, tag: entry.tag };
-            self.shape_contacts(geometry, source, &surface, &candidates, pool, out);
+            if !meshes.is_empty()
+                && let ShapeId::Ellipsoid(id) = entry.shape
+            {
+                let ellipsoid = &geometry.state.ellipsoid_shape[id.index()];
+                pool.clear();
+                let mut sink = ContactPool::new(pool, &mut out.overflow);
+                for mesh in meshes.iter().flatten() {
+                    mesh.contacts(ellipsoid, source, entry.iso, &mut sink);
+                }
+                if !pool.is_empty() {
+                    out.merge(pool.as_mut_slice(), self.merge_pass);
+                }
+            } else {
+                let surface =
+                    Surface { shape: entry.shape, iso: entry.iso, item: entry.item, tag: entry.tag };
+                self.shape_contacts(geometry, source, &surface, candidates, pool, out);
+            }
         }
         if out.len() != before && out.len() < CLOSE_MERGE_LIMIT {
             out.merge_close(geometry, CLOSE_MERGE_MIN_DOT, CLOSE_MERGE_DISTANCE);
