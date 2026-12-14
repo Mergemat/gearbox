@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use gearbox_engine::{Controls, Session, race::replay::InputState, session::Clock};
+use gearbox_engine::{Controls, Session, race::replay::InputState};
 use gearbox_gbx::inputs::{DecodedInputs, EventKind};
 use gearbox_gbx::{Ghost, Map, Replay};
 use gearbox_packs::packs::PackSet;
@@ -89,7 +89,7 @@ impl Record {
         ensure!(!inputs.ticks.is_empty(), "the ghost has no input ticks");
         let start = if inputs.start_offset_ms >= 0 { COUNTDOWN_MS } else { inputs.start_offset_ms };
         // The session starts at least two ticks before the race, even for a −10 ms input offset.
-        let t0 = Clock::new(start).map_err(anyhow::Error::msg)?.race_ms;
+        let t0 = gearbox_engine::session::Clock::new(start).map_err(anyhow::Error::msg)?.race_ms;
         let offset = i64::from(inputs.start_offset_ms);
         ensure!(
             offset + 10 * inputs.ticks.len() as i64 <= i64::from(i32::MAX),
