@@ -1,5 +1,6 @@
+use super::narrow::ellipsoid::PlacedMesh;
 use super::{CollisionWorld, ContactList, ContactPool, ItemFlags, Lists, ShapeEntry, SkipMaterial, Surface};
-use crate::shape::Geometry;
+use crate::shape::{Geometry, Shape};
 use crate::tree::{AabbQuery, overlap};
 use crate::{
     Aabb, ContinuousEntryId, DynamicItemId, EntryId, Iso, ItemId, ShapeEntryId, ShapeId, SharedShapeId,
@@ -60,6 +61,22 @@ impl QueryResults {
     }
     pub fn iter(&self) -> impl Iterator<Item = EntryId> + '_ {
         self.surfaces.iter().chain(&self.continuous).chain(&self.discrete).copied()
+    }
+    fn prepare_meshes<'a, 'b>(
+        &self,
+        geometry: Geometry<'a>,
+        buffer: &'b mut [Option<PlacedMesh<'a>>],
+    ) -> &'b [Option<PlacedMesh<'a>>] {
+        let count = self.surfaces.len() + self.continuous.len() + self.discrete.len();
+        let Some(meshes) = buffer.get_mut(..count) else { return &[] };
+        for (slot, other) in meshes.iter_mut().zip(self.iter()) {
+            let surface = geometry.entry(other);
+            let Shape::Mesh(mesh) = geometry.shape(surface.shape) else {
+                return &[];
+            };
+            *slot = Some(PlacedMesh::new(geometry.mesh(mesh), other, &surface));
+        }
+        meshes
     }
 }
 
@@ -303,9 +320,30 @@ impl CollisionWorld {
         crate::numeric::quicksort(&mut candidates.surfaces, |a, b| {
             super::item_compare(geometry, &geometry.entry(*a), &geometry.entry(*b))
         });
+        let mut buffer = [None; 4];
+        let meshes = if self.post_filter == 0 && entries.len() > 1 {
+            candidates.prepare_meshes(geometry, &mut buffer)
+        } else {
+            &[]
+        };
         for (source, entry) in entries {
-            let surface = Surface { shape: entry.shape, iso: entry.iso, item: entry.item, tag: entry.tag };
-            self.shape_contacts(geometry, source, &surface, &candidates, pool, out);
+            if !meshes.is_empty()
+                && let ShapeId::Ellipsoid(id) = entry.shape
+            {
+                let ellipsoid = &geometry.state.ellipsoid_shape[id.index()];
+                pool.clear();
+                let mut sink = ContactPool::new(pool, &mut out.overflow);
+                for mesh in meshes.iter().flatten() {
+                    mesh.contacts(ellipsoid, source, entry.iso, &mut sink);
+                }
+                if !pool.is_empty() {
+                    out.merge(pool.as_mut_slice(), self.merge_pass);
+                }
+            } else {
+                let surface =
+                    Surface { shape: entry.shape, iso: entry.iso, item: entry.item, tag: entry.tag };
+                self.shape_contacts(geometry, source, &surface, &candidates, pool, out);
+            }
         }
         if out.len() != before && out.len() < CLOSE_MERGE_LIMIT {
             out.merge_close(geometry, CLOSE_MERGE_MIN_DOT, CLOSE_MERGE_DISTANCE);

@@ -22,6 +22,7 @@ impl Curve {
         Self { flags, keys }
     }
 
+    #[inline]
     pub fn eval(&self, x: f32) -> f32 {
         let k = &self.keys;
         match k.len() {

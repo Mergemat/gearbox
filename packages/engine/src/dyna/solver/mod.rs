@@ -67,6 +67,9 @@ impl StepBuckets {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SolverWork {
     pub contact_pool: crate::collision::ContactList,
+    pub impulses: Vec<ImpulseContact>,
+    pub weights: Vec<f32>,
+    pub contact_rows: Vec<ContactRow>,
     pub collision_entries: Vec<CollisionEntry>,
     pub static_entries: Vec<CollisionEntry>,
     pub narrow_pairs: Vec<(u32, u32)>,
@@ -323,7 +326,9 @@ impl Dyna {
             diagonal: Vec3::new(scale * inverse.x, scale * inverse.y, scale * inverse.z),
             inverse_mass: mass,
         };
-        let mut rows = Vec::with_capacity(contacts.len());
+        let mut rows = std::mem::take(&mut self.work.contact_rows);
+        rows.clear();
+        rows.reserve(contacts.len());
         for (contact, weight) in contacts.iter().zip(weights) {
             let state = &self.bodies[slot].state;
             let velocity = state.point_velocity(contact.point);
@@ -352,6 +357,8 @@ impl Dyna {
             }
         }
         self.bodies[slot].place_at_center(true);
+        rows.clear();
+        self.work.contact_rows = rows;
         self.bodies[slot].inertia = saved;
         residual
     }

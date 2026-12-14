@@ -179,10 +179,14 @@ impl Vehicle {
     }
 
     pub fn boost_update(&mut self, tuning: &Tuning, tick: u32, dt: f32) -> (bool, bool) {
+        self.update_boost(tuning, tick, dt, SurfaceEffects::new(self))
+    }
+
+    fn update_boost(&mut self, tuning: &Tuning, tick: u32, dt: f32, effects: SurfaceEffects) -> (bool, bool) {
         let level = self.level();
         let maximum = self.maximum_level();
         let mut contact = SurfaceContact::default();
-        let hits = [12, 18, 14, 19].map(|effect| self.find_surface_contact(effect, &[], &mut contact));
+        let hits = [12, 18, 14, 19].map(|effect| effects.find(self, effect, &mut contact));
         let any = hits.iter().any(|&hit| hit);
         let direction = if contact.wheel || (!hits[0] && !hits[2]) { contact.normal.z } else { 1.0 };
         let power = self.level_power(tuning);
@@ -243,6 +247,57 @@ enum PadKind {
     Input = 5,
 }
 
+#[derive(Clone, Copy)]
+struct SurfaceEffects(u32);
+
+impl SurfaceEffects {
+    const fn materials(effect: u8) -> &'static [u8] {
+        match effect {
+            gameplay::TURBO => &TURBO_PADS,
+            gameplay::TURBO_2 => &RED_TURBO_PADS,
+            gameplay::TURBO_ROULETTE => &TIMED_TURBO_PADS,
+            gameplay::FREE_WHEELING => &FREE_WHEELING_PADS,
+            gameplay::FORCE_ACCELERATION => &NO_BRAKES_PADS,
+            gameplay::NO_STEERING => &NO_STEERING_PADS,
+            gameplay::NO_GRIP | gameplay::NO_BRAKES => &NO_GRIP_PADS,
+            _ => &[],
+        }
+    }
+
+    const BY_MATERIAL: [u32; 256] = {
+        let mut table = [0; 256];
+        let mut effect = 0;
+        while effect < 32 {
+            let mut remaining = Self::materials(effect);
+            while let [first, rest @ ..] = remaining {
+                table[*first as usize] |= 1 << effect;
+                remaining = rest;
+            }
+            effect += 1;
+        }
+        table
+    };
+
+    fn new(vehicle: &Vehicle) -> Self {
+        let bit = |effect: u8| 1u32.checked_shl(effect.into()).unwrap_or(0);
+        let mut bits = bit(vehicle.surface_contact_effect);
+        for wheel in &vehicle.wheels {
+            if wheel.contact != 0 {
+                bits |= bit(wheel.surface) | Self::BY_MATERIAL[wheel.material as usize];
+            }
+        }
+        Self(bits)
+    }
+
+    fn contains(self, effect: u8) -> bool {
+        self.0 & (1 << effect) != 0
+    }
+
+    fn find(self, vehicle: &Vehicle, effect: u8, contact: &mut SurfaceContact) -> bool {
+        self.contains(effect) && vehicle.find_surface_contact(effect, Self::materials(effect), contact)
+    }
+}
+
 #[derive(Default)]
 struct Changes {
     slow_started: bool,
@@ -266,14 +321,13 @@ pub fn surface_effects(
     let power = vehicle.level_power(tuning);
     vehicle.previous_level_power = power;
     let mut changes = Changes::default();
-    let start = turbo_pads(vehicle, tuning, tick, power, &mut changes, &mut events);
+    let effects = SurfaceEffects::new(vehicle);
+    let start = turbo_pads(vehicle, effects, tuning, tick, power, &mut changes, &mut events);
     let mut bits = vehicle.effect_flags;
-    reactor(vehicle, tick, power, &mut bits, &mut changes);
+    reactor(vehicle, effects, tick, power, &mut bits, &mut changes);
     for choice in super::ModelChoice::ALL {
         let effect = choice.effect();
-        if vehicle.find_surface_contact(effect, &[], &mut SurfaceContact::default())
-            && ControlFlags(vehicle.control_flags).phase() == ControlPhase::Racing
-        {
+        if effects.contains(effect) && ControlFlags(vehicle.control_flags).phase() == ControlPhase::Racing {
             vehicle.pending_car_changes.push(choice);
         }
     }
@@ -283,7 +337,7 @@ pub fn surface_effects(
         vehicle.slow_motion_body_contact = None;
     }
     let mut contact = SurfaceContact::default();
-    if tuning.direction_drag_enabled != 0 && vehicle.find_surface_contact(13, &[], &mut contact) {
+    if tuning.direction_drag_enabled != 0 && effects.find(vehicle, 13, &mut contact) {
         let active = super::flags::ForcedEffects(vehicle.forced_effect_flags).wheel_meter()
             || vehicle.wheel_meter_enabled != 0;
         vehicle.wheel_meter_enabled = 1;
@@ -294,13 +348,16 @@ pub fn surface_effects(
         changes.no_grip = !active;
     }
     if !vehicle.effect_active(tuning, tick) {
-        controls(vehicle, speed, &mut bits, &mut changes);
-        slow_motion(vehicle, tuning, tick, &mut changes);
+        controls(vehicle, effects, speed, &mut bits, &mut changes);
+        slow_motion(vehicle, effects, tuning, tick, &mut changes);
     }
     fragile_wheels(vehicle, tuning, tick, dt);
     rescale_turbo(vehicle, tuning, tick, start);
-    let (boost_changed, boost_ended) =
-        if tuning.turbo_boost_enabled != 0 { vehicle.boost_update(tuning, tick, dt) } else { (false, false) };
+    let (boost_changed, boost_ended) = if tuning.turbo_boost_enabled != 0 {
+        vehicle.update_boost(tuning, tick, dt, effects)
+    } else {
+        (false, false)
+    };
     emit_changes(vehicle, tick, bits, boost_changed, boost_ended, &mut changes, &mut events);
     if vehicle.surface_effect == 0 {
         vehicle.surface_effect = changes.effect;
@@ -318,6 +375,7 @@ pub(super) fn post(vehicle: &Vehicle, tick: u32, kind: EventKind, events: &mut O
 
 fn turbo_pads(
     vehicle: &mut Vehicle,
+    effects: SurfaceEffects,
     tuning: &Tuning,
     tick: u32,
     power: f32,
@@ -326,12 +384,8 @@ fn turbo_pads(
 ) -> u32 {
     let mut contact = SurfaceContact::default();
     let mut pad = None;
-    for (effect, materials) in [
-        (PadKind::Turbo, &TURBO_PADS[..]),
-        (PadKind::RedTurbo, &RED_TURBO_PADS[..]),
-        (PadKind::TimedTurbo, &TIMED_TURBO_PADS[..]),
-    ] {
-        if vehicle.find_surface_contact(effect as u8, materials, &mut contact) {
+    for effect in [PadKind::Turbo, PadKind::RedTurbo, PadKind::TimedTurbo] {
+        if effects.find(vehicle, effect as u8, &mut contact) {
             pad = Some(effect);
             break;
         }
@@ -432,11 +486,18 @@ fn apply_pad(
     }
 }
 
-fn reactor(vehicle: &mut Vehicle, tick: u32, power: f32, bits: &mut u8, changes: &mut Changes) {
+fn reactor(
+    vehicle: &mut Vehicle,
+    effects: SurfaceEffects,
+    tick: u32,
+    power: f32,
+    bits: &mut u8,
+    changes: &mut Changes,
+) {
     let previous = vehicle.reactor_ready;
     vehicle.reactor_ready = 0;
     let mut contact = SurfaceContact::default();
-    if !vehicle.find_surface_contact(8, &[], &mut contact) && previous == 0 {
+    if !effects.find(vehicle, 8, &mut contact) && previous == 0 {
         return;
     }
     if contact.item != vehicle.last_effect_contact && previous == 0 {
@@ -462,17 +523,23 @@ fn reactor(vehicle: &mut Vehicle, tick: u32, power: f32, bits: &mut u8, changes:
     changes.reactor = true;
 }
 
-fn controls(vehicle: &mut Vehicle, speed: f32, bits: &mut u8, changes: &mut Changes) {
-    let definitions: [(u8, &[u8], bool); 5] = [
-        (4, &FREE_WHEELING_PADS, vehicle.effect_mode_is(PedalMode::Cut)),
-        (7, &NO_BRAKES_PADS, vehicle.effect_mode_is(PedalMode::Full)),
-        (6, &NO_STEERING_PADS, EffectFlags::STEERING_DISABLED.contains_in(vehicle.effect_flags)),
-        (5, &NO_GRIP_PADS, EffectFlags::FRAGILE.contains_in(vehicle.effect_flags)),
-        (16, &NO_GRIP_PADS, EffectFlags::BRAKES_DISABLED.contains_in(vehicle.effect_flags)),
+fn controls(
+    vehicle: &mut Vehicle,
+    effects: SurfaceEffects,
+    speed: f32,
+    bits: &mut u8,
+    changes: &mut Changes,
+) {
+    let definitions: [(u8, bool); 5] = [
+        (4, vehicle.effect_mode_is(PedalMode::Cut)),
+        (7, vehicle.effect_mode_is(PedalMode::Full)),
+        (6, EffectFlags::STEERING_DISABLED.contains_in(vehicle.effect_flags)),
+        (5, EffectFlags::FRAGILE.contains_in(vehicle.effect_flags)),
+        (16, EffectFlags::BRAKES_DISABLED.contains_in(vehicle.effect_flags)),
     ];
-    for (effect, materials, active) in definitions {
+    for (effect, active) in definitions {
         let mut contact = SurfaceContact::default();
-        if !vehicle.find_surface_contact(effect, materials, &mut contact) {
+        if !effects.find(vehicle, effect, &mut contact) {
             continue;
         }
         if vehicle.last_effect_contact != contact.item && !active {
@@ -497,7 +564,7 @@ fn controls(vehicle: &mut Vehicle, speed: f32, bits: &mut u8, changes: &mut Chan
         }
     }
     let mut contact = SurfaceContact::default();
-    if vehicle.find_surface_contact(17, &[], &mut contact) {
+    if effects.find(vehicle, 17, &mut contact) {
         if !ControlFlags(vehicle.control_flags).contains(ControlFlags::CRUISE) {
             if (vehicle.forced_speed * KMH - speed).abs() > 1.0 {
                 vehicle.forced_speed = cvtt(crate::numeric::ceilf(speed)) as f32 / KMH;
@@ -514,9 +581,15 @@ fn controls(vehicle: &mut Vehicle, speed: f32, bits: &mut u8, changes: &mut Chan
     }
 }
 
-fn slow_motion(vehicle: &mut Vehicle, tuning: &Tuning, tick: u32, changes: &mut Changes) {
+fn slow_motion(
+    vehicle: &mut Vehicle,
+    effects: SurfaceEffects,
+    tuning: &Tuning,
+    tick: u32,
+    changes: &mut Changes,
+) {
     let mut contact = SurfaceContact::default();
-    if vehicle.find_surface_contact(gameplay::SLOW_MOTION, &[], &mut contact) {
+    if effects.find(vehicle, gameplay::SLOW_MOTION, &mut contact) {
         let mut new = contact.item
             != if contact.wheel {
                 vehicle.slow_motion_wheel_contact
@@ -687,3 +760,47 @@ const NO_GRIP_PADS: [u8; 1] = [crate::surface::NO_GRIP];
 const NO_STEERING_PADS: [u8; 1] = [crate::surface::NO_STEERING];
 const NO_BRAKES_PADS: [u8; 1] = [crate::surface::NO_BRAKES];
 const WHEEL_METER_GROUND: [u8; 3] = [crate::surface::SNOW, crate::surface::SAND, crate::surface::GRASS];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn surface_index_preserves_contact_priority_and_material_fallbacks() {
+        let mut vehicle = Vehicle::default();
+        for id in 0..=u8::MAX {
+            for (i, wheel) in vehicle.wheels.iter_mut().enumerate() {
+                wheel.contact = 1;
+                wheel.surface = u8::MAX;
+                wheel.material = id;
+                wheel.surface_normal = Vec3::new(i as f32, 0.0, 1.0);
+            }
+            vehicle.wheels[0].contact = 0;
+            vehicle.wheels[0].surface = gameplay::RESET;
+            vehicle.wheels[2].surface = id;
+            vehicle.wheels[3].surface = id;
+            for body in [u8::MAX, id] {
+                vehicle.surface_contact_effect = body;
+                let index = SurfaceEffects::new(&vehicle);
+                for effect in 0..32 {
+                    let materials: &[u8] = match effect {
+                        1 => &TURBO_PADS,
+                        2 => &RED_TURBO_PADS,
+                        3 => &TIMED_TURBO_PADS,
+                        4 => &FREE_WHEELING_PADS,
+                        5 | 16 => &NO_GRIP_PADS,
+                        6 => &NO_STEERING_PADS,
+                        7 => &NO_BRAKES_PADS,
+                        _ => &[],
+                    };
+                    let mut expected = SurfaceContact::default();
+                    let mut actual = SurfaceContact::default();
+                    let found = vehicle.find_surface_contact(effect, materials, &mut expected);
+                    assert_eq!(index.contains(effect), found);
+                    assert_eq!(index.find(&vehicle, effect, &mut actual), found);
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+    }
+}

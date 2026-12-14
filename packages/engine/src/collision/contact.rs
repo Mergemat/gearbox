@@ -150,17 +150,21 @@ impl ContactList {
 }
 
 impl Contact {
+    #[inline]
     pub fn selected_point(&self) -> Vec3 {
         if self.flags.contains(ContactFlags::OTHER_POINT) { self.other_point } else { self.point }
     }
 
+    #[inline]
     pub fn source_entry(&self) -> EntryId {
         self.a.expect("contact without source entry")
     }
+    #[inline]
     pub fn other_entry(&self) -> EntryId {
         self.b.expect("contact without other entry")
     }
 
+    #[inline]
     pub fn to_local(&self, geometry: Geometry<'_>, motion: &impl BodyMotion) -> LocalContact {
         let source_item = geometry.entry_item(self.source_entry());
         let other_item = geometry.entry_item(self.other_entry());

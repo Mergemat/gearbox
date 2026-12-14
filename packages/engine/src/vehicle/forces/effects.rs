@@ -7,6 +7,7 @@ const EFFECT_RISING: u32 = 1;
 const EFFECT_FALLING: u32 = 2;
 
 impl Wheel {
+    #[inline]
     pub fn on_material(&self, materials: &[u8]) -> bool {
         self.contact != 0 && materials.contains(&self.material)
     }

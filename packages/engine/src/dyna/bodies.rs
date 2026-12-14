@@ -154,6 +154,7 @@ impl BodyState {
         }
     }
 
+    #[inline]
     pub fn point_velocity(&self, p: Vec3) -> Vec3 {
         let r = p - self.pos;
         let w = self.ang_vel;
@@ -177,10 +178,12 @@ impl BodyState {
 }
 
 impl Body {
+    #[inline]
     pub fn center_of_mass(&self) -> Vec3 {
         self.state.pose().transform_y_first(self.model.center())
     }
 
+    #[inline]
     pub fn velocity_at(&self, point: Vec3) -> Vec3 {
         let r = point - self.center_of_mass();
         let w = self.state.ang_vel;
@@ -304,25 +307,30 @@ impl Dyna {
         b.wake();
     }
 
+    #[inline]
     pub fn add_force(&mut self, h: BodyHandle, force: Vec3) {
         let b = self.body_mut(h);
         b.acc.force += force;
         b.wake();
     }
 
+    #[inline]
     pub fn local_velocity(&self, h: BodyHandle) -> Vec3 {
         local(self.state(h).rot, self.state(h).vel)
     }
 
+    #[inline]
     pub fn local_angular_velocity(&self, h: BodyHandle) -> Vec3 {
         local(self.state(h).rot, self.state(h).ang_vel)
     }
 
+    #[inline]
     pub fn local_force(&self, h: BodyHandle) -> Vec3 {
         let b = self.body(h);
         local(b.state.rot, b.acc.force)
     }
 
+    #[inline]
     pub fn add_local_force(&mut self, h: BodyHandle, force: Vec3) {
         let force = self.state(h).rot * force;
         self.add_force(h, force);
@@ -335,6 +343,7 @@ impl Dyna {
         self.add_force_at(h, force, point);
     }
 
+    #[inline]
     pub fn add_local_torque(&mut self, h: BodyHandle, torque: Vec3) {
         let b = self.body_mut(h);
         b.acc.torque += b.state.rot.transform_y_first(torque);

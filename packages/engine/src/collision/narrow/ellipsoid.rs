@@ -28,67 +28,92 @@ pub fn mesh(
     b: &Surface,
     out: &mut impl ContactSink,
 ) {
-    let rel = b.iso.inv_mul(&a.iso);
-    let bounds = Aabb::new(Vec3::ZERO, ellipsoid.radii).transform(&rel);
-    let mut hits = AabbQuery::new(mesh.nodes, bounds);
-    let Some(first) = hits.next() else { return };
-    let inverse = rel.inverse();
-    let radii = ellipsoid.radii;
-    let inv = Vec3::new(1.0 / radii.x, 1.0 / radii.y, 1.0 / radii.z);
-    let mut local = inverse;
-    for row in 0..3 {
-        local.rot.rows[row] *= inv[row];
-        local.pos[row] *= inv[row];
+    PlacedMesh::new(mesh, b_ref, b).contacts(ellipsoid, a_ref, a.iso, out);
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PlacedMesh<'a> {
+    mesh: Mesh<'a>,
+    entry: EntryId,
+    iso: Iso,
+    offset: Vec3,
+}
+
+impl<'a> PlacedMesh<'a> {
+    pub(crate) fn new(mesh: Mesh<'a>, entry: EntryId, surface: &Surface) -> Self {
+        Self { mesh, entry, iso: surface.iso, offset: surface.iso.inverse_offset() }
     }
-    for id in std::iter::once(first).chain(hits) {
-        let tri = &mesh.cooked[id as usize];
-        let vertex = |i: u32| local.transform_point(mesh.vertices[i as usize]);
-        let [i, j, k] = tri.verts;
-        let vertices = [vertex(i), vertex(j), vertex(k)];
-        let size = vertices.iter().flat_map(|v| v.to_array()).fold(1.0f32, |a, v| a.max(v.abs()));
-        let edge = 1.0 + 0.01 + size * 1e-4;
-        if (0..3)
-            .any(|axis| vertices.iter().all(|v| v[axis] > edge) || vertices.iter().all(|v| v[axis] < -edge))
-        {
-            continue;
+
+    pub(crate) fn contacts(
+        &self,
+        ellipsoid: &EllipsoidShape,
+        a_ref: EntryId,
+        pose: Iso,
+        out: &mut impl ContactSink,
+    ) {
+        let mesh = self.mesh;
+        let rel = self.iso.inv_mul_with_offset(&pose, self.offset);
+        let bounds = Aabb::new(Vec3::ZERO, ellipsoid.radii).transform(&rel);
+        let mut hits = AabbQuery::new(mesh.nodes, bounds);
+        let Some(first) = hits.next() else { return };
+        let inverse = rel.inverse();
+        let radii = ellipsoid.radii;
+        let inv = Vec3::new(1.0 / radii.x, 1.0 / radii.y, 1.0 / radii.z);
+        let mut local = inverse;
+        for row in 0..3 {
+            local.rot.rows[row] *= inv[row];
+            local.pos[row] *= inv[row];
         }
-        let Some(normal) = crate::math::triangle_normal(vertices[0], vertices[1], vertices[2]) else {
-            continue;
-        };
-        let triangle = Tri { normal: normal.to_array(), vertices: vertices.map(Vec3::to_array) };
-        let Some(hit) = touch(&triangle) else {
-            continue;
-        };
-        let world = a.iso * Iso::diagonal(radii, Vec3::ZERO);
-        let normals = a.iso * Iso::diagonal(inv, Vec3::ZERO);
-        let contact = out.take_contact();
-        let direction = Vec3::from(hit.direction);
-        contact.point = world.transform_point(-direction);
-        contact.other_point = world.transform_point(hit.point.into());
-        contact.flags.set(ContactFlags::OTHER_POINT, true);
-        contact.normal = normals.rot * direction;
-        let l2 = contact.normal.dot(contact.normal);
-        if l2 > TINY && f32::MAX > l2 {
-            contact.normal *= 1.0 / sqrt(l2);
+        for id in std::iter::once(first).chain(hits) {
+            let tri = &mesh.cooked[id as usize];
+            let vertex = |i: u32| local.transform_point(mesh.vertices[i as usize]);
+            let [i, j, k] = tri.verts;
+            let vertices = [vertex(i), vertex(j), vertex(k)];
+            let size = vertices.iter().flat_map(|v| v.to_array()).fold(1.0f32, |a, v| a.max(v.abs()));
+            let edge = 1.0 + 0.01 + size * 1e-4;
+            if (0..3).any(|axis| {
+                vertices.iter().all(|v| v[axis] > edge) || vertices.iter().all(|v| v[axis] < -edge)
+            }) {
+                continue;
+            }
+            let Some(normal) = crate::math::triangle_normal(vertices[0], vertices[1], vertices[2]) else {
+                continue;
+            };
+            let triangle = Tri { normal: normal.to_array(), vertices: vertices.map(Vec3::to_array) };
+            let Some(hit) = touch(&triangle) else {
+                continue;
+            };
+            let world = pose * Iso::diagonal(radii, Vec3::ZERO);
+            let normals = pose * Iso::diagonal(inv, Vec3::ZERO);
+            let contact = out.take_contact();
+            let direction = Vec3::from(hit.direction);
+            contact.point = world.transform_point(-direction);
+            contact.other_point = world.transform_point(hit.point.into());
+            contact.flags.set(ContactFlags::OTHER_POINT, true);
+            contact.normal = normals.rot * direction;
+            let l2 = contact.normal.dot(contact.normal);
+            if l2 > TINY && f32::MAX > l2 {
+                contact.normal *= 1.0 / sqrt(l2);
+            }
+            contact.penetration = world.rot * Vec3::from(hit.penetration);
+            contact.material_b = tri.ids;
+            contact.flags.set(ContactFlags::FACE, hit.face);
+            let rotation = self.iso.rot;
+            contact.face_normal = Vec3::new(
+                rotation.rows[0].y * tri.normal.y
+                    + rotation.rows[0].x * tri.normal.x
+                    + rotation.rows[0].z * tri.normal.z,
+                rotation.rows[1].y * tri.normal.y
+                    + rotation.rows[1].x * tri.normal.x
+                    + rotation.rows[1].z * tri.normal.z,
+                rotation.rows[2].y * tri.normal.y
+                    + rotation.rows[2].x * tri.normal.x
+                    + rotation.rows[2].z * tri.normal.z,
+            );
+            contact.material_a = ellipsoid.material;
+            contact.a = Some(a_ref);
+            contact.b = Some(self.entry);
         }
-        contact.penetration = world.rot * Vec3::from(hit.penetration);
-        contact.material_b = tri.ids;
-        contact.flags.set(ContactFlags::FACE, hit.face);
-        let rotation = b.iso.rot;
-        contact.face_normal = Vec3::new(
-            rotation.rows[0].y * tri.normal.y
-                + rotation.rows[0].x * tri.normal.x
-                + rotation.rows[0].z * tri.normal.z,
-            rotation.rows[1].y * tri.normal.y
-                + rotation.rows[1].x * tri.normal.x
-                + rotation.rows[1].z * tri.normal.z,
-            rotation.rows[2].y * tri.normal.y
-                + rotation.rows[2].x * tri.normal.x
-                + rotation.rows[2].z * tri.normal.z,
-        );
-        contact.material_a = ellipsoid.material;
-        contact.a = Some(a_ref);
-        contact.b = Some(b_ref);
     }
 }
 
