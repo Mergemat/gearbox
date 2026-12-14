@@ -474,11 +474,7 @@ fn apply(geometry: &mut [Geometry], selected: &[(usize, usize)], modifier: &Defo
                 let d = difference(positions[points[i]], positions[points[j]]);
                 if (d[1] * d[1] + d[0] * d[0]) + d[2] * d[2] < EPS {
                     remap[points[j]] = points[i];
-                    if modifier.mode == ReadMode::Collision {
-                        points.remove(j);
-                    } else {
-                        points.swap_remove(j);
-                    }
+                    points.swap_remove(j);
                 } else {
                     j += 1;
                 }
@@ -887,21 +883,6 @@ mod tests {
         assert_eq!(g.face_uvs, [uvs.clone(), uvs]);
         assert_eq!(g.positions[g.faces[0].0[0] as usize][2], 0.);
         assert_eq!(g.positions[g.faces[1].0[2] as usize][2], 2.);
-    }
-
-    #[test]
-    fn welding_keeps_the_later_copy_on_every_seam() {
-        let mut g = strip(0.0015);
-        let modifier = Deformation { mode: ReadMode::Collision, ..straight(0.00075, 4.) };
-        apply(std::slice::from_mut(&mut g), &[(0, 0)], &modifier).unwrap();
-        assert_eq!(g.faces.len(), 4);
-        for pair in g.faces.windows(2) {
-            for (end, start) in [(2, 1), (3, 0)] {
-                let index = pair[1].0[start];
-                assert_eq!(pair[0].0[end], index);
-                assert!((g.positions[index as usize][0] - 0.0015).abs() < 1e-6);
-            }
-        }
     }
 
     #[test]
