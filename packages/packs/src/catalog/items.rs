@@ -34,7 +34,7 @@ impl Crawler<'_> {
             let NodeLink::Inline(start) = start else {
                 bail!("non-inline edition crystal");
             };
-            let crystal = crate::crystal::read(&ctx, start, |p| self.crystal_material(p))?;
+            let crystal = crate::crystal::read_for_collision(&ctx, start, |p| self.crystal_material(p))?;
             let s = crate::crystal::collision(&crystal)?;
             let model = if s.surf.is_none() {
                 EntModel::None

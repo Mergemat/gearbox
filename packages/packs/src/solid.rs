@@ -45,37 +45,16 @@ fn reference(r: &mut Reader, ctx: &Ctx<'_>) -> Result<u32> {
 
 fn positions(ctx: &Ctx<'_>, index: u32) -> Result<Vec<[f32; 3]>> {
     let n = node(ctx, index)?;
-    ensure!(n.class_id == 0x09056000, "position stream class {:#x}", n.class_id);
+    ensure!(n.class_id == crate::vertex::CLASS, "position stream class {:#x}", n.class_id);
     let mut r = cursor(ctx.buf, n.start)?;
-    ensure!(r.u32()? == 0x09056000, "vertex stream chunk");
-    let version = r.u32()?;
-    ensure!((1..=2).contains(&version), "vertex stream version {version}");
-    let count = r.len()?;
-    r.u32()?;
+    let count = crate::vertex::header(&mut r)?;
     ensure!(r.u32()? == u32::MAX, "shared vertex stream not decoded");
-    let mut decls = Vec::new();
-    for _ in 0..r.len()? {
-        let flags = r.u32()?;
-        let flags2 = r.u32()?;
-        if flags2 & 0xffc != 0 {
-            r.skip(4)?;
-        }
-        decls.push((flags & 0x1ff, flags >> 9 & 0x1ff));
-    }
-    r.bool32()?;
     let mut out = None;
-    for (semantic, ty) in decls {
-        if semantic == 0 && ty == 2 {
+    for (semantic, ty, bytes) in crate::vertex::declarations(&mut r, count)? {
+        if (semantic, ty) == (0, 2) {
             out = Some((0..count).map(|_| r.vec3()).collect::<Result<_>>()?);
         } else {
-            let size = match ty {
-                1 => 8,
-                2 if matches!(semantic, 5 | 6) => 4,
-                2 => 12,
-                4 | 5 | 14 => 4,
-                _ => bail!("vertex declaration type {ty}, semantic {semantic}"),
-            };
-            r.skip(size * count)?;
+            r.skip(bytes)?;
         }
     }
     out.context("vertex stream without positions")

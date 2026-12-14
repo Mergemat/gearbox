@@ -38,7 +38,10 @@ pub fn open(map: &gearbox_gbx::Map, packs: &PackSet, options: OpenOptions) -> Re
     Prepared::new(map, packs)?.open(options)
 }
 
+const CACHE_HEADER: &[u8] = b"GBPM\x02";
+
 pub struct Prepared<'a> {
+    target: PlaybackTarget,
     map: &'a gearbox_gbx::Map,
     packs: &'a PackSet,
     layout: gameplay::Layout,
@@ -48,34 +51,34 @@ pub struct Prepared<'a> {
 
 impl<'a> Prepared<'a> {
     pub fn new(map: &'a gearbox_gbx::Map, packs: &'a PackSet) -> Result<Self> {
+        Self::new_for_target(map, packs, PlaybackTarget::Client)
+    }
+
+    /// The same target governs skinned obstacle bodies and author clones.
+    pub fn new_for_target(
+        map: &'a gearbox_gbx::Map,
+        packs: &'a PackSet,
+        target: PlaybackTarget,
+    ) -> Result<Self> {
         let assets = MapAssets::from_packs(packs, &gearbox_packs::catalog::PAKS, map)?;
         Ok(Self {
+            target,
             map,
             packs,
             layout: gameplay::layout(map, &assets)?,
             water: crate::water::build(map, &assets)?,
-            bodies: bodies::build(map, &assets)?,
+            bodies: bodies::build_for(map, &assets, target)?,
         })
     }
 
-    /// What `new` derived from the map and packs, as bytes and the static shapes apart from them (maps share
-    /// most shapes, so a cache stores each once); `decode` restores it for the same map, packs and code.
+    /// Cache the prepared map and its target separately from shared static shapes.
     pub fn encode(&self) -> (Vec<u8>, &[Shape]) {
         let Built { statics, selection, gates, animations, instances } = &self.bodies;
         let StaticWorld { items, surfaces, shapes: _, tree, material14_alias } = statics;
-        let rest = (
-            &self.layout,
-            &self.water,
-            items,
-            surfaces,
-            tree,
-            material14_alias,
-            selection,
-            gates,
-            animations,
-            instances,
-        );
-        (postcard::to_stdvec(&rest).expect("a prepared map serializes"), &statics.shapes)
+        let data = (items, surfaces, tree, material14_alias);
+        let rest = (self.target, &self.layout, &self.water, data, selection, gates, animations, instances);
+        let bytes = postcard::to_extend(&rest, CACHE_HEADER.to_vec()).expect("a prepared map serializes");
+        (bytes, &statics.shapes)
     }
 
     pub fn decode(
@@ -84,25 +87,31 @@ impl<'a> Prepared<'a> {
         bytes: &[u8],
         shapes: Vec<Shape>,
     ) -> Result<Self> {
-        let (layout, water, items, surfaces, tree, material14_alias, selection, gates, animations, instances) =
+        let bytes = bytes.strip_prefix(CACHE_HEADER).context("incompatible prepared map")?;
+        let (target, layout, water, data, selection, gates, animations, instances) =
             postcard::from_bytes(bytes)?;
+        let (items, surfaces, tree, material14_alias) = data;
         let statics = StaticWorld { items, surfaces, shapes, tree, material14_alias };
         let bodies = Built { statics, selection, gates, animations, instances };
-        Ok(Self { map, packs, layout, water, bodies })
+        Ok(Self { target, map, packs, layout, water, bodies })
     }
 
     pub fn open(&self, options: OpenOptions) -> Result<Session> {
-        self.open_with_clone_target(options, Some(PlaybackTarget::Client))
+        self.open_record(options, None, true)
     }
 
-    /// Pass `None` to skip decoding author tracks for a run without clone interactions.
     pub fn open_with_clone_target(
         &self,
         options: OpenOptions,
         target: Option<PlaybackTarget>,
     ) -> Result<Session> {
+        anyhow::ensure!(target.is_none_or(|t| t == self.target), "clone and obstacle targets differ");
+        self.open_record(options, None, target.is_some())
+    }
+
+    pub fn open_record(&self, options: OpenOptions, start: Option<u32>, clones: bool) -> Result<Session> {
         let clock = Clock::new(options.t0).map_err(anyhow::Error::msg)?;
-        let gameplay = self.layout.gameplay(self.map, clock.start, clock.now);
+        let gameplay = self.layout.gameplay(self.map, clock.start, clock.now, start)?;
         let mut world = World { water: self.water.clone(), ..World::default() };
         let mut state = State::default();
         let mut dyna = bodies::manager(clock.start);
@@ -112,7 +121,7 @@ impl<'a> Prepared<'a> {
             spawn_car(&car, &gameplay, clock.now, &mut world, &mut state, &mut dyna)?;
         let models = load_models(self.packs, car, assets, &mut world, &mut state)?;
         state.scene.push(gameplay.scene);
-        let ghosts = crate::ghost::build_for(self.map, target)?;
+        let ghosts = crate::ghost::build_for(self.map, clones.then_some(self.target))?;
         let config = session_config(models, &gameplay.settings, gameplay.initial_pose, ghosts);
         Ok(Session {
             world: Arc::new(world),

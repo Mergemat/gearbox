@@ -3,23 +3,39 @@ use crate::crystal::Crystal;
 type Point = (bool, usize, usize);
 pub(crate) type Selection = Vec<Point>;
 
-pub(crate) fn select(
-    c: &Crystal,
-    layers: &[(Option<String>, Vec<u32>, bool, usize)],
-    refs: &[(u32, Option<String>)],
-) -> Vec<Selection> {
-    selected_groups(layers, refs)
-        .into_iter()
+pub(crate) fn in_group(parents: &[u32], mut group: usize, root: usize) -> bool {
+    for _ in 0..=parents.len() {
+        if group == root {
+            return true;
+        }
+        let Some(&parent) = parents.get(group) else {
+            break;
+        };
+        group = parent as usize;
+    }
+    false
+}
+
+pub(crate) fn select(c: &Crystal, layers: &[Layer], refs: &[(u32, Option<String>)]) -> Vec<Selection> {
+    select_points(c, &selected_groups(layers, refs), true)
+}
+
+fn select_points(c: &Crystal, groups: &[(bool, usize, usize)], nested: bool) -> Vec<Selection> {
+    groups
+        .iter()
+        .copied()
         .map(|(trigger, index, group)| {
             let g = if trigger { &c.triggers[index] } else { &c.geometry[index] };
             let mut points = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            let parents = if nested { &g.group_parents[..] } else { &[] };
             for ((face, _), &fg) in g.faces.iter().zip(&g.face_groups).rev() {
-                if fg != group || !creatable(face) {
+                if !in_group(parents, fg, group) || !creatable(face) {
                     continue;
                 }
                 for &v in face {
                     let p = (trigger, index, v as usize);
-                    if !points.contains(&p) {
+                    if seen.insert(v) {
                         points.push(p);
                     }
                 }
@@ -172,6 +188,15 @@ pub(crate) struct Chaos {
     pub seed: u32,
 }
 
+impl Chaos {
+    // The archive stores the upper distance first.
+    pub fn read(r: &mut gearbox_gbx::reader::Reader) -> anyhow::Result<Self> {
+        let version = r.u32()?;
+        anyhow::ensure!(version == 1, "crystal chaos version {version}");
+        Ok(Self { to: r.f32()?, seed: r.u32()?, from: r.f32()? })
+    }
+}
+
 struct Lcg(u32);
 
 impl Lcg {
@@ -200,14 +225,7 @@ pub(crate) fn creatable(face: &[u32]) -> bool {
 
 pub(crate) fn chaos(c: &mut Crystal, layers: &[Layer], refs: &[(u32, Option<String>)], chaos: &Chaos) {
     let groups = selected_groups(layers, refs);
-    let mut points = Vec::new();
-    for selection in select(c, layers, refs) {
-        for p in selection {
-            if !points.contains(&p) {
-                points.push(p);
-            }
-        }
-    }
+    let points = unique_points(&select_points(c, &groups, false));
     for trigger in [false, true] {
         let geometry = if trigger { &mut c.triggers } else { &mut c.geometry };
         let mut random = Lcg(chaos.seed);
@@ -306,6 +324,23 @@ pub fn scale(positions: &mut [[f32; 3]], value: [f32; 3]) {
     }
 }
 
+pub(crate) fn translate_layers(
+    c: &mut Crystal,
+    layers: &[Layer],
+    visual_layers: &[Layer],
+    refs: &[(u32, Option<String>)],
+    value: [f32; 3],
+) {
+    // A layer can be visible, collidable, or both. Resolve each copy by its
+    // own layer indices so subsequent deformations start in the same frame.
+    let mut visual = Crystal { geometry: std::mem::take(&mut c.visual_geometry), ..Crystal::default() };
+    for (target, source) in [(&mut *c, layers), (&mut visual, visual_layers)] {
+        let selections = select(target, source, refs);
+        apply(target, &selections, |positions| translate(positions, value));
+    }
+    c.visual_geometry = visual.geometry;
+}
+
 pub fn translate(positions: &mut [[f32; 3]], value: [f32; 3]) {
     for p in positions {
         p[0] += value[0];
@@ -331,28 +366,72 @@ pub fn rotate(positions: &mut [[f32; 3]], angle: f32, axis: usize) {
     }
 }
 
+fn unique_points(selections: &[Selection]) -> Vec<Point> {
+    let mut seen = std::collections::HashSet::new();
+    selections.iter().flatten().copied().filter(|&p| seen.insert(p)).collect()
+}
+
 pub(crate) fn apply(c: &mut Crystal, selections: &[Selection], transform: impl Fn(&mut [[f32; 3]])) {
-    let mut points = Vec::new();
-    for selection in selections {
-        for &p in selection {
-            if !points.contains(&p) {
-                points.push(p);
-            }
+    let points = unique_points(selections);
+    for (trigger, geometry) in [(false, &mut c.geometry), (true, &mut c.triggers)] {
+        let selected = points.iter().filter(|p| p.0 == trigger);
+        let mut positions: Vec<_> = selected.clone().map(|&(_, g, p)| geometry[g].positions[p]).collect();
+        transform(&mut positions);
+        for (&(_, g, p), position) in selected.zip(positions) {
+            geometry[g].positions[p] = position;
         }
     }
-    for trigger in [false, true] {
-        let selected: Vec<_> = points.iter().copied().filter(|p| p.0 == trigger).collect();
-        let mut positions: Vec<_> = selected
-            .iter()
-            .map(|&(_, g, p)| if trigger { c.triggers[g].positions[p] } else { c.geometry[g].positions[p] })
-            .collect();
-        transform(&mut positions);
-        for ((_, g, p), position) in selected.into_iter().zip(positions) {
-            if trigger {
-                c.triggers[g].positions[p] = position;
-            } else {
-                c.geometry[g].positions[p] = position;
-            }
-        }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crystal::Geometry;
+
+    #[test]
+    fn parent_transform_preserves_reverse_face_order_across_descendants() {
+        let g = Geometry {
+            positions: (0..7).map(|i| [i as f32, 0., 0.]).collect(),
+            faces: vec![(vec![0, 1, 2], 0), (vec![2, 3, 4], 0), (vec![4, 5, 0], 0), (vec![5, 6, 0], 0)],
+            face_groups: vec![1, 3, 1, 4],
+            group_parents: vec![u32::MAX, 0, 0, 2, u32::MAX],
+            face_uvs: vec![],
+            normals: vec![],
+            edges: vec![],
+            ages: vec![],
+        };
+        let mut c = Crystal { geometry: vec![g], ..Crystal::default() };
+        let layers = [(None, vec![10, 11, 12, 13, 14], false, 0)];
+        let selections = select(&c, &layers, &[(10, None), (11, None)]);
+        let vertices = |s: &Selection| s.iter().map(|p| p.2).collect::<Vec<_>>();
+        assert_eq!(vertices(&selections[0]), [4, 5, 0, 2, 3, 1]);
+        assert_eq!(vertices(&selections[1]), [4, 5, 0, 1, 2]);
+        assert!(select_points(&c, &[(false, 0, 0)], false)[0].is_empty());
+        apply(&mut c, &selections, |p| scale(p, [2., 1., 1.]));
+        let x: Vec<_> = c.geometry[0].positions.iter().map(|p| p[0]).collect();
+        assert_eq!(x, [-2.5, -0.5, 1.5, 3.5, 5.5, 7.5, 6.]);
+    }
+
+    #[test]
+    fn group_lookup_stops_at_cycles_and_invalid_parents() {
+        assert!(in_group(&[1, 0, u32::MAX], 0, 1));
+        assert!(!in_group(&[1, 0, u32::MAX], 0, 2));
+        assert!(!in_group(&[3, u32::MAX], 0, 1));
+    }
+
+    #[test]
+    fn chaos_archive_stores_the_upper_distance_before_the_seed() {
+        // The layer of a custom block on TMX map 23289, traced in the dedicated server.
+        let mut bytes = 1u32.to_le_bytes().to_vec();
+        bytes.extend(0.2f32.to_le_bytes());
+        bytes.extend(3041934647u32.to_le_bytes());
+        bytes.extend((-0.05f32).to_le_bytes());
+        let mut r = gearbox_gbx::reader::Reader::new(&bytes);
+        let chaos = Chaos::read(&mut r).unwrap();
+        assert_eq!(r.pos(), bytes.len());
+        assert_eq!((chaos.from, chaos.to, chaos.seed), (-0.05, 0.2, 3041934647));
+        // The server's first draw for this layer.
+        let drawn = Lcg(chaos.seed).between(chaos.from, chaos.to);
+        assert_eq!(drawn.to_bits(), 0x3e37_84a2);
     }
 }

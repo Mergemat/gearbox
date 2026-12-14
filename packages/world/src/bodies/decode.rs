@@ -4,6 +4,7 @@ use anyhow::{Context, Result, ensure};
 use gearbox_engine::{
     Iso,
     dyna::{DynaModel, KinematicModel},
+    ghost::PlaybackTarget,
 };
 use gearbox_packs::{
     assets::{BlockLookup, Loc, ModifierRef, Role},
@@ -18,6 +19,7 @@ use std::{
 const KINEMATIC_PARAMS: u32 = 0x2f0b_6000;
 
 pub(super) struct Decoder<'a> {
+    target: PlaybackTarget,
     archives: Archives<'a>,
     animation_ids: HashMap<String, u32>,
     models: HashMap<(String, u32, bool), DynaModel>,
@@ -49,8 +51,13 @@ impl Placement<'_> {
 }
 
 impl<'a> Decoder<'a> {
-    pub fn new(map: &gearbox_gbx::Map, packs: &'a gearbox_packs::packs::PackSet) -> Self {
+    pub fn new(
+        map: &gearbox_gbx::Map,
+        packs: &'a gearbox_packs::packs::PackSet,
+        target: PlaybackTarget,
+    ) -> Self {
         Self {
+            target,
             archives: Archives::new(map, packs),
             animation_ids: HashMap::new(),
             models: HashMap::new(),
@@ -220,7 +227,9 @@ impl<'a> Decoder<'a> {
                 self.animation(&animation_path, &raw.ents[constraint], skin.as_deref())
             })
             .transpose()?;
-        let cloned = if let Some(skin) = skin {
+        // Only the client clones a body for a visual material override. The server
+        // keeps the original mass and center even when the skin replaces the motion.
+        let cloned = if let Some(skin) = skin.filter(|_| self.target == PlaybackTarget::Client) {
             let materials = self.archives.visual_materials(path, &self.assets[path].mesh)?;
             materials.iter().any(|path| skin.materials.contains(&normalize(path)))
         } else {
@@ -434,7 +443,7 @@ fn default_timing(period: f32, period_max: f32, phase: f32, phase_max: f32) -> b
 
 #[cfg(test)]
 mod tests {
-    use super::default_timing;
+    use super::*;
 
     #[test]
     fn only_default_animation_timing_is_supported() {
