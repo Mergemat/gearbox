@@ -625,12 +625,7 @@ fn read_layers(
 }
 
 pub fn trigger(c: &Crystal) -> Result<Surface> {
-    collision(&Crystal {
-        materials: c.materials.clone(),
-        geometry: c.triggers.clone(),
-        triggers: Vec::new(),
-        visual_geometry: Vec::new(),
-    })
+    surface(&c.materials, &c.triggers)
 }
 
 pub(crate) fn face_triangles(size: usize) -> Result<&'static [[usize; 3]]> {
@@ -642,11 +637,16 @@ pub(crate) fn face_triangles(size: usize) -> Result<&'static [[usize; 3]]> {
 }
 
 pub fn collision(c: &Crystal) -> Result<Surface> {
+    // The server builds no collision for a crystal without materials. If it has
+    // any, faces without one still collide, as material 0.
+    surface(&c.materials, if c.materials.is_empty() { &[] } else { &c.geometry })
+}
+
+fn surface(materials: &[[u8; 2]], geometry: &[Geometry]) -> Result<Surface> {
     let mut vertices = Vec::<[f32; 3]>::new();
     let mut triangles = Vec::new();
     let mut material_slots = Vec::new();
-    let mut order: Vec<_> = c
-        .geometry
+    let mut order: Vec<_> = geometry
         .iter()
         .flat_map(|g| g.faces.iter().zip(&g.ages).map(move |(face, age)| (*age, g, face)))
         .collect();
@@ -655,7 +655,7 @@ pub fn collision(c: &Crystal) -> Result<Surface> {
         let ids = if *material < 0 {
             [0, 0]
         } else {
-            *c.materials.get(*material as usize).context("crystal face material")?
+            *materials.get(*material as usize).context("crystal face material")?
         };
         let slot = material_slots.iter().position(|m| m == material).unwrap_or_else(|| {
             material_slots.push(*material);
@@ -708,7 +708,7 @@ pub fn collision(c: &Crystal) -> Result<Surface> {
         material_ids: material_slots
             .iter()
             .map(|&slot| {
-                let ids = if slot < 0 { [0, 0] } else { c.materials[slot as usize] };
+                let ids = if slot < 0 { [0, 0] } else { materials[slot as usize] };
                 u16::from_le_bytes(ids)
             })
             .collect(),
@@ -742,6 +742,28 @@ mod tests {
         assert_eq!(reader.pos(), bytes.len());
         assert_eq!(g.faces, [(vec![0, 1, 2], 1), (vec![0, 1, 2], -1)]);
         assert_eq!(g.face_groups, [0, 0]);
+    }
+
+    #[test]
+    fn crystal_without_materials_has_no_collision() {
+        let g = Geometry {
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 0., 1.]],
+            faces: vec![(vec![0, 1, 2], -1)],
+            face_uvs: vec![vec![[0.; 2]; 3]],
+            face_groups: vec![0],
+            group_parents: vec![0],
+            edges: vec![[0, 1], [1, 2], [0, 2]],
+            normals: vec![[0., 1., 0.]],
+            ages: vec![(0, 0)],
+        };
+        let c = Crystal { geometry: vec![g.clone()], triggers: vec![g], ..Default::default() };
+        assert!(collision(&c).unwrap().surf.is_none());
+        assert!(trigger(&c).unwrap().surf.is_some());
+
+        // One material is enough, even if no face uses it.
+        let surface = collision(&Crystal { materials: vec![[9, 0]], ..c }).unwrap();
+        assert!(surface.surf.is_some());
+        assert_eq!(surface.material_ids, [0]);
     }
 
     type Run = dyn Fn(&mut Crystal, &mut Vec<Layer>, &[(u32, Option<String>)], &[&str]);
