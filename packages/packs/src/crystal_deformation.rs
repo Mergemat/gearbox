@@ -373,8 +373,11 @@ fn apply(geometry: &mut [Geometry], selected: &[(usize, usize)], modifier: &Defo
         .collect();
     let (mut frames, _, limit) = source_frames(&positions, anchor, direction, width)?;
     transform_frames(&mut frames, &guides, limit)?;
-    let copies = if width == 0.0 { 1 } else { (arc_length(&frames) / width).round() as usize };
-    ensure!(copies > 0, "crystal deformation guide yields zero repeats");
+    let arc = arc_length(&frames);
+    ensure!(arc.is_finite() && arc > 0., "invalid crystal deformation arc length {arc}");
+    // A guide shorter than half a tile compresses the source into one copy.
+    let repeats = if width == 0.0 { 1 } else { (arc / width).round() as usize };
+    let copies = repeats.max(1);
     ensure!(copies <= u32::MAX as usize / ids.len(), "crystal deformation vertex count exceeds u32 indices");
     let mut lo = [f32::MAX; 3];
     let mut hi = [-f32::MAX; 3];
@@ -385,7 +388,22 @@ fn apply(geometry: &mut [Geometry], selected: &[(usize, usize)], modifier: &Defo
         }
     }
     let export_center: [f32; 3] = std::array::from_fn(|i| (hi[i] - lo[i]) * 0.5 + lo[i]);
-    ids.sort_unstable();
+    // A compressed tile uses the first face corner on each nearly coincident plane.
+    if repeats == 0 {
+        ids.clear();
+        for faces in source_faces.chunk_by(|a, b| a.0 == b.0) {
+            for &(part, face) in faces.iter().rev() {
+                let index = selected[part].0;
+                for &v in &geometry[index].faces[face].0 {
+                    if seen.remove(&(index, v)) {
+                        ids.push((index, v));
+                    }
+                }
+            }
+        }
+    } else {
+        ids.sort_unstable();
+    }
     let source_map: std::collections::HashMap<_, _> =
         ids.iter().copied().enumerate().map(|(i, v)| (v, i as u32)).collect();
     let source: Vec<_> = ids.iter().map(at).collect();
@@ -874,13 +892,45 @@ mod tests {
     }
 
     #[test]
+    fn short_guides_compress_one_tile() {
+        let mut g = strip(0.);
+        let modifier = straight(0., 0.49);
+        apply(std::slice::from_mut(&mut g), &[(0, 0)], &modifier).unwrap();
+        assert_eq!(g.faces.len(), 1);
+        let (face, material) = &g.faces[0];
+        assert_eq!(*material, 7);
+        assert_eq!(
+            face.iter().map(|&v| g.positions[v as usize][2]).collect::<Vec<_>>(),
+            [0., 0., 0.49, 0.49]
+        );
+    }
+
+    #[test]
+    fn short_collision_guide_uses_first_corner_on_tied_planes() {
+        for (face, expected) in [(vec![2, 4, 5, 3], 0.49 - 4e-6), (vec![3, 2, 4, 5], 0.49)] {
+            let mut g = strip(0.);
+            g.positions[2][2] -= 8e-6;
+            g.positions.extend([[0., 0.4, 2.], [0., 0., 2.]]);
+            g.faces.push((face, 7));
+            g.face_groups.push(0);
+            g.face_uvs.push(g.face_uvs[0].clone());
+            g.normals.push(g.normals[0]);
+            g.ages.push((0, 1));
+            let modifier = Deformation { center: [0., 0.2, 1.], half: [0., 0.2, 1.], ..straight(0., 0.98) };
+            apply(std::slice::from_mut(&mut g), &[(0, 0)], &modifier).unwrap();
+            let middle: Vec<_> =
+                g.positions.iter().map(|p| p[2]).filter(|z| (z - 0.49).abs() < 0.1).collect();
+            assert_eq!(middle.len(), 2);
+            assert!(middle.iter().all(|z| (z - expected).abs() < 1e-6), "{middle:?}");
+        }
+    }
+
+    #[test]
     fn invalid_guides_fail_before_replacing_faces() {
         let mut g = strip(0.);
         let original = g.clone();
-        for (length, expected) in [(0., "guide length"), (0.1, "zero repeats")] {
-            let error = apply(std::slice::from_mut(&mut g), &[(0, 0)], &straight(0., length)).unwrap_err();
-            assert!(error.to_string().contains(expected), "{error}");
-        }
+        let error = apply(std::slice::from_mut(&mut g), &[(0, 0)], &straight(0., 0.)).unwrap_err();
+        assert!(error.to_string().contains("guide length"), "{error}");
         let mut modifier = straight(0., 1.);
         modifier.guides.push(modifier.guides[0]);
         let error = apply(std::slice::from_mut(&mut g), &[(0, 0)], &modifier).unwrap_err();
