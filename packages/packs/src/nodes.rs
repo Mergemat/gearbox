@@ -110,7 +110,9 @@ fn scan(buf: &[u8], head: &GbxHead) -> Result<Vec<NodeSpan>> {
             p += 8;
             continue;
         }
+        // Packed crystal indices can mimic a sprite parameters chunk and its child header.
         if buf[p..p + 4] == SPRITE_PARAMS
+            && stack.last().is_none_or(|&i| nodes[i].class_id != 0x09003000)
             && let Some(chunk) = buf.get(p + 4..p + 8).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
             && is_class(chunk & !0xfff)
         {
@@ -146,6 +148,23 @@ fn scan(buf: &[u8], head: &GbxHead) -> Result<Vec<NodeSpan>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sprite_like_indices_do_not_consume_the_crystal_end() {
+        use gearbox_gbx::reader::FACADE;
+
+        let mut buf = b"GBX\x06\0BUUR".to_vec();
+        let header = [0x09010000, 0, 2, 0];
+        let body = [
+            0x09010008, 0x03020000, FACADE, 1, 0x09003000, 0x09003005, 0x09010008, 0x03020000, FACADE, FACADE,
+        ];
+        buf.extend(header.into_iter().chain(body).flat_map(u32::to_le_bytes));
+        let nodes = layout(&buf).unwrap().nodes;
+        assert_eq!(nodes.iter().map(|n| n.index).collect::<Vec<_>>(), [0, u32::MAX, 1]);
+        assert_eq!(nodes[0].end, Some(buf.len()));
+        assert_eq!(nodes[1].end, Some(buf.len() - 28));
+        assert_eq!(nodes[2].end, Some(buf.len() - 4));
+    }
 
     #[test]
     fn inline_parent_can_have_a_higher_index_than_its_children() {
