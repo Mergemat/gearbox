@@ -233,7 +233,7 @@ impl LayerIds {
             match node.class_id {
                 0x2e025000 => ids.block(ctx, node.start)?,
                 0x09003000 => {
-                    read_layers(ctx, node.start, &mut |_| Ok([0, 0]), &mut ids, false)?;
+                    read_layers(ctx, node.start, &mut |_| Ok([0, 0]), &mut ids, ReadMode::CollectIds)?;
                 }
                 _ => {}
             }
@@ -340,13 +340,29 @@ fn material(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadMode {
+    CollectIds,
+    Compile,
+    Collision,
+}
+
+pub(crate) fn read_for_collision(
+    ctx: &Ctx<'_>,
+    start: usize,
+    mut resolve: impl FnMut(&str) -> Result<[u8; 2]>,
+) -> Result<Crystal> {
+    let mut ids = LayerIds::collector(ctx, start)?;
+    read_layers(ctx, start, &mut resolve, &mut ids, ReadMode::Collision)
+}
+
 pub fn read(
     ctx: &Ctx<'_>,
     start: usize,
     mut resolve: impl FnMut(&str) -> Result<[u8; 2]>,
 ) -> Result<Crystal> {
     let mut ids = LayerIds::collector(ctx, start)?;
-    read_layers(ctx, start, &mut resolve, &mut ids, true)
+    read_layers(ctx, start, &mut resolve, &mut ids, ReadMode::Compile)
 }
 
 fn modifier_refs(r: &mut Reader, ids: &mut LayerIds) -> Result<Vec<(u32, Option<String>)>> {
@@ -359,7 +375,7 @@ fn read_layers(
     start: usize,
     resolve: &mut impl FnMut(&str) -> Result<[u8; 2]>,
     ids: &mut LayerIds,
-    compile: bool,
+    mode: ReadMode,
 ) -> Result<Crystal> {
     let mut layers = Vec::<(Option<String>, Vec<u32>, bool, usize)>::new();
     let mut visual_layers = Vec::new();
@@ -388,7 +404,7 @@ fn read_layers(
                     r.bool32()?;
                     let layer_id = ids.read(&mut r)?;
                     r.string()?;
-                    let enabled = (if v >= 1 { r.bool32()? } else { true }) && compile;
+                    let enabled = (if v >= 1 { r.bool32()? } else { true }) && mode != ReadMode::CollectIds;
                     match kind {
                         13 => {
                             let voxels = crate::crystal_voxels::Voxels::read(&mut r)?;
@@ -493,7 +509,7 @@ fn read_layers(
                         }
                         12 => {
                             let refs = modifier_refs(&mut r, ids)?;
-                            let modifier = crate::crystal_deformation::read(&mut r)?;
+                            let modifier = crate::crystal_deformation::read(&mut r, mode)?;
                             if enabled {
                                 ensure!(
                                     ids.complete,

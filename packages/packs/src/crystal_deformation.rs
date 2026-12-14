@@ -1,4 +1,4 @@
-use crate::crystal::{Geometry, discard_marked, face_triangles, next_age};
+use crate::crystal::{Geometry, ReadMode, discard_marked, face_triangles, next_age};
 use crate::crystal_modifiers::Layer;
 use crate::reader_math::{angle_approx, matrix_to_quat_values, maxss, minss, quat_matrix};
 use anyhow::{Result, bail, ensure};
@@ -256,12 +256,13 @@ fn apply_frames(frames: &[Frame], points: &[LocalPoint]) -> Vec<[f32; 3]> {
 }
 
 pub(crate) struct Deformation {
+    mode: ReadMode,
     center: [f32; 3],
     half: [f32; 3],
     transform: [f32; 12],
     guides: Vec<[f32; 12]>,
 }
-pub(crate) fn read(r: &mut gearbox_gbx::reader::Reader<'_>) -> Result<Deformation> {
+pub(crate) fn read(r: &mut gearbox_gbx::reader::Reader<'_>, mode: ReadMode) -> Result<Deformation> {
     ensure!(r.u32()? == 0, "crystal deformation version");
     let center = r.vec3()?;
     let half = r.vec3()?;
@@ -277,7 +278,7 @@ pub(crate) fn read(r: &mut gearbox_gbx::reader::Reader<'_>) -> Result<Deformatio
         }
         guides.push(g);
     }
-    Ok(Deformation { center, half, transform, guides })
+    Ok(Deformation { mode, center, half, transform, guides })
 }
 pub(crate) fn apply_layers(
     geometry: &mut [Geometry],
@@ -385,7 +386,11 @@ fn apply(geometry: &mut [Geometry], selected: &[(usize, usize)], modifier: &Defo
         }
     }
     let export_center: [f32; 3] = std::array::from_fn(|i| (hi[i] - lo[i]) * 0.5 + lo[i]);
-    ids.sort_unstable();
+    if modifier.mode == ReadMode::Collision {
+        ids.sort_unstable_by(|a, b| b.cmp(a));
+    } else {
+        ids.sort_unstable();
+    }
     let source_map: std::collections::HashMap<_, _> =
         ids.iter().copied().enumerate().map(|(i, v)| (v, i as u32)).collect();
     let source: Vec<_> = ids.iter().map(at).collect();
@@ -774,7 +779,13 @@ mod tests {
         let transform = [1., 0., 0., 0., 1., 0., 0., 0., 1., x, 0.2, 0.];
         let mut guide = transform;
         guide[11] = length;
-        Deformation { center: [x, 0.2, 0.5], half: [x, 0.2, 0.5], transform, guides: vec![guide] }
+        Deformation {
+            mode: ReadMode::Compile,
+            center: [x, 0.2, 0.5],
+            half: [x, 0.2, 0.5],
+            transform,
+            guides: vec![guide],
+        }
     }
 
     #[test]
@@ -788,6 +799,23 @@ mod tests {
         assert_eq!(g.face_uvs, [uvs.clone(), uvs]);
         assert_eq!(g.positions[g.faces[0].0[0] as usize][2], 0.);
         assert_eq!(g.positions[g.faces[1].0[2] as usize][2], 2.);
+    }
+
+    #[test]
+    fn tied_planes_follow_compiler_and_collision_vertex_order() {
+        for (lower, higher) in [(1. - 8e-6, 1.), (1., 1. - 8e-6)] {
+            for (mode, expected) in [(ReadMode::Compile, lower), (ReadMode::Collision, higher)] {
+                let mut g = strip(0.);
+                g.positions[2][2] = lower;
+                g.positions[3][2] = higher;
+                let modifier = Deformation { mode, ..straight(0., 2.) };
+                apply(std::slice::from_mut(&mut g), &[(0, 0)], &modifier).unwrap();
+                let seam: Vec<_> =
+                    g.positions.iter().map(|p| p[2]).filter(|z| (z - 1.).abs() < 0.1).collect();
+                assert_eq!(seam.len(), 4);
+                assert!(seam.iter().all(|z| (z - expected).abs() < 2e-6), "{expected} {seam:?}");
+            }
+        }
     }
 
     #[test]
