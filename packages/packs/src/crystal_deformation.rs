@@ -483,7 +483,7 @@ fn replace_faces(
     face_uvs: Vec<Vec<[f32; 2]>>,
     face_groups: Vec<usize>,
 ) {
-    let mut age = next_age(geometry);
+    let age = next_age(geometry);
     let mut involved = Vec::new();
     for &(i, _) in selected {
         if !involved.contains(&i) {
@@ -498,9 +498,6 @@ fn replace_faces(
             .enumerate()
             .filter_map(|(f, &group)| selected.contains(&(i, group)).then_some(f))
             .collect();
-        if removed.len() == g.faces.len() && involved.len() == 1 {
-            age = g.ages.first().map_or(0, |a| a.0);
-        }
         g.remove_faces(&removed);
         if g.faces.is_empty() {
             g.positions.clear();
@@ -819,6 +816,15 @@ mod tests {
         assert_eq!(b.positions[6][2], 2.);
         assert_eq!(a.ages, [(2, 1), (2, 3)]);
         assert_eq!(b.ages, [(2, 0), (2, 2)]);
+    }
+
+    #[test]
+    fn replacing_a_whole_layer_orders_its_faces_after_later_layers() {
+        let mut geometry = [strip(0.), strip(0.)];
+        geometry[1].ages[0] = (1, 0);
+        apply(&mut geometry, &[(0, 0)], &straight(0., 2.)).unwrap();
+        assert_eq!(geometry[0].ages, [(2, 0), (2, 1)]);
+        assert_eq!(geometry[1].ages, [(1, 0)]);
     }
 
     #[test]
