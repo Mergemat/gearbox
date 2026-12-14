@@ -118,6 +118,7 @@ fn transform_frames(frames: &mut [Frame], guides: &[Frame], limit: f32) -> Resul
     let total = *distances.last().unwrap();
     ensure!(total.is_finite() && total > 0., "invalid crystal deformation guide length {total}");
     let distances: Vec<_> = distances.iter().map(|v| v / total).collect();
+    ensure!(distances.windows(2).all(|d| d[0] < d[1]), "invalid crystal deformation guide segment");
     for f in frames {
         let (segment, t) = if f.parameter <= 0.0 {
             (1, 0.0)
@@ -329,8 +330,8 @@ fn apply(geometry: &mut [Geometry], selected: &[(usize, usize)], modifier: &Defo
         return Ok(());
     }
     ensure!(
-        modifier.guides.len() == 1,
-        "crystal deformation needs one explicit guide, found {}",
+        matches!(modifier.guides.len(), 1 | 2),
+        "crystal deformation needs one or two explicit guides, found {}",
         modifier.guides.len()
     );
     let at = |&(i, v): &(usize, u32)| geometry[i].positions[v as usize];
@@ -874,6 +875,42 @@ mod tests {
     }
 
     #[test]
+    fn unequal_guide_segments_sample_both_curves_by_distance() {
+        let start =
+            Frame { rotation: [1., 0., 0., 0., 1., 0., 0., 0., 1.], position: [0.; 3], parameter: 0. };
+        // The first chord is 5 units and the second is 15. With parallel
+        // handles each cubic passes through its chord midpoint at local t=0.5.
+        let guides = [Frame { position: [3., 0., 4.], ..start }, Frame { position: [-6., 0., 16.], ..start }];
+        let mut frames = [0., 0.125, 0.25, 0.625, 1.].map(|parameter| Frame { parameter, ..start });
+        transform_frames(&mut frames, &guides, 20.).unwrap();
+        assert_eq!(frames[1].position, [1.5, 0., 2.]);
+        assert_eq!(frames[2].position, guides[0].position);
+        assert_eq!(frames[3].position, [-1.5, 0., 10.]);
+        assert_eq!(frames[4].position, guides[1].position);
+    }
+
+    #[test]
+    fn two_guides_bend_the_shared_seam_and_keep_both_faces() {
+        for mode in [ReadMode::Compile, ReadMode::Collision] {
+            let mut g = strip(0.);
+            let mut modifier = Deformation { mode, ..straight(0., 2.) };
+            let mut middle = modifier.transform;
+            middle[9] = 0.5;
+            middle[11] = 1.;
+            modifier.guides.insert(0, middle);
+            apply(std::slice::from_mut(&mut g), &[(0, 0)], &modifier).unwrap();
+
+            assert_eq!(g.faces.len(), 2);
+            let (first, second) = (&g.faces[0].0, &g.faces[1].0);
+            assert_eq!(first[2], second[1]);
+            assert_eq!(first[3], second[0]);
+            assert_eq!(g.positions[first[0] as usize], [0., 0., 0.]);
+            assert_eq!(g.positions[first[3] as usize], [0.5, 0., 1.]);
+            assert_eq!(g.positions[second[3] as usize], [0., 0., 2.]);
+        }
+    }
+
+    #[test]
     fn invalid_guides_fail_before_replacing_faces() {
         let mut g = strip(0.);
         let original = g.clone();
@@ -884,7 +921,10 @@ mod tests {
         let mut modifier = straight(0., 1.);
         modifier.guides.push(modifier.guides[0]);
         let error = apply(std::slice::from_mut(&mut g), &[(0, 0)], &modifier).unwrap_err();
-        assert!(error.to_string().contains("found 2"), "{error}");
+        assert!(error.to_string().contains("guide segment"), "{error}");
+        modifier.guides.push(modifier.guides[0]);
+        let error = apply(std::slice::from_mut(&mut g), &[(0, 0)], &modifier).unwrap_err();
+        assert!(error.to_string().contains("found 3"), "{error}");
         assert_eq!(g.positions, original.positions);
         assert_eq!(g.faces, original.faces);
         assert_eq!(g.ages, original.ages);
