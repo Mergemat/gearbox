@@ -614,6 +614,7 @@ impl Renderer {
                 format,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             },
             wgpu::util::TextureDataOrder::LayerMajor,
             &data,
@@ -667,6 +668,7 @@ impl Renderer {
                 format,
                 usage,
                 view_formats,
+                texture_binding_view_dimension: None,
             })
         };
         let resolve = tex(
