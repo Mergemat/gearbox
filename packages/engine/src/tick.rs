@@ -105,9 +105,12 @@ impl Session {
             let contacts = self.config.ghosts.contacts(self.clock.race_ms as f32 * 0.001);
             let mut context = self.step_context(now);
             context.ghost_contacts = &contacts;
-            step::for_each_substep(&mut context, |mut frame| {
+            step::for_each_substep(&mut context, |mut frame, work| {
                 last_sample = Some(frame.time_ns);
                 triggers.append(&mut frame.output.triggers);
+                work.vehicle_records = frame.contacts.recycle();
+                frame.output.pushes.clear();
+                work.pushes = frame.output.pushes;
             });
         }
         self.dyna_step(now, last_sample);
@@ -210,14 +213,39 @@ impl Session {
         let Some(id) = self.vehicle.item else { return false };
         let manager = &self.state.collision_world[self.config.manager];
         let entries = &self.state.shape_entry;
-        if manager.discrete_items != [id] || manager.shape_entries != (0..entries.len() as u32) {
+        let Some((&last, moving)) = manager.discrete_items.split_last() else { return false };
+        if last != id || manager.shape_entries != (0..entries.len() as u32) {
             return false;
         }
         let item = &self.state.dynamic_item[id.index()];
-        if item.layer == 0 || item.entry_start != 0 || item.entry_count as usize != entries.len() {
+        if item.layer == 0
+            || item.entry_start as usize != moving.len()
+            || moving.len() + item.entry_count as usize != entries.len()
+        {
             return false;
         }
         let geometry = Geometry::new(&self.world, &self.state);
+        if !moving.is_empty() {
+            if moving.len() != self.dyna.constraints.len() {
+                return false;
+            }
+            for (i, (&other, row)) in moving.iter().zip(&self.dyna.constraints).enumerate() {
+                let moving_item = &self.state.dynamic_item[other.index()];
+                let entry = &entries[i];
+                if self.dyna.body(row.body).item != Some(other)
+                    || moving_item.layer == 0
+                    || moving_item.entry_start as usize != i
+                    || moving_item.entry_count != 1
+                    || entry.item != Some(other.into())
+                    || entry.shape != moving_item.shape
+                    || entry.tag != crate::static_world::NO_CHILD_TAG
+                    || !matches!(geometry.shape(entry.shape), Shape::Mesh(_) | Shape::Convex(_))
+                {
+                    return false;
+                }
+            }
+        }
+        let entries = &entries[moving.len()..];
         let Shape::CompoundInstance(instance) = geometry.shape(item.shape) else {
             return false;
         };

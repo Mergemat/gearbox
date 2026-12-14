@@ -67,6 +67,9 @@ impl StepBuckets {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SolverWork {
     pub contact_pool: crate::collision::ContactList,
+    pub query_results: crate::collision::QueryResults,
+    pub vehicle_records: Vec<crate::collision::Contact>,
+    pub pushes: Vec<Vec3>,
     pub impulses: Vec<ImpulseContact>,
     pub weights: Vec<f32>,
     pub contact_rows: Vec<ContactRow>,

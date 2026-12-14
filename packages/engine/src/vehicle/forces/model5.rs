@@ -27,6 +27,12 @@ struct ModelStep {
     all_special: bool,
 }
 
+struct WheelGrip {
+    drive: f32,
+    speed: f32,
+    wet: f32,
+}
+
 pub fn forces(ctx: &mut ForceCtx<'_>) {
     let (step, any) = prepare(ctx);
     let mut armed = 0;
@@ -36,8 +42,9 @@ pub fn forces(ctx: &mut ForceCtx<'_>) {
     }
     update_pivot_timers(ctx, &mut armed);
     let mut any_slip = false;
+    let mut grip = None;
     for index in 0..ctx.geometry.wheels.len() {
-        if grip_force(ctx, index, &step) {
+        if grip_force(ctx, index, &step, &mut grip) {
             any_slip = true;
         }
     }
@@ -57,8 +64,30 @@ pub fn forces(ctx: &mut ForceCtx<'_>) {
         ctx.tuning.side_speed_roll_torque.eval(velocity.x * velocity.x / (velocity.z.abs() + 1.0) * KMH);
     ctx.body.add_local_torque([0.0, 0.0, sign_one(-velocity.x) * response].into());
     let (mut demand, mut capacity) = (0.0, 0.0);
-    for index in 0..ctx.geometry.wheels.len() {
-        lateral_force(ctx, index, &step, speed, &mut demand, &mut capacity, &mut armed);
+    if !ctx.geometry.wheels.is_empty() {
+        let steering_response = if STEERING_MINIMUM_SPEED > speed.abs() {
+            0.0
+        } else {
+            let top = ctx.tuning.steering_full_response_speed;
+            if speed > top { 1.0 } else { sincos_value(speed / top * PI * 0.5).0 }
+        };
+        let (speed_grip, drive) = match grip {
+            Some(g) => (g.speed, g.drive),
+            None => (ctx.tuning.grip_by_speed.eval(velocity.z * KMH), average_drive(ctx)),
+        };
+        for index in 0..ctx.geometry.wheels.len() {
+            lateral_force(
+                ctx,
+                index,
+                &step,
+                steering_response,
+                speed_grip,
+                drive,
+                &mut demand,
+                &mut capacity,
+                &mut armed,
+            );
+        }
     }
     if armed != 0 {
         ctx.vehicle.last_slip_armed = ctx.tick;
@@ -250,7 +279,12 @@ fn select_direction(ctx: &mut ForceCtx<'_>, step: &ModelStep) {
     }
 }
 
-fn grip_force(ctx: &mut ForceCtx<'_>, index: usize, step: &ModelStep) -> bool {
+fn grip_force(
+    ctx: &mut ForceCtx<'_>,
+    index: usize,
+    step: &ModelStep,
+    cached: &mut Option<WheelGrip>,
+) -> bool {
     let remaining = step.remaining;
     let steer = step.steer;
     let brake_on = step.brake_on;
@@ -283,18 +317,19 @@ fn grip_force(ctx: &mut ForceCtx<'_>, index: usize, step: &ModelStep) -> bool {
         (ctx.vehicle.wheels[index].suspension_length - lower_length) / (upper_length - lower_length)
     };
     let suspension_response = ctx.tuning.grip_by_suspension.eval(suspension_fraction);
-    let immersion = ctx.vehicle.immersion;
-    let wet_grip = ctx.tuning.wet_grip.eval(immersion);
+    let shared = cached.get_or_insert_with(|| WheelGrip {
+        wet: ctx.tuning.wet_grip.eval(ctx.vehicle.immersion),
+        drive: average_drive(ctx),
+        speed: ctx.tuning.grip_by_speed.eval(velocity[2] * KMH),
+    });
     let grip_scale = clamp01(ctx.geometry.grip_scale * ctx.vehicle.grip_scale);
-    let average_drive_coefficient = average_drive(ctx);
-    let grip = average_drive_coefficient * grip_scale * remaining * wet_grip;
+    let grip = shared.drive * grip_scale * remaining * shared.wet;
     let (slip_scale, brake_slip_scale) = if ctx.vehicle.wheels[index].slipping != 0 {
         (ctx.tuning.slipping_grip_scale, if brake_on { ctx.tuning.slipping_brake_grip_scale } else { 1.0 })
     } else {
         (1.0, 1.0)
     };
-    let speed_grip = ctx.tuning.grip_by_speed.eval(velocity[2] * KMH);
-    let cap = speed_grip
+    let cap = shared.speed
         * (step.grip_slope * material.grip_scale * step.factors.grip * grip)
         * slip_scale
         * brake_slip_scale
@@ -321,7 +356,9 @@ fn lateral_force(
     ctx: &mut ForceCtx<'_>,
     index: usize,
     step: &ModelStep,
-    speed: f32,
+    steering_response: f32,
+    speed_grip: f32,
+    average_drive_coefficient: f32,
     demand: &mut f32,
     capacity: &mut f32,
     armed: &mut u32,
@@ -333,17 +370,9 @@ fn lateral_force(
     let velocity = ctx.local_velocity.to_array();
     let axle_offset = if steers == 0 { -axle_span } else { axle_span } * 0.5;
     let lateral_speed = axle_offset * ctx.local_angular_velocity.y + velocity[0];
-    let steering_response = if STEERING_MINIMUM_SPEED > speed.abs() {
-        0.0
-    } else {
-        let top = ctx.tuning.steering_full_response_speed;
-        if speed > top { 1.0 } else { sincos_value(speed / top * PI * 0.5).0 }
-    };
     let forward_speed = velocity[2];
-    let speed_grip = ctx.tuning.grip_by_speed.eval(forward_speed * KMH);
     let vehicle_grip_scale = ctx.vehicle.grip_scale;
     let combined_grip_scale = clamp01(vehicle_grip_scale * ctx.geometry.grip_scale);
-    let average_drive_coefficient = average_drive(ctx);
     let cap = average_drive_coefficient
         * step.surface.grip
         * combined_grip_scale

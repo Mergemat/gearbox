@@ -65,12 +65,26 @@ impl Dyna {
             motion.current = motion.model.transform(t, motion.phase);
             motion.past = motion.model.transform(t - 1_000_000, motion.phase);
         }
+        let mut previous: Option<(_, BodyState)> = None;
         for row in &self.constraints {
             let motion = &self.animations[row.animation as usize];
-            let current = row.placement * motion.current;
-            let past = row.placement * motion.past;
             let body = &mut self.bodies[self.handles.slot(row.body) as usize];
-            body.state = BodyState::kinematic(current, past, constants::SAMPLE_DT);
+            let rotation = row.placement.rot.to_array().map(f32::to_bits);
+            let key = (row.animation, rotation);
+            body.state = match &previous {
+                Some((last, state)) if *last == key => state.clone().translated(
+                    row.placement.transform_point(motion.current.pos),
+                    row.placement.transform_point(motion.past.pos),
+                    constants::SAMPLE_DT,
+                ),
+                _ => {
+                    let current = row.placement * motion.current;
+                    let past = row.placement * motion.past;
+                    let state = BodyState::kinematic(current, past, constants::SAMPLE_DT);
+                    previous = Some((key, state.clone()));
+                    state
+                }
+            };
             if let Some(item) = body.item {
                 collision.set_placement(item, body.state.pose());
             }

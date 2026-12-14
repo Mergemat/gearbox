@@ -79,7 +79,17 @@ impl Default for ContactList {
 
 impl ContactList {
     pub fn new(capacity: usize) -> Self {
-        Self { records: Vec::new(), used: 0, capacity, overflow: Contact::default() }
+        Self::with_records(capacity, Vec::new())
+    }
+
+    pub(crate) fn with_records(capacity: usize, mut records: Vec<Contact>) -> Self {
+        records.clear();
+        Self { records, used: 0, capacity, overflow: Contact::default() }
+    }
+
+    pub(crate) fn recycle(mut self) -> Vec<Contact> {
+        self.records.clear();
+        self.records
     }
 
     pub fn as_slice(&self) -> &[Contact] {
@@ -228,4 +238,24 @@ pub struct LocalContact {
     pub other_point: Vec3,
     pub relative_velocity: Vec3,
     pub penetration: Vec3,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recycled_frame_keeps_storage_but_starts_with_empty_contacts() {
+        let mut list = ContactList::new(1);
+        list.take_contact().event_time = 12;
+        list.take_contact().material_b = 13;
+        let storage = list.as_slice().as_ptr();
+        list.clear();
+        assert_eq!(list.take_contact().event_time, 12);
+        let mut next = ContactList::with_records(1, list.recycle());
+        assert_eq!(next, ContactList::new(1));
+        assert_eq!(next.take_contact(), &Contact::default());
+        assert_eq!(next.as_slice().as_ptr(), storage);
+        assert_eq!(next.take_contact(), &Contact::default());
+    }
 }

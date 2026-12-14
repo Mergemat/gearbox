@@ -47,7 +47,9 @@ pub fn vehicle_contacts(ctx: &mut ForceCtx<'_>, model: &ImpactModel, list: &mut 
     list.sort(geometry);
     let initial_yaw =
         if ctx.tuning.impact_yaw_enabled != 0 { ctx.body.local_angular_velocity().y } else { 0.0 };
-    let mut out = Output::default();
+    let mut pushes = std::mem::take(&mut ctx.body.dyna.work.pushes);
+    pushes.clear();
+    let mut out = Output { pushes, triggers: Vec::new() };
     let mut contacts = std::mem::take(&mut ctx.body.dyna.work.impulses);
     let mut weights = std::mem::take(&mut ctx.body.dyna.work.weights);
     contacts.clear();

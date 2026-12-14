@@ -140,18 +140,17 @@ impl BodyState {
     pub fn kinematic(current: Iso, past: Iso, dt: f32) -> Self {
         let a = crate::Quat::from_mat3(&past.rot);
         let b = crate::Quat::from_mat3(&current.rot);
+        Self { rot: current.rot, quat: b, ang_vel: a.angular_velocity_to(b, dt), ..Default::default() }
+            .translated(current.pos, past.pos, dt)
+    }
+
+    #[inline]
+    pub(super) fn translated(mut self, current: Vec3, past: Vec3, dt: f32) -> Self {
         let inv = 1.0 / dt;
-        Self {
-            rot: current.rot,
-            pos: current.pos,
-            quat: b,
-            vel: Vec3::new(
-                inv * (current.pos.x - past.pos.x),
-                inv * (current.pos.y - past.pos.y),
-                inv * (current.pos.z - past.pos.z),
-            ),
-            ang_vel: a.angular_velocity_to(b, dt),
-        }
+        self.pos = current;
+        self.vel =
+            Vec3::new(inv * (current.x - past.x), inv * (current.y - past.y), inv * (current.z - past.z));
+        self
     }
 
     #[inline]

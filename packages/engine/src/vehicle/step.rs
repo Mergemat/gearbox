@@ -96,7 +96,7 @@ pub fn schedule(vehicle: &Vehicle, tuning: &Tuning, dyna: &Dyna, dt: f32) -> Sch
 pub fn substeps(ctx: &mut StepCtx<'_>) -> Vec<CollisionFrame> {
     let mut frames = Vec::new();
     if prepare_substeps(ctx.vehicle, ctx.dyna) {
-        for_each_substep(ctx, |frame| frames.push(frame));
+        for_each_substep(ctx, |frame, _| frames.push(frame));
     }
     frames
 }
@@ -121,16 +121,19 @@ pub(crate) fn prepare_substeps(vehicle: &mut Vehicle, dyna: &Dyna) -> bool {
     vehicle.body != u32::MAX && dyna.is_dynamic_body(BodyHandle(vehicle.body))
 }
 
-pub(crate) fn for_each_substep(ctx: &mut StepCtx<'_>, mut emit: impl FnMut(CollisionFrame)) {
+pub(crate) fn for_each_substep(
+    ctx: &mut StepCtx<'_>,
+    mut emit: impl FnMut(CollisionFrame, &mut crate::dyna::solver::SolverWork),
+) {
     let plan = schedule(ctx.vehicle, ctx.assets.tuning, ctx.dyna, ctx.dt);
     let mut remaining = plan.remaining;
     let mut now = ctx.tick as i64 * NS_PER_MS;
     for _ in 0..plan.repeats {
         remaining -= plan.substep;
-        emit(substep(ctx, now, plan.substep, remaining));
+        emit(substep(ctx, now, plan.substep, remaining), &mut ctx.dyna.work);
         now = now.wrapping_sub(plan.clock_step);
     }
-    emit(substep(ctx, now, remaining, 0.0));
+    emit(substep(ctx, now, remaining, 0.0), &mut ctx.dyna.work);
     let flags = contacts::ContactFlags(ctx.vehicle.flags);
     if flags.contains(contacts::ContactFlags::OPPOSING)
         && flags.contains(contacts::ContactFlags::SOLVED)
@@ -194,7 +197,8 @@ pub fn collision_step(ctx: &mut StepCtx<'_>, now: i64, dt: f32, clip: f32) -> Co
     let handle = BodyHandle(ctx.vehicle.body);
     assert!(!ctx.dyna.body(handle).record.has_pre_collision_callback, "body pre-collision callback");
     let run = collision_enabled(ctx.vehicle, ctx.tick);
-    let mut list = ContactList::new(contacts::CONTACT_CAPACITY);
+    let records = std::mem::take(&mut ctx.dyna.work.vehicle_records);
+    let mut list = ContactList::with_records(contacts::CONTACT_CAPACITY, records);
     let mut output = contacts::Output::default();
     if run && let Some(vehicle_item) = ctx.vehicle.item {
         let pose = ctx.dyna.state(handle).pose();
@@ -206,32 +210,31 @@ pub fn collision_step(ctx: &mut StepCtx<'_>, now: i64, dt: f32, clip: f32) -> Co
         DynaCollision { world: ctx.world, state: ctx.state, manager: ctx.manager }
             .set_placement(vehicle_item, pose);
         let item = &ctx.state.dynamic_item[vehicle_item.index()];
-        let mut pool = std::mem::take(&mut ctx.dyna.work.contact_pool);
         let manager = &ctx.state.collision_world[ctx.manager];
-        for (lists, layers) in [
+        let filters = [
             (Lists::SURFACES, crate::collision::layers::MASKS[item.layer as usize]),
             (Lists::DISCRETE, 1048576),
-        ] {
-            if lists == Lists::DISCRETE && item.entry_count != 0 && manager.discrete_items == [vehicle_item] {
-                pool.clear();
-                continue;
-            }
-            let filter = QueryFilter {
-                lists,
-                layers,
-                excluded_flags: item.flags,
-                ignored: [Some(vehicle_item.into()), None],
-                ..Default::default()
-            };
-            manager.append_contacts_for_item(
-                Geometry::new(ctx.world, ctx.state),
-                vehicle_item,
-                filter,
-                &mut pool,
-                &mut list,
-            );
+        ]
+        .map(|(lists, layers)| QueryFilter {
+            lists,
+            layers,
+            excluded_flags: item.flags,
+            ignored: [Some(vehicle_item.into()), None],
+            ..Default::default()
+        });
+        let alone = manager.discrete_items == [vehicle_item];
+        let work = &mut ctx.dyna.work;
+        manager.append_item_queries(
+            Geometry::new(ctx.world, ctx.state),
+            vehicle_item,
+            filters.into_iter().take(if alone { 1 } else { 2 }),
+            &mut work.contact_pool,
+            &mut list,
+            &mut work.query_results,
+        );
+        if alone && item.entry_count != 0 {
+            work.contact_pool.clear();
         }
-        ctx.dyna.work.contact_pool = pool;
         if scale != 1.0 {
             let inverse = 1.0 / scale;
             crate::shape::scale::shape(ctx.state, shape, inverse);
