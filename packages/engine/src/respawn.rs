@@ -20,6 +20,18 @@ struct Checkpoint {
 
 const DELAY_MS: u32 = 1000;
 
+impl Respawns {
+    fn pending(&self, now: u32) -> Option<u32> {
+        self.respawn_at.filter(|&at| now < at && at < now + DELAY_MS)
+    }
+
+    fn schedule(&mut self, at: u32) {
+        if self.respawn_at.replace(at) != Some(at) {
+            self.count += 1;
+        }
+    }
+}
+
 fn restore(vehicle: &mut Vehicle, saved: &Vehicle) {
     vehicle.copy_state(saved);
     vehicle.model_key = saved.model_key;
@@ -99,7 +111,7 @@ impl Session {
             return false;
         };
         let now = self.clock.now;
-        let pending = respawns.respawn_at.filter(|&at| now < at && at < now + DELAY_MS);
+        let pending = respawns.pending(now);
         let mut target = if standing || pending.is_some() { respawn_point } else { passed };
         let saved = respawns.saved.iter().find(|checkpoint| checkpoint.waypoint == target).cloned();
         if saved.is_none() && !self.race.rules.waypoints[target as usize].respawn {
@@ -159,8 +171,7 @@ impl Session {
         vehicle.control_flags &= !0xf;
         vehicle.frozen_until = at;
         if let Some(respawns) = self.respawns.as_mut() {
-            respawns.respawn_at = Some(at);
-            respawns.count += 1;
+            respawns.schedule(at);
         }
         true
     }
@@ -181,8 +192,7 @@ impl Session {
         vehicle.last_effect_contact = None;
         vehicle.slow_motion_gate = u32::MAX;
         if let Some(respawns) = self.respawns.as_mut() {
-            respawns.respawn_at = Some(at);
-            respawns.count += 1;
+            respawns.schedule(at);
         }
         true
     }
@@ -204,5 +214,36 @@ impl Session {
         let state = Box::new(self.vehicle.clone());
         respawns.saved.retain(|checkpoint| checkpoint.waypoint != waypoint);
         respawns.saved.push(Checkpoint { waypoint, taken_at: now, state });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switching_to_standing_during_the_delay_counts_once() {
+        let mut respawns = Respawns::default();
+        let release = 5000 + DELAY_MS;
+        respawns.schedule(release);
+        for now in [5160, release - 10] {
+            let pending = respawns.pending(now).unwrap();
+            assert_eq!(pending, release);
+            respawns.schedule(pending);
+            assert_eq!(respawns.count, 1);
+        }
+        assert_eq!(respawns.pending(release), None);
+        respawns.schedule(release + DELAY_MS);
+        assert_eq!(respawns.count, 2);
+    }
+
+    #[test]
+    fn immediate_start_respawns_have_no_pending_delay() {
+        let mut respawns = Respawns::default();
+        for now in [5000, 5160] {
+            assert_eq!(respawns.pending(now), None);
+            respawns.schedule(now);
+        }
+        assert_eq!(respawns.count, 2);
     }
 }
