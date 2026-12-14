@@ -82,7 +82,7 @@ fn a_record_with_respawns_drives_to_its_finish() {
     let record = Record::from_replay(&replay).unwrap();
     assert_eq!(record.respawns.len(), 9);
     let packs = packs();
-    let map = Map::parse(replay.map_gbx.as_deref().unwrap()).unwrap();
+    let map = replay.embedded_map().unwrap();
     assert_eq!(record.drive(&map, &packs).unwrap().finish_ms, Some(record.time_ms));
 }
 

@@ -58,6 +58,10 @@ pub struct Waypoint {
 }
 
 impl Map {
+    pub(crate) fn read_parameters_node(&mut self, r: &mut Reader) -> Result<()> {
+        node(r, CLASS_PARAMETERS, |r| parameters(r, self))
+    }
+
     pub fn parse(file: &[u8]) -> Result<Self> {
         let c = Container::parse(file)?;
         ensure!(c.class_id == CLASS_MAP, "not a map (class 0x{:08X})", c.class_id);
@@ -79,7 +83,7 @@ impl Map {
                             Ok(true)
                         })
                     })?;
-                    node(r, CLASS_PARAMETERS, |r| parameters(r, &mut map))?;
+                    map.read_parameters_node(r)?;
                     r.i32()?;
                 }
                 0x0304_3018 => {

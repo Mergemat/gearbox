@@ -50,7 +50,7 @@ fn spawns(map: &Map) -> Vec<[f32; 3]> {
 fn first_car_sample_is_at_the_spawn() {
     for path in replays(true) {
         let replay = Replay::parse(&std::fs::read(&path).unwrap()).unwrap();
-        let map = Map::parse(replay.map_gbx.as_deref().unwrap()).unwrap();
+        let map = replay.embedded_map().unwrap();
         let spawns = spawns(&map);
         assert_eq!(spawns.len(), 1, "{path:?}: expected one spawn, got {spawns:?}");
         let spawn = spawns[0];

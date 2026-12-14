@@ -80,7 +80,7 @@ fn load_map(path: &str) -> Result<Map> {
         return Map::parse(&bytes);
     }
     let replay = Replay::parse(&bytes)?;
-    Map::parse(replay.map_gbx.as_deref().context("replay has no embedded map")?)
+    replay.embedded_map()
 }
 
 fn map_summary(map: &Map) -> Result<()> {
@@ -212,7 +212,7 @@ fn replay_inputs(
     let record = gearbox_run::Record::from_replay(&replay)?;
     let map = match (map, replay.map_gbx.as_deref()) {
         (Some(map), _) => Map::parse(&std::fs::read(&map)?)?,
-        (None, Some(embedded)) => Map::parse(embedded)?,
+        (None, Some(_)) => replay.embedded_map()?,
         (None, None) => bail!("{} has no embedded map; pass the map", path.display()),
     };
     let packs = gearbox_packs::install::Game::locate(game)?.open()?;
