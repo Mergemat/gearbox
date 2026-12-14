@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use gearbox_engine::Session;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum Goal {
     Point {

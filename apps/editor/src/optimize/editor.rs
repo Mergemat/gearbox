@@ -42,7 +42,7 @@ pub struct Splice {
     pub new_tick: usize,
 }
 
-const SEARCH_SETTLE: std::time::Duration = std::time::Duration::from_millis(300);
+const SEARCH_SETTLE: std::time::Duration = std::time::Duration::from_millis(60);
 
 impl Editor {
     pub(crate) fn poll_search(&mut self) -> (bool, bool) {
@@ -361,8 +361,11 @@ impl Editor {
         }
         if !self.follow_timer {
             self.follow_timer = true;
+            let delay = self.search_stale.as_ref().map_or(SEARCH_SETTLE, |(_, at)| {
+                if self.drag.is_some() { SEARCH_SETTLE } else { SEARCH_SETTLE.saturating_sub(at.elapsed()) }
+            });
             cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(SEARCH_SETTLE).await;
+                cx.background_executor().timer(delay).await;
                 let _ = this.update(cx, |e, cx| {
                     e.follow_timer = false;
                     e.follow_search(cx);

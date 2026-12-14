@@ -176,7 +176,7 @@ impl Editor {
         let aux = Aux::spawn(o.origin.clone(), Arc::new(move || w.wake()));
         aux.send(background::Job::Gates);
         self.aux = Some(aux);
-        self.origin = Some(o.origin);
+        self.origin = Some(Arc::new(o.origin));
         if let Some(s) = &self.doc.start {
             self.sim.set_start(Some((s.tick, s.placement())));
         }

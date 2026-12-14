@@ -93,6 +93,7 @@ const EXIT_LOOK: f32 = 15.0;
 
 #[derive(Clone, Debug)]
 pub struct Line {
+    pub scored_until: usize,
     pub inputs: Timeline,
     pub score: Score,
     pub trail: Vec<[f32; 3]>,
@@ -105,6 +106,22 @@ pub struct Line {
 }
 
 impl Line {
+    // Edits after the last scored tick can still win on the press-count tie-break.
+    fn rescore(&self, mut controls: Vec<Controls>, p: &Problem) -> Judged {
+        let mut score = self.score.clone();
+        score.set_presses(presses(&controls[p.range.clone()]));
+        crate::target::pad_controls(&mut controls, p.until);
+        Judged {
+            scored_until: self.scored_until,
+            controls,
+            score,
+            trail: self.trail.clone(),
+            events: self.events,
+            end: self.end,
+            marks: self.marks.clone(),
+        }
+    }
+
     fn resume(&self, k: usize) -> Option<Resume<'_>> {
         let i = self.marks.iter().rposition(|m| m.k <= k)?;
         Some((&self.marks[..=i], &self.trail))
@@ -172,14 +189,16 @@ fn attempt(
     pool: &[Line],
     schedule: &Schedule,
     fresh: Option<&AtomicUsize>,
+    tried: Option<&[Arc<workers::TriedEdits>]>,
     rng: &mut StdRng,
     stop: &AtomicBool,
 ) -> Tried {
-    let parent = &pool[rng.random_range(0..pool.len()).min(rng.random_range(0..pool.len()))];
+    let index = rng.random_range(0..pool.len()).min(rng.random_range(0..pool.len()));
+    let parent = &pool[index];
     let choice = schedule.choose(&p.target, parent.placement.as_ref(), fresh, rng);
-    let made_by = choice.kind();
+    let mut made_by = choice.kind();
     let began = Instant::now();
-    let child = try_move(p, parent, choice, rng, stop);
+    let child = try_move(p, parent, choice, tried.map(|t| t[index].as_ref()), &mut made_by, rng, stop);
     Tried { child, made_by, secs: began.elapsed().as_secs_f64() }
 }
 
@@ -187,7 +206,7 @@ pub(crate) fn search_cell(p: &Problem, seed: u64, tries: usize, stop: &AtomicBoo
     let mut search = Search::new(p)?;
     let mut rng = StdRng::seed_from_u64(seed);
     while search.tries < tries && !stop.load(Ordering::Relaxed) {
-        let tried = attempt(p, &search.pool, &search.scheduler.schedule(None), None, &mut rng, stop);
+        let tried = attempt(p, &search.pool, &search.scheduler.schedule(None), None, None, &mut rng, stop);
         search.record(p, tried, None)?;
     }
     Ok(search.pool.swap_remove(0))
@@ -197,6 +216,7 @@ fn line(p: &Problem, j: Judged, made_by: Option<Move>, id: usize, placement: Opt
     let mut controls = j.controls;
     controls.truncate(p.start.controls.len().max(p.until));
     Line {
+        scored_until: j.scored_until,
         inputs: Timeline { controls, actions: p.start.actions.clone(), t0: p.start.t0, seed: p.start.seed },
         score: j.score,
         trail: j.trail,
@@ -213,26 +233,40 @@ fn try_move(
     p: &Problem,
     parent: &Line,
     choice: Choice,
+    tried: Option<&workers::TriedEdits>,
+    made_by: &mut Move,
     rng: &mut StdRng,
     stop: &AtomicBool,
 ) -> Result<Option<(Judged, Option<Placement>)>> {
     let mut c = parent.inputs.controls.clone();
     let range = p.range.clone();
+    const _: () = assert!(schedule::LOOKS.len() + 2 <= u8::BITS as usize);
+    let claim = |k: usize, bit| tried.is_none_or(|t| t.claim(range.len(), k - range.start, bit));
     match choice {
         Choice::Drive { from_start, look } => {
-            let k = if from_start { range.start } else { rng.random_range(range) };
-            return redrive(p, parent, c, k, look);
+            let k = if from_start { range.start } else { rng.random_range(range.clone()) };
+            if claim(k, look) {
+                return redrive(p, parent, c, k, schedule::LOOKS[look]);
+            }
+            *made_by = Move::Polish;
         }
         Choice::Beam { from_start, route } => {
             let k = if from_start { range.start } else { rng.random_range(range) };
             beam::rebuild(route, p, parent, &mut c, k, rng, stop)?;
         }
-        Choice::Polish => {
-            let k = rng.random_range(range.clone());
-            edits::polish(&mut c, range, k, rng);
-        }
+        Choice::Polish => {}
         Choice::Scribble => edits::scribble(&mut c, range, rng),
-        Choice::Clean => edits::clean(&mut c, range, |n| rng.random_range(0..n)),
+        Choice::Clean => {
+            if !edits::clean(
+                &mut c,
+                range.clone(),
+                |n| rng.random_range(0..n),
+                |k, brake| claim(k, schedule::LOOKS.len() + usize::from(brake)),
+            ) && tried.is_some()
+            {
+                *made_by = Move::Polish;
+            }
+        }
         Choice::Turn(original) => {
             let placement = edits::turn_car(original, rng);
             if placement.pose == original.pose {
@@ -242,10 +276,18 @@ fn try_move(
             return Ok(Some((judged, Some(placement))));
         }
     }
+    if *made_by == Move::Polish {
+        let k = rng.random_range(p.range.clone());
+        edits::polish(&mut c, p.range.clone(), k, rng);
+    }
     let original = &parent.inputs.controls;
     p.constraints.apply(original, &mut c, p.range.clone());
     let Some(first) = p.range.clone().find(|&k| c[k] != original[k]) else { return Ok(None) };
-    let judged = p.evaluate(c, parent.placement.as_ref(), parent.resume(first), None)?;
+    let judged = if first >= parent.scored_until {
+        parent.rescore(c, p)
+    } else {
+        p.evaluate(c, parent.placement.as_ref(), parent.resume(first), None)?
+    };
     Ok(Some((judged, parent.placement.clone())))
 }
 
@@ -267,7 +309,18 @@ fn redrive(
     let mut drive = |j: usize, body: Body, goal: usize, original: Controls| {
         if j < k { original } else { p.constraints.shape(j, driver.controls(body, goal), original) }
     };
-    let judged = p.evaluate(c, parent.placement.as_ref(), parent.resume(k), Some(&mut drive))?;
+    let judged = if let Target::Route(r) = &p.target
+        && r.exit.is_none()
+        && k >= parent.scored_until
+    {
+        let mut c = c;
+        for j in k..p.range.end {
+            c[j] = drive(j, parent.end, r.goals.len(), c[j]);
+        }
+        parent.rescore(c, p)
+    } else {
+        p.evaluate(c, parent.placement.as_ref(), parent.resume(k), Some(&mut drive))?
+    };
     if judged.controls[k..p.range.end] == parent.inputs.controls[k..p.range.end] {
         return Ok(None);
     }
@@ -320,14 +373,28 @@ mod tests {
             },
             placement: None,
         };
-        for moment in [false, true] {
-            if moment {
-                p.target = Target::Moment { aim: crate::aim::Aim::fastest(), at_ms: 2200 };
-            }
+        let mut no_exit = p.target.clone();
+        if let Target::Route(route) = &mut no_exit {
+            route.exit = None;
+        }
+        for target in
+            [p.target.clone(), no_exit, Target::Moment { aim: crate::aim::Aim::fastest(), at_ms: 2200 }]
+        {
+            p.target = target;
+            let moment = matches!(p.target, Target::Moment { .. });
             let parent = Search::new(&p).unwrap().pool.remove(0);
             if !moment {
                 assert!(parent.score.reached());
-                assert_eq!(parent.marks.last().unwrap().tracker().unwrap().times().len(), 1);
+                if matches!(&p.target, Target::Route(r) if r.exit.is_some()) {
+                    assert_eq!(parent.marks.last().unwrap().tracker().unwrap().times().len(), 1);
+                } else {
+                    assert!(parent.scored_until <= 110);
+                    let mut tail = parent.inputs.controls.clone();
+                    tail[parent.scored_until].brake = 1.0;
+                    let rescored = parent.rescore(tail.clone(), &p);
+                    assert_ne!(rescored.score, parent.score);
+                    assert_eq!(rescored.score, p.judge(tail, None, None).unwrap().score);
+                }
             }
             if moment {
                 for (threads, limit) in [(1, 1), (4, 2), (3, 17)] {
@@ -349,6 +416,7 @@ mod tests {
                 assert_eq!(&generated.controls[128..140], &p.start.controls[128..140]);
                 assert!(generated.controls[..220].iter().all(|v| v.gas == c.gas));
                 let replay = p.judge(generated.controls[..220].to_vec(), None, None).unwrap();
+                assert_eq!(generated.scored_until, replay.scored_until);
                 assert_eq!(generated.score, replay.score);
                 assert_eq!(generated.controls, replay.controls);
                 assert_eq!(generated.trail, replay.trail);

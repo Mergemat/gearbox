@@ -66,7 +66,7 @@ pub struct MoveStats {
 
 const MIN_SHARE: f64 = 0.06;
 const FADE: f64 = 0.995;
-const LOOKS: [f32; 5] = [5.0, 9.0, 15.0, 25.0, 40.0];
+pub(super) const LOOKS: [f32; 5] = [5.0, 9.0, 15.0, 25.0, 40.0];
 
 #[derive(Clone, Copy, Default)]
 struct History {
@@ -139,7 +139,7 @@ impl Scheduler {
 
 pub(super) enum Choice<'a> {
     Polish,
-    Drive { from_start: bool, look: f32 },
+    Drive { from_start: bool, look: usize },
     Beam { from_start: bool, route: &'a Route },
     Scribble,
     Clean,
@@ -171,7 +171,7 @@ impl Schedule {
     ) -> Choice<'a> {
         let m = pick(&self.share, rng.random::<f64>());
         let beam = m == Move::Fresh && self.fresh_beam > 0.0 && rng.random_bool(self.fresh_beam);
-        let look = LOOKS[rng.random_range(0..LOOKS.len())];
+        let look = rng.random_range(0..LOOKS.len());
         match (m, target) {
             (Move::Polish, _) => Choice::Polish,
             (Move::Clean, _) => Choice::Clean,
@@ -183,9 +183,9 @@ impl Schedule {
             (Move::Fresh, Target::Route(route)) if beam => Choice::Beam { from_start: true, route },
             (Move::Fresh, Target::Route(_)) => match fresh {
                 None => Choice::Drive { from_start: true, look },
-                Some(next) => match LOOKS.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    Some(&unused) => Choice::Drive { from_start: true, look: unused },
-                    None => Choice::Drive { from_start: false, look },
+                Some(next) => match next.fetch_add(1, Ordering::Relaxed) {
+                    unused if unused < LOOKS.len() => Choice::Drive { from_start: true, look: unused },
+                    _ => Choice::Drive { from_start: false, look },
                 },
             },
         }

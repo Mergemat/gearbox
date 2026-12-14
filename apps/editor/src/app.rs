@@ -269,7 +269,7 @@ pub struct Editor {
     pub sim: Sim,
     pub aux: Option<Aux>,
     pub picker: Option<Picker>,
-    pub origin: Option<Savestate>,
+    pub origin: Option<Arc<Savestate>>,
     pub search: Search,
     pub scene: Rc<RefCell<Scene>>,
     pub stats: Stats,

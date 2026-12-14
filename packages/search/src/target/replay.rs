@@ -76,18 +76,27 @@ pub(super) fn judge(
         Stop::Lost => route.lost(&t),
         _ => route.rank(&t, n, end),
     };
+    let mut scored_until = span.until;
     if let Stop::Reached(k) = stop {
         if let Some(goal) = &route.exit {
-            let exit_ms =
+            let (exit_ms, until) =
                 exit(n, route, goal, &mut inputs, k, look, &t, &mut history.marks, history.trail.len());
+            scored_until = until;
             if let Score::Route { exit_ms: e, key, eta_ms: last, .. } = &mut score {
                 (*e, *key) = (Some(exit_ms), *key - *last + exit_ms);
             }
         } else {
-            inputs.finish(n, k, t.times().len());
+            scored_until = k;
+            // Without another goal, the route driver holds full gas straight
+            // ahead. Only the tick and input constraints can change its output.
+            if inputs.drive.is_some() {
+                for j in k..inputs.end {
+                    inputs.next(j, end, route.goals.len());
+                }
+            }
         }
     }
-    Ok(history.finish(inputs, score, Events::default(), end))
+    Ok(history.finish(inputs, score, Events::default(), end, scored_until))
 }
 
 fn exit(
@@ -100,7 +109,7 @@ fn exit(
     t: &Tracker,
     marks: &mut Vec<Arc<Mark>>,
     trail: usize,
-) -> f64 {
+) -> (f64, usize) {
     let i = route.goals.len();
     let run = |n: &mut Session, next: &mut dyn FnMut(usize, Body) -> Controls| -> (f64, usize) {
         let mut previous = n.try_body().map(|b| Body::from(b).position());
@@ -138,5 +147,5 @@ fn exit(
     let (own, end) = run(n, &mut |j, body| inputs.next(j, body, i));
     inputs.finish(n, end, i);
     n.restore(&crossing.state);
-    own.min(driven)
+    (own.min(driven), end)
 }

@@ -3,8 +3,8 @@ use super::{Constraints, Line, Problem, Progress, Search, Tried, attempt};
 use crate::target::Target;
 use anyhow::{Result, anyhow};
 use rand::{SeedableRng, rngs::StdRng};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 pub const MAX_THREADS: usize = 64;
@@ -15,9 +15,40 @@ pub fn default_threads() -> usize {
 
 const REPORT: Duration = Duration::from_millis(50);
 
+// For a given parent, a re-drive at the same tick and look distance or
+// removing the same press always produces the same proposal. Workers share
+// these bits until that parent leaves the pool.
+#[derive(Default)]
+pub(super) struct TriedEdits(OnceLock<Vec<AtomicU8>>);
+
+impl TriedEdits {
+    pub fn claim(&self, len: usize, offset: usize, bit: usize) -> bool {
+        let ticks = self.0.get_or_init(|| (0..len).map(|_| AtomicU8::new(0)).collect());
+        let mask = 1 << bit;
+        ticks[offset].fetch_or(mask, Ordering::Relaxed) & mask == 0
+    }
+}
+
 struct Snapshot {
+    tried: Vec<Arc<TriedEdits>>,
     pool: Vec<Line>,
     schedule: Schedule,
+}
+
+impl Snapshot {
+    fn update(&self, pool: &[Line], schedule: Schedule) -> Self {
+        let tried = pool
+            .iter()
+            .map(|line| {
+                self.pool
+                    .iter()
+                    .position(|old| old.id == line.id)
+                    .map(|i| self.tried[i].clone())
+                    .unwrap_or_default()
+            })
+            .collect();
+        Self { pool: pool.to_vec(), tried, schedule }
+    }
 }
 
 pub fn optimize(
@@ -49,6 +80,7 @@ pub fn optimize_with_limit(
     .then_some(&looks);
     let snapshot = Mutex::new(Arc::new(Snapshot {
         pool: search.pool.clone(),
+        tried: vec![Arc::default()],
         schedule: search.scheduler.schedule(fresh),
     }));
     let stop = AtomicBool::new(false);
@@ -67,7 +99,8 @@ pub fn optimize_with_limit(
                             break;
                         }
                         let snap = snapshot.lock().unwrap().clone();
-                        let tried = attempt(p, &snap.pool, &snap.schedule, fresh, &mut rng, stop);
+                        let tried =
+                            attempt(p, &snap.pool, &snap.schedule, fresh, Some(&snap.tried), &mut rng, stop);
                         if tx.send(tried).is_err() {
                             break;
                         }
@@ -96,7 +129,8 @@ pub fn optimize_with_limit(
                     let schedule = search.scheduler.schedule(fresh);
                     let share = schedule.share;
                     if !done {
-                        let updated = Arc::new(Snapshot { pool: search.pool.clone(), schedule });
+                        let old = snapshot.lock().unwrap().clone();
+                        let updated = Arc::new(old.update(&search.pool, schedule));
                         *snapshot.lock().unwrap() = updated;
                     }
                     if due {
@@ -130,4 +164,21 @@ pub fn optimize_with_limit(
         }
         outcome
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_workers_claim_each_edit_once() {
+        let edits = TriedEdits::default();
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8).map(|_| scope.spawn(|| edits.claim(6, 3, 4))).collect();
+            assert_eq!(workers.into_iter().map(|w| w.join().unwrap()).filter(|&won| won).count(), 1);
+        });
+        assert!(edits.claim(6, 3, 5));
+        assert!(edits.claim(6, 4, 4));
+        assert!(!edits.claim(6, 3, 4));
+    }
 }

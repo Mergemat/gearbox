@@ -202,7 +202,7 @@ fn project_session_scrub_record_and_search_match_golden_typed_engine() {
     let mut search = optimize::Search::default();
     search.start(
         optimize::Request {
-            origin: origin.clone(),
+            origin: Arc::new(origin.clone()),
             inputs: inputs.clone(),
             race_ms0: trace.case.start_ms,
             spec: loaded.search,

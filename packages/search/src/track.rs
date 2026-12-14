@@ -83,6 +83,38 @@ impl Cells {
         cells
     }
 
+    fn seeds_in(&self, center: [f32; 3], half: [f32; 3], inside: impl Fn([f32; 3]) -> bool) -> Vec<u32> {
+        let lo = self.key(std::array::from_fn(|a| center[a] - half[a]));
+        let hi = self.key(std::array::from_fn(|a| center[a] + half[a]));
+        // Include a cell of margin for rounding at the boundary.
+        let [x, y, z] = [0, 1, 2].map(|a| {
+            lo[a].saturating_sub(1).max(self.lo[a])..hi[a].saturating_add(2).min(self.lo[a] + self.dims[a])
+        });
+        let mut seeds = Vec::new();
+        if x.len().saturating_mul(y.len()).saturating_mul(z.len()) > self.len() {
+            for (i, k) in self.keys.iter().enumerate() {
+                if inside(self.center(*k)) {
+                    seeds.push(i as u32);
+                }
+            }
+        } else {
+            for i in x {
+                for j in y.clone() {
+                    for k in z.clone() {
+                        let key = [i, j, k];
+                        if let Some(id) = self.get(key)
+                            && inside(self.center(key))
+                        {
+                            seeds.push(id);
+                        }
+                    }
+                }
+            }
+            seeds.sort_unstable();
+        }
+        seeds
+    }
+
     fn slot(&self, k: [i32; 3]) -> Option<usize> {
         let r = [k[0] - self.lo[0], k[1] - self.lo[1], k[2] - self.lo[2]];
         ((0..3).all(|a| (0..self.dims[a]).contains(&r[a])))
@@ -107,20 +139,71 @@ impl Cells {
     }
 }
 
+#[derive(Clone)]
 pub struct GoalField {
     cells: Arc<Cells>,
-    dist: Vec<f32>,
+    dist: Arc<Vec<f32>>,
+    seeds: Arc<[u32]>,
 }
 
 impl GoalField {
     pub fn build(cells: Arc<Cells>, center: [f32; 3], inside: impl Fn([f32; 3]) -> bool) -> Self {
+        let seeds = cells
+            .keys
+            .iter()
+            .enumerate()
+            .filter(|&(_, k)| inside(cells.center(*k)))
+            .map(|(i, _)| i as u32)
+            .collect();
+        Self::from_seeds(cells, center, seeds)
+    }
+
+    /// Only the set of zero-distance cells determines a field. When that set is
+    /// empty the exact goal center also matters for the nearest-cell fallback.
+    pub fn for_goal(cells: Arc<Cells>, goal: &crate::goal::Goal, previous: Option<&Self>) -> Self {
+        use crate::goal::Goal;
+        let center = goal.point();
+        let near = cells.cell * 0.5;
+        let seeds = match goal {
+            Goal::Point { radius, .. } => {
+                let r = *radius + near;
+                cells.seeds_in(center, [r; 3], |p| crate::body::distance(p, center) <= f64::from(r))
+            }
+            Goal::Pose { target } => {
+                let half = target.position_tolerance.map(|v| v + near);
+                cells.seeds_in(center, half, |p| (0..3).all(|a| (p[a] - center[a]).abs() <= half[a]))
+            }
+            Goal::Box { trigger } => {
+                // Enclose the rotated box with room for quaternion normalization tolerance.
+                let radius = (trigger.half.iter().sum::<f32>() + near) * 1.01;
+                cells.seeds_in(center, [radius; 3], |p| trigger.distance(p) <= f64::from(near))
+            }
+            Goal::Gate { gate, .. } => {
+                let mut half = [0.0_f32; 3];
+                for b in &gate.boxes {
+                    for a in 0..3 {
+                        half[a] = half[a].max((b.min[a] - center[a]).abs()).max((b.max[a] - center[a]).abs());
+                    }
+                }
+                cells.seeds_in(center, half.map(|h| h + near), |p| gate.distance(p) <= f64::from(near))
+            }
+        };
+        if let Some(old) = previous
+            && Arc::ptr_eq(&cells, &old.cells)
+            && !seeds.is_empty()
+            && *old.seeds == seeds
+        {
+            return old.clone();
+        }
+        Self::from_seeds(cells, center, seeds)
+    }
+
+    fn from_seeds(cells: Arc<Cells>, center: [f32; 3], seeds: Vec<u32>) -> Self {
         let mut dist = vec![f32::INFINITY; cells.len()];
         let mut bands = vec![Vec::new()];
-        for (i, k) in cells.keys.iter().enumerate() {
-            if inside(cells.center(*k)) {
-                dist[i] = 0.0;
-                bands[0].push((0.0, i as u32));
-            }
+        for &i in &seeds {
+            dist[i as usize] = 0.0;
+            bands[0].push((0.0, i));
         }
         if bands[0].is_empty() {
             let d = |k: &[i32; 3]| {
@@ -170,7 +253,7 @@ impl GoalField {
             bands[band] = Vec::new();
             band += 1;
         }
-        Self { cells, dist }
+        Self { cells, dist: Arc::new(dist), seeds: seeds.into() }
     }
 
     pub fn distance(&self, p: [f32; 3]) -> Option<f64> {
@@ -304,6 +387,64 @@ mod tests {
     }
 
     #[test]
+    fn bounded_goal_seeds_match_full_scans_and_reuse_only_identical_fields() {
+        use crate::gate::{Bounds, Gate};
+        use crate::goal::{Goal, TriggerBox};
+        use crate::pose::{Pose, PoseGoal};
+
+        let cells = Arc::new(Cells::build(platform(true).into_iter(), 2.0, 6));
+        let center = [-5.0, 1.0, 5.0];
+        let near = cells.cell / 2.0;
+        let point = |x| Goal::Point { point: [x, 1.0, 5.0], radius: 0.25 };
+        let a = GoalField::for_goal(cells.clone(), &point(-5.0), None);
+        let b = GoalField::for_goal(cells.clone(), &point(-5.01), Some(&a));
+        assert!(Arc::ptr_eq(&a.dist, &b.dist));
+        let moved = GoalField::for_goal(cells.clone(), &point(-3.0), Some(&a));
+        assert_ne!(a.dist, moved.dist);
+        let off = GoalField::for_goal(cells.clone(), &point(-500.0), Some(&a));
+        let farther = GoalField::for_goal(cells.clone(), &point(-600.0), Some(&off));
+        assert_ne!(off.dist, farther.dist);
+
+        let trigger = TriggerBox { center, half: [1.0, 2.0, 4.0], rotation: [0., 0.6, 0., 0.8] };
+        let gate = Gate {
+            waypoint: 1,
+            kind: 2,
+            boxes: vec![
+                Bounds { min: [-6., 0., 4.], max: [-4., 2., 6.] },
+                Bounds { min: [2., 0., 4.], max: [4., 2., 6.] },
+            ],
+        };
+        let target = PoseGoal {
+            pose: Pose { position: center, rotation: [1., 0., 0., 0.], velocity: [0.; 3] },
+            position_tolerance: [1., 2., 3.],
+            angle_tolerance: 0.,
+            velocity_tolerance: None,
+            position_weights: [1.; 3],
+            angle_weight: 0.,
+            velocity_weights: [0.; 3],
+        };
+        for goal in [
+            point(-5.),
+            point(-500.),
+            Goal::Box { trigger },
+            Goal::Gate { gate, ordinal: 1, also: vec![] },
+            Goal::Pose { target },
+        ] {
+            let expected = GoalField::build(cells.clone(), goal.point(), |p| match &goal {
+                Goal::Point { point, radius } => crate::body::distance(*point, p) <= f64::from(radius + near),
+                Goal::Box { trigger } => trigger.distance(p) <= f64::from(near),
+                Goal::Gate { gate, .. } => gate.distance(p) <= f64::from(near),
+                Goal::Pose { target } => {
+                    (0..3).all(|a| (p[a] - center[a]).abs() <= target.position_tolerance[a] + near)
+                }
+            });
+            let actual = GoalField::for_goal(cells.clone(), &goal, Some(&a));
+            assert_eq!(expected.seeds, actual.seeds);
+            assert_eq!(expected.dist, actual.dist);
+        }
+    }
+
+    #[test]
     fn distance_bands_match_heap_order_with_climbs_and_off_grid_goals() {
         use std::cmp::Reverse;
         use std::collections::BinaryHeap;
@@ -352,7 +493,7 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(dist, field.dist);
+            assert_eq!(dist, *field.dist);
         }
     }
 

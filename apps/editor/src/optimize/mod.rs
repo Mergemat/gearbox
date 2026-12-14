@@ -1,8 +1,10 @@
 mod aim;
 mod editor;
 pub mod panel;
+mod track;
 
 pub use editor::SearchJob;
+use track::{TRACK_CELL, TRACK_CLEARANCE};
 
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -652,7 +654,7 @@ impl Live {
 const MAX_TRIES: usize = 1500;
 
 pub struct Request {
-    pub origin: Savestate,
+    pub origin: Arc<Savestate>,
     pub inputs: InputFile,
     pub race_ms0: i32,
     pub spec: Spec,
@@ -665,81 +667,68 @@ pub struct Request {
     pub world: Option<(Arc<crate::engine::display::World>, [f32; 3], [f32; 3])>,
 }
 
-const TRACK_CELL: f32 = 3.0;
-const TRACK_CLEARANCE: i32 = 4;
-const TRACK_REACH: i32 = 8;
+#[derive(Default)]
+struct Cache {
+    track: track::Cache,
+    prefix: Mutex<Option<Prefix>>,
+}
 
-static TRACK_CACHE: Mutex<Option<(String, Arc<gearbox_search::track::TrackFields>)>> = Mutex::new(None);
+struct Prefix {
+    origin: Arc<Savestate>,
+    seed: Option<u32>,
+    controls: Vec<[u32; 3]>,
+    state: Arc<Savestate>,
+}
 
-fn track_fields(
-    world: &Arc<crate::engine::display::World>,
-    min: [f32; 3],
-    max: [f32; 3],
-    goals: &[gearbox_search::goal::Goal],
-) -> Arc<gearbox_search::track::TrackFields> {
-    use gearbox_search::goal::Goal;
-    let key = format!(
-        "{:p} {min:?} {max:?} {}",
-        Arc::as_ptr(world),
-        serde_json::to_string(goals).unwrap_or_default()
-    );
-    if let Some((k, f)) = TRACK_CACHE.lock().unwrap().as_ref()
-        && *k == key
-    {
-        return f.clone();
+impl Cache {
+    // A goal edit usually leaves every tick leading to the search window intact.
+    // Fixed placements also change the state, so replay those from the origin.
+    fn reach(
+        &self,
+        origin: &Arc<Savestate>,
+        inputs: &InputFile,
+        tick: usize,
+        race_ms0: i32,
+        placement: Option<&(usize, Placement)>,
+    ) -> Result<Arc<Savestate>> {
+        if placement.is_some() {
+            return reach(origin, inputs, tick, placement).map(Arc::new);
+        }
+        let controls = (0..tick).map(|k| inputs.at(race_ms0 + 10 * k as i32).bits());
+        if let Some(p) = self.prefix.lock().unwrap().as_ref()
+            && Arc::ptr_eq(&p.origin, origin)
+            && p.seed == inputs.seed
+            && p.controls.len() == tick
+            && controls.clone().eq(p.controls.iter().copied())
+        {
+            return Ok(p.state.clone());
+        }
+        let state = Arc::new(reach(origin, inputs, tick, None)?);
+        *self.prefix.lock().unwrap() = Some(Prefix {
+            origin: origin.clone(),
+            seed: inputs.seed,
+            controls: controls.collect(),
+            state: state.clone(),
+        });
+        Ok(state)
     }
-    let inside = |t: &[[f32; 3]; 3]| {
-        (0..3).all(|a| t.iter().any(|v| v[a] >= min[a]) && t.iter().any(|v| v[a] <= max[a]))
-    };
-    let dry = |t: &&crate::engine::display::Tri| {
-        crate::materials::family(t.surface) != crate::materials::Family::Water
-    };
-    let cells = Arc::new(gearbox_search::track::Cells::build(
-        world.tris.iter().filter(dry).map(|t| t.v).filter(inside),
-        TRACK_CELL,
-        TRACK_CLEARANCE,
-    ));
-    let near = TRACK_CELL * 0.5;
-    let fields = goals
-        .iter()
-        .map(|g| {
-            let (center, test): ([f32; 3], Box<dyn Fn([f32; 3]) -> bool>) = match g.clone() {
-                Goal::Point { point, radius } => (
-                    point,
-                    Box::new(move |p| gearbox_search::target::distance(p, point) <= f64::from(radius + near)),
-                ),
-                Goal::Box { trigger } => {
-                    (trigger.center, Box::new(move |p| trigger.distance(p) <= f64::from(near)))
-                }
-                Goal::Pose { target } => {
-                    let (c, tol) = (target.pose.position, target.position_tolerance);
-                    (c, Box::new(move |p| (0..3).all(|a| (p[a] - c[a]).abs() <= tol[a] + near)))
-                }
-                Goal::Gate { gate, .. } => {
-                    let c = gate
-                        .boxes
-                        .first()
-                        .map_or([0.0; 3], |b| std::array::from_fn(|k| (b.min[k] + b.max[k]) * 0.5));
-                    (c, Box::new(move |p| gate.distance(p) <= f64::from(near)))
-                }
-            };
-            Some(gearbox_search::track::GoalField::build(cells.clone(), center, test))
-        })
-        .collect();
-    let f = Arc::new(gearbox_search::track::TrackFields { goals: fields, reach: TRACK_REACH });
-    *TRACK_CACHE.lock().unwrap() = Some((key, f.clone()));
-    f
 }
 
 pub struct Search {
     pub live: Arc<Mutex<Live>>,
     pub cancel: Arc<AtomicBool>,
     next_id: Arc<std::sync::atomic::AtomicU64>,
+    cache: Arc<Cache>,
 }
 
 impl Default for Search {
     fn default() -> Self {
-        Self { live: Arc::default(), cancel: Arc::default(), next_id: Arc::new(1.into()) }
+        Self {
+            live: Arc::default(),
+            cancel: Arc::default(),
+            next_id: Arc::new(1.into()),
+            cache: Arc::default(),
+        }
     }
 }
 
@@ -768,11 +757,12 @@ impl Search {
             },
             ..Default::default()
         }));
+        let cache = self.cache.clone();
         let (live, cancel, ids) = (self.live.clone(), self.cancel.clone(), self.next_id.clone());
         std::thread::Builder::new()
             .name("search".into())
             .spawn(move || {
-                let r = catch_unwind(AssertUnwindSafe(|| run(&req, &live, &cancel, &ids, &wake)));
+                let r = catch_unwind(AssertUnwindSafe(|| run(&req, &live, &cancel, &ids, &wake, &cache)));
                 let mut l = live.lock().unwrap();
                 l.state = match r {
                     Ok(Ok(())) => l.finish(cancel.load(Ordering::Relaxed)),
@@ -792,6 +782,7 @@ fn run(
     cancel: &AtomicBool,
     ids: &std::sync::atomic::AtomicU64,
     wake: &Wake,
+    cache: &Cache,
 ) -> Result<()> {
     let s = &req.spec;
     if let Some((p, _)) = &req.start {
@@ -805,18 +796,30 @@ fn run(
         Some((t, p)) if s.vary_car && *t == req.origin_tick => Some((*t, p.clone())),
         _ => None,
     };
-    let origin = reach(
+    let origin = cache.reach(
         &req.origin,
         &req.inputs,
         req.origin_tick,
+        req.race_ms0,
         if car.is_some() { None } else { req.start.as_ref() },
     )?;
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let threads = if s.threads == 0 {
+        gearbox_search::optimize::default_threads()
+    } else {
+        s.threads.clamp(1, gearbox_search::optimize::MAX_THREADS)
+    };
     let mut target = req.target.clone();
     if let Target::Route(r) = &mut target
         && let Some((world, min, max)) = &req.world
     {
         let goals: Vec<_> = r.goals.iter().chain(&r.exit).cloned().collect();
-        r.fields = Some(track_fields(world, *min, *max, &goals));
+        r.fields = cache.track.fields(world, *min, *max, &goals, threads, cancel);
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
     }
     let t0 = req.inputs.t0;
     let at = |k: usize| ((req.race_ms0 + 10 * k as i32 - t0).max(0) / 10) as usize;
@@ -830,11 +833,6 @@ fn run(
             Vec::new()
         },
     };
-    let threads = if s.threads == 0 {
-        gearbox_search::optimize::default_threads()
-    } else {
-        s.threads.clamp(1, gearbox_search::optimize::MAX_THREADS)
-    };
     let until = ((req.until_ms - t0).max(0) / 10) as usize;
     ensure!(at(s.from) < until, "From must come before the goal");
     let range = at(s.from)..until;
@@ -844,7 +842,7 @@ fn run(
         start = drive_along(&origin, &start, range.clone(), points)?;
     }
     let problem = gearbox_search::optimize::Problem {
-        origin: &origin,
+        origin: origin.as_ref(),
         target,
         start,
         range,
@@ -945,6 +943,36 @@ mod tests {
             visible: true,
             when: Default::default(),
         }
+    }
+
+    #[test]
+    #[ignore = "local packs and TMX 54999"]
+    fn cached_start_depends_only_on_the_origin_seed_and_replayed_controls() {
+        let data = std::path::PathBuf::from(std::env::var_os("GBX_TEST_DATA").unwrap());
+        let n = gearbox_search::session::open(
+            &data.join("game/Packs"),
+            &data.join("tmx/kacky/54999_uberbug.Map.Gbx"),
+            None,
+        )
+        .unwrap();
+        let origin = Arc::new(n.save());
+        let mut inputs = InputFile::blank(n.race_ms());
+        inputs.controls.resize(220, gearbox_engine::Controls::default());
+        let cache = Cache::default();
+        let at = |from: &Arc<Savestate>, inputs: &InputFile| {
+            cache.reach(from, inputs, 200, n.race_ms(), None).unwrap()
+        };
+        let state = at(&origin, &inputs);
+        inputs.controls[200].gas = 1.;
+        assert!(Arc::ptr_eq(&state, &at(&origin, &inputs)));
+        inputs.controls[199].gas = 1.;
+        let changed = at(&origin, &inputs);
+        assert!(!Arc::ptr_eq(&state, &changed));
+        assert_eq!(changed.fork().applied.gas, 1.);
+        inputs.seed = Some(42);
+        let seeded = at(&origin, &inputs);
+        assert!(!Arc::ptr_eq(&changed, &seeded));
+        assert!(!Arc::ptr_eq(&seeded, &at(&Arc::new(n.save()), &inputs)));
     }
 
     #[test]

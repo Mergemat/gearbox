@@ -39,7 +39,7 @@ pub fn rotation_distance(a: [f32; 4], b: [f32; 4]) -> f64 {
     2.0 * (dot.abs() / n).clamp(0.0, 1.0).acos()
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PoseGoal {
     pub pose: Pose,
     pub position_tolerance: [f32; 3],

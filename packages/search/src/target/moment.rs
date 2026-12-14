@@ -46,7 +46,7 @@ pub(super) fn judge(
         };
         n.step(control);
         let Some(state) = n.try_body() else {
-            return Ok(history.finish(inputs, lost, moment.detector.events, Body([0.0; 22])));
+            return Ok(history.finish(inputs, lost, moment.detector.events, Body([0.0; 22]), k + 1));
         };
         let body = Body::from(state);
         if k >= span.from {
@@ -67,5 +67,5 @@ pub(super) fn judge(
         Score::Moment { held: v.held, value: v.value, tie: v.tie, presses: 0 }
     });
     inputs.finish(n, at, 0);
-    Ok(history.finish(inputs, score, moment.detector.events, end))
+    Ok(history.finish(inputs, score, moment.detector.events, end, at))
 }

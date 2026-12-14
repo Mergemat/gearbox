@@ -111,7 +111,12 @@ pub fn presses(c: &[Controls]) -> u32 {
     c.iter().map(|x| u32::from(x.brake >= 0.5) + u32::from(x.gas < 0.5)).sum()
 }
 
-pub(super) fn clean(c: &mut [Controls], range: Range<usize>, choose: impl FnOnce(usize) -> usize) {
+pub(super) fn clean(
+    c: &mut [Controls],
+    range: Range<usize>,
+    choose: impl FnOnce(usize) -> usize,
+    claim: impl FnOnce(usize, bool) -> bool,
+) -> bool {
     let on = |x: &Controls, brake: bool| if brake { x.brake >= 0.5 } else { x.gas < 0.5 };
     let mut spans = Vec::new();
     for brake in [false, true] {
@@ -129,9 +134,12 @@ pub(super) fn clean(c: &mut [Controls], range: Range<usize>, choose: impl FnOnce
         }
     }
     if spans.is_empty() {
-        return;
+        return false;
     }
     let (span, brake) = spans.swap_remove(choose(spans.len()));
+    if !claim(span.start, brake) {
+        return false;
+    }
     for x in &mut c[span] {
         if brake {
             x.brake = 0.0;
@@ -139,6 +147,7 @@ pub(super) fn clean(c: &mut [Controls], range: Range<usize>, choose: impl FnOnce
             x.gas = 1.0;
         }
     }
+    true
 }
 
 pub(super) fn scribble(c: &mut [Controls], range: Range<usize>, rng: &mut impl Rng) {
@@ -192,16 +201,21 @@ mod tests {
         assert_eq!(presses(&line), 7);
         for (choice, removed) in [(0, 5..8), (1, 20..24)] {
             let mut x = line.clone();
-            clean(&mut x, 0..30, |n| {
-                assert_eq!(n, 2);
-                choice
-            });
+            clean(
+                &mut x,
+                0..30,
+                |n| {
+                    assert_eq!(n, 2);
+                    choice
+                },
+                |_, _| true,
+            );
             let mut expected = line.clone();
             expected[removed].fill(c(1.0, 0.0));
             assert_eq!(x, expected);
         }
         let mut straight = vec![c(1.0, 0.0); 10];
-        clean(&mut straight, 0..10, |_| panic!("no press to choose"));
+        clean(&mut straight, 0..10, |_| panic!("no press to choose"), |_, _| true);
         assert_eq!(presses(&straight), 0);
     }
 }

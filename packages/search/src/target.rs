@@ -96,6 +96,8 @@ pub type Resume<'a> = (&'a [Arc<Mark>], &'a [[f32; 3]]);
 
 #[derive(Clone, Debug)]
 pub struct Judged {
+    /// Exclusive end of the inputs needed for this result, including any exit run.
+    pub scored_until: usize,
     pub score: Score,
     pub controls: Vec<Controls>,
     pub trail: Vec<[f32; 3]>,
@@ -128,8 +130,16 @@ impl History {
         }
     }
 
-    fn finish(self, inputs: Inputs, score: Score, events: Events, end: Body) -> Judged {
-        Judged { score, controls: inputs.controls, trail: self.trail, events, end, marks: self.marks }
+    fn finish(self, inputs: Inputs, score: Score, events: Events, end: Body, scored_until: usize) -> Judged {
+        Judged {
+            scored_until,
+            score,
+            controls: inputs.controls,
+            trail: self.trail,
+            events,
+            end,
+            marks: self.marks,
+        }
     }
 }
 
@@ -206,11 +216,15 @@ pub(crate) fn judge_ready<'a>(
             replay::judge(n, inputs, route, span, k0, look, history)?
         }
     };
-    if j.controls.len() < span.until + EXIT_TICKS {
-        let last = j.controls.last().copied().unwrap_or_default();
-        j.controls.resize(span.until + EXIT_TICKS, last);
-    }
+    pad_controls(&mut j.controls, span.until);
     Ok(j)
+}
+
+pub(crate) fn pad_controls(controls: &mut Vec<Controls>, until: usize) {
+    if controls.len() < until + EXIT_TICKS {
+        let last = controls.last().copied().unwrap_or_default();
+        controls.resize(until + EXIT_TICKS, last);
+    }
 }
 
 #[cfg(test)]
