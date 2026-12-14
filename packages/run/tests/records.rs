@@ -88,6 +88,36 @@ fn a_record_with_respawns_drives_to_its_finish() {
 
 #[test]
 #[ignore = "requires GBX_TEST_DATA and local game packs"]
+fn switching_to_standing_during_a_checkpoint_respawn_preserves_the_release() {
+    let bytes = std::fs::read(data().join("runs/river/record.Replay.Gbx")).unwrap();
+    let replay = Replay::parse(&bytes).unwrap();
+    let record = Record::from_replay(&replay).unwrap();
+    let mut session = record.open(&replay.embedded_map().unwrap(), &packs()).unwrap();
+    session.track_respawns();
+    for tick in 0..record.run.controls.len() {
+        assert!(record.step(&mut session, tick));
+        if !session.crossing_waypoints().is_empty() {
+            break;
+        }
+    }
+    assert!(session.respawn(false));
+    let release = session.vehicle().frozen_until;
+    assert!(release > session.clock.now);
+    for standing in [true, false] {
+        session.step(Controls::default());
+        assert!(session.respawn(standing));
+        assert_eq!(session.vehicle().frozen_until, release);
+        assert_eq!(session.respawn_count(), 1);
+    }
+    while session.clock.now < release {
+        session.step(Controls::default());
+    }
+    assert!(session.respawn(false));
+    assert_eq!(session.respawn_count(), 2);
+}
+
+#[test]
+#[ignore = "requires GBX_TEST_DATA and local game packs"]
 fn a_respawn_at_the_start_rearms_the_last_start_adjustment() {
     let dir = bench("297170");
     let packs = packs();
@@ -104,6 +134,7 @@ fn a_respawn_at_the_start_rearms_the_last_start_adjustment() {
     assert!(before > 0);
     session.track_respawns();
     assert!(session.respawn(false));
+    assert_eq!(session.respawn_count(), 1);
     assert_eq!(session.race.players[0].controller.as_ref().unwrap().start_adjustments, before - 1);
     assert_eq!(session.vehicle().frozen_until, session.clock.now);
 }
