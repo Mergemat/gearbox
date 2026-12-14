@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use gearbox_engine::{Controls, Session, race::replay::InputState};
+use gearbox_engine::{Controls, Session, race::replay::InputState, session::Clock};
 use gearbox_gbx::inputs::{DecodedInputs, EventKind};
 use gearbox_gbx::{Ghost, Map, Replay};
 use gearbox_packs::packs::PackSet;
@@ -87,7 +87,8 @@ impl Record {
         let time_ms = ghost.race_time_ms.context("the ghost didn't finish")?;
         let inputs = ghost.inputs.first().context("the ghost has no inputs")?.decode()?;
         ensure!(!inputs.ticks.is_empty(), "the ghost has no input ticks");
-        let t0 = if inputs.start_offset_ms >= 0 { COUNTDOWN_MS } else { inputs.start_offset_ms };
+        let start = if inputs.start_offset_ms >= 0 { COUNTDOWN_MS } else { inputs.start_offset_ms };
+        let t0 = Clock::new(start).map_err(anyhow::Error::msg)?.race_ms;
         let offset = i64::from(inputs.start_offset_ms);
         ensure!(
             offset + 10 * inputs.ticks.len() as i64 <= i64::from(i32::MAX),
@@ -301,6 +302,30 @@ mod tests {
             build: Some(build.into()),
             playback: Playback::Controls,
         }
+    }
+
+    #[test]
+    fn short_countdown_aligns_controls_and_respawns_with_the_session_clock() {
+        let ghost = Ghost {
+            race_time_ms: Some(20),
+            inputs: vec![gearbox_gbx::inputs::PlayerInputs {
+                version: 12,
+                start_offset_ms: Some(-10),
+                ticks: 3,
+                data: vec![8, 0, 0, 0, 16, 64, 8, 0, 0, 0, 242, 1],
+            }],
+            ..Default::default()
+        };
+        let record = Record::from_ghost(&ghost).unwrap();
+        assert_eq!(record.run.t0, -20);
+        assert_eq!(record.run.end_ms(), 20);
+        assert_eq!(record.run.at(-20), Controls::default());
+        assert_eq!(record.run.at(-10).gas, 1.0);
+        assert_eq!(record.run.actions, [0, 0, 0x20, 0]);
+        assert_eq!(record.respawns, [Respawn { tick: 2, standing: false }]);
+        let Playback::Ghost { states, .. } = record.playback else { panic!() };
+        assert_eq!(states[0], InputState::default());
+        assert_eq!(states[1].axes[1], 1.0);
     }
 
     #[test]
