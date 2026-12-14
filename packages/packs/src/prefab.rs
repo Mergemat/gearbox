@@ -58,6 +58,14 @@ pub struct Prefab {
     pub ents: Vec<Ent>,
 }
 
+// Without a chunk header, only a known model archive can establish an out-of-order node.
+pub(crate) fn is_model_header(class: u32, version: u32) -> bool {
+    matches!(
+        (class, version),
+        (0x09144000, 13) | (0x09145000, 9..=11) | (0x09159000, 0..=3) | (0x09179000, 0..=2)
+    )
+}
+
 pub struct Ctx<'a> {
     pub buf: &'a [u8],
     pub layout: &'a Layout,

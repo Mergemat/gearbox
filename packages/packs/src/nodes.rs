@@ -53,7 +53,7 @@ struct InlineNode {
     index: u32,
     class_id: u32,
     chunked: bool,
-    versioned: bool,
+    model: bool,
 }
 
 fn inline_node(buf: &[u8], head: &GbxHead, p: usize) -> Option<InlineNode> {
@@ -67,7 +67,7 @@ fn inline_node(buf: &[u8], head: &GbxHead, p: usize) -> Option<InlineNode> {
         index,
         class_id,
         chunked: start.is_some_and(|chunk| is_class(chunk & !0xfff)),
-        versioned: start.is_some_and(|version| version <= 0xff),
+        model: start.is_some_and(|version| crate::prefab::is_model_header(class_id, version)),
     })
 }
 
@@ -119,7 +119,7 @@ fn scan(buf: &[u8], head: &GbxHead) -> Result<Vec<NodeSpan>> {
             p += 4;
             continue;
         }
-        let out_of_order = |n: &InlineNode| (n.chunked || n.versioned) && !seen.contains(&n.index);
+        let out_of_order = |n: &InlineNode| (n.chunked || n.model) && !seen.contains(&n.index);
         let overlapped = || {
             (p + 1..p + 4)
                 .any(|q| inline_node(buf, head, q).is_some_and(|n| n.index == next || out_of_order(&n)))
@@ -202,20 +202,34 @@ mod tests {
     }
 
     #[test]
-    fn unversioned_data_does_not_replace_a_later_node() {
+    fn versioned_model_can_precede_its_lower_index_child() {
         use gearbox_gbx::reader::FACADE;
 
         let mut buf = b"GBX\x06\0BUUR".to_vec();
-        let words = [
-            0x090bb000, 0, 3, 0, // Header
-            0x090bb000, 2, 0x0a040000, 0x00302060, // Data resembling node 2
-            1, 0x0901e000, 0x09006001, FACADE, 2, 0x09079000, 0x09079001, FACADE, FACADE,
-        ];
+        let words =
+            [0x090bb000, 0, 3, 0, 0x090bb000, 2, 0x09159000, 3, 1, 0x090bb000, 0x090bb000, FACADE, FACADE];
         buf.extend(words.into_iter().flat_map(u32::to_le_bytes));
         let nodes = layout(&buf).unwrap().nodes;
-        let found: Vec<_> = nodes.iter().map(|n| (n.index, n.class_id)).collect();
-        assert_eq!(found, [(0, 0x090bb000), (1, 0x0901e000), (2, 0x09079000)]);
-        assert_eq!(nodes[0].end, Some(buf.len()));
+        assert_eq!(nodes.iter().map(|n| n.index).collect::<Vec<_>>(), [0, 2, 1]);
+    }
+
+    #[test]
+    fn unrelated_data_does_not_replace_a_later_node() {
+        use gearbox_gbx::reader::FACADE;
+
+        for word in [0, 1, 0x00302060] {
+            let mut buf = b"GBX\x06\0BUUR".to_vec();
+            let words = [
+                0x090bb000, 0, 3, 0, // Header
+                0x090bb000, 2, 0x0a040000, word, // Data resembling node 2
+                1, 0x0901e000, 0x09006001, FACADE, 2, 0x09079000, 0x09079001, FACADE, FACADE,
+            ];
+            buf.extend(words.into_iter().flat_map(u32::to_le_bytes));
+            let nodes = layout(&buf).unwrap().nodes;
+            let found: Vec<_> = nodes.iter().map(|n| (n.index, n.class_id)).collect();
+            assert_eq!(found, [(0, 0x090bb000), (1, 0x0901e000), (2, 0x09079000)]);
+            assert_eq!(nodes[0].end, Some(buf.len()));
+        }
     }
 
     #[test]
