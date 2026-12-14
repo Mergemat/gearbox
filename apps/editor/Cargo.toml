@@ -28,7 +28,7 @@ smallvec = "1"
 raw-window-handle = "0.6"
 gpui = { version = "=0.3.9", package = "gpui-pre" }
 gpui_platform = { version = "=0.3.9", package = "gpui-pre-platform", features = ["font-kit"] }
-wgpu = { version = "30", default-features = false, features = ["metal", "wgsl"] }
+wgpu = { version = "31", default-features = false, features = ["metal", "wgsl"] }
 gearbox-engine = { path = "../../packages/engine" }
 gearbox-world = { path = "../../packages/world" }
 gearbox-run = { path = "../../packages/run" }

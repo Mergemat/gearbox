@@ -107,8 +107,10 @@ fn slot(device: &wgpu::Device, [w, h]: [u32; 2]) -> Result<Slot> {
                     format,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 },
                 wgpu::TextureUses::UNINITIALIZED,
+                false, // The IOSurface has not been rendered into yet.
             )
         };
         Ok(t.create_view(&Default::default()))
