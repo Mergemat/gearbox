@@ -492,8 +492,9 @@ fn apply(geometry: &mut [Geometry], selected: &[(usize, usize)], modifier: &Defo
     }
     for (face, _) in &mut faces {
         for v in face {
-            // The final weld can move a vertex that already took an edge end.
-            *v = remap[remap[*v as usize]] as u32;
+            // Only runtime collision has an edge-end weld before the final weld.
+            let first = remap[*v as usize];
+            *v = if modifier.mode == ReadMode::Collision { remap[first] } else { first } as u32;
         }
     }
     let internal = tiled_caps(&positions, &faces, &face_groups, groups, &paired);
@@ -913,6 +914,23 @@ mod tests {
             transform,
             guides: vec![guide],
         }
+    }
+
+    #[test]
+    fn compiler_keeps_one_remap_for_vertices_shared_between_groups() {
+        let mut g = strip(0.);
+        g.positions.push([0., 2e-6, 0.]);
+        g.group_parents.push(u32::MAX);
+        // The groups encounter the same seam in opposite orders.
+        for (first, group) in [(4, 0), (4, 1), (0, 1)] {
+            g.faces.push((vec![first, 1, 2, 3], 7));
+            g.face_groups.push(group);
+            g.face_uvs.push(g.face_uvs[0].clone());
+            g.normals.push(g.normals[0]);
+            g.ages.push((0, g.ages.len() as u32));
+        }
+        apply(std::slice::from_mut(&mut g), &[(0, 0), (0, 1)], &straight(0., 1.)).unwrap();
+        assert_eq!(g.faces.iter().map(|f| f.0[0]).collect::<Vec<_>>(), [4, 0, 0, 4]);
     }
 
     #[test]
