@@ -3,10 +3,15 @@
 [![Release](https://img.shields.io/github/v/release/Mergemat/gearbox?include_prereleases)](https://github.com/Mergemat/gearbox/releases)
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
 
-Gearbox simulates a Trackmania 2020 race tick by tick, with the same results
-as the game, from a map file and your own game install. On top of that it
-searches for faster inputs and gives you an editor to build, inspect and
-compare runs.
+# Gearbox — Trackmania 2020 Physics Engine
+
+Gearbox is an open-source Trackmania 2020 physics engine and standalone
+simulator written in Rust. It runs deterministic TM2020 races at 100 Hz
+using a map file and the packs from your game installation, without
+launching the game.
+
+Use Gearbox to analyze replays, search for faster inputs and compare
+tool-assisted speedruns (TAS) in the editor.
 
 - **Engine.** Car, collision, water and race rules at 100 ticks per second,
   deterministic, with savestates and forks.
