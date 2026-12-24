@@ -460,6 +460,7 @@ pub(crate) fn node(r: &mut Reader) -> Result<()> {
                 ensure!(version <= 1, "sound key version {version}");
                 keys(r, if version >= 1 { 6 } else { 3 })?;
             }
+            (0x030B_1000, 0x030B_1000) => node(r)?,
             (0x030C_0000, 0x030C_0000) => {
                 let version = r.u32()?;
                 floats(r, 2)?;
@@ -594,4 +595,25 @@ fn floats(r: &mut Reader, count: usize) -> Result<()> {
         r.f32()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reader::{FACADE, SKIP};
+
+    #[test]
+    fn input_icon_blocks_hold_an_effect_node_and_skippable_settings() {
+        let mut words = vec![1, 0x030B_1000, 0x030B_1000, 2, 0x0701_0000, 0x0701_0005, 2];
+        words.extend([0; 24]);
+        words.extend([0, 0, 0, 1, FACADE]);
+        words.extend([0x030B_1002, SKIP, 9, 5]);
+        let mut bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        bytes.extend(b"Brake");
+        let settings = [0x030B_1003, SKIP, 12, 2, 1, 1, FACADE];
+        bytes.extend(settings.into_iter().flat_map(u32::to_le_bytes));
+        let mut r = Reader::new(&bytes);
+        node(&mut r).unwrap();
+        assert_eq!(r.remaining(), 0);
+    }
 }
