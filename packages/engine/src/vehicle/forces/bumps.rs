@@ -152,6 +152,8 @@ pub(crate) fn pipe_side_contact(ctx: &ForceCtx<'_>, index: usize, point: Vec3) -
     Some(Vec3::new(normal_x, normal_y, normal_z))
 }
 
-const BUMP: &[u8; 16384] = include_bytes!("bump.bin");
+/// Read-only surface height samples, indexed by row (world Z) then column
+/// (world X). Sensor clients use the same material-dependent periods.
+pub const BUMP: &[u8; 16384] = include_bytes!("bump.bin");
 const TILT_SIN: f32 = 0.99970144;
 const TILT_COS: f32 = -0.024432242;
