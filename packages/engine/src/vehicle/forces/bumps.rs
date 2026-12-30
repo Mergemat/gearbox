@@ -10,6 +10,28 @@ const TEXTURE_SIDE: f32 = 128.0;
 const TEXTURE_AMPLITUDE: f32 = 255.0;
 const NS_PER_MS: i64 = 1_000_000;
 
+/// Read one static surface sample at a wheel anchor, without applying a force.
+/// The caller checks whether bumps are enabled for the current material.
+pub fn bump_height(
+    position: Vec3,
+    orientation: crate::Mat3,
+    anchor: Vec3,
+    material: &crate::vehicle::model::SurfaceMaterial,
+) -> u8 {
+    let rotation = orientation.to_array();
+    let world_z = ((anchor.x * rotation[6] + anchor.y * rotation[7]) + anchor.z * rotation[8]) + position.z;
+    let row = (crate::numeric::fmod(world_z as f64, material.bump_period_z as f64) as f32).abs()
+        / material.bump_period_z
+        * TEXTURE_SIDE;
+    let row = (cvtt64(row) as u32) << 7;
+    let world_x = ((anchor.y * rotation[1] + anchor.x * rotation[0]) + anchor.z * rotation[2]) + position.x;
+    let column = (crate::numeric::fmod(world_x as f64, material.bump_period_x as f64) as f32).abs()
+        / material.bump_period_x
+        * TEXTURE_SIDE;
+    let texture_index = row.wrapping_add(cvtt64(column) as u32);
+    BUMP[texture_index as usize]
+}
+
 pub fn surface_bumps(ctx: &mut ForceCtx<'_>) {
     let speed = ctx.body.local_velocity().z;
     for index in 0..ctx.geometry.wheels.len() {
@@ -22,21 +44,8 @@ pub fn surface_bumps(ctx: &mut ForceCtx<'_>) {
             return;
         }
         let state = ctx.body.state();
-        let rotation = state.rot.to_array();
         let anchor = ctx.geometry.wheels[index].anchor;
-        let world_z =
-            ((anchor.x * rotation[6] + anchor.y * rotation[7]) + anchor.z * rotation[8]) + state.pos.z;
-        let row = (crate::numeric::fmod(world_z as f64, material.bump_period_z as f64) as f32).abs()
-            / material.bump_period_z
-            * TEXTURE_SIDE;
-        let row = (cvtt64(row) as u32) << 7;
-        let world_x =
-            ((anchor.y * rotation[1] + anchor.x * rotation[0]) + anchor.z * rotation[2]) + state.pos.x;
-        let column = (crate::numeric::fmod(world_x as f64, material.bump_period_x as f64) as f32).abs()
-            / material.bump_period_x
-            * TEXTURE_SIDE;
-        let texture_index = row.wrapping_add(cvtt64(column) as u32);
-        let bump = BUMP[texture_index as usize];
+        let bump = bump_height(state.pos, state.rot, anchor, material);
         if bump == 0 {
             continue;
         }
