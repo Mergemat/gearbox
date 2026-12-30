@@ -179,6 +179,29 @@ impl Session {
         });
     }
 
+    /// Initialize motion on a detached start for physics training. The placement
+    /// uses the usual wheel, compound collider and suspension reset. Both
+    /// velocities are in world axes. No race command or clock tick is consumed.
+    pub fn place_for_training(
+        &mut self,
+        pose: crate::Iso,
+        velocity: crate::Vec3,
+        spin: crate::Vec3,
+    ) -> Result<(), &'static str> {
+        if self.race_ms() != 0 || self.try_body().is_none() {
+            return Err("training placement needs an active car at race time zero");
+        }
+        let reset = crate::vehicle::spawn::Reset::FULL;
+        self.respawn_at_pose(self.clock.now, pose, reset);
+        let handle = crate::dyna::BodyHandle(self.vehicle.body);
+        let body = self.dyna.body_mut(handle);
+        body.state.vel = velocity;
+        body.state.ang_vel = spin;
+        self.vehicle.vel = velocity;
+        self.vehicle.ang_vel = spin;
+        Ok(())
+    }
+
     pub(crate) fn respawn_at_pose(
         &mut self,
         now: u32,
