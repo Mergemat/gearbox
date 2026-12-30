@@ -132,7 +132,7 @@ impl Session {
     }
 
     pub fn step_applied(&mut self, controls: Controls) {
-        self.advance(controls, controls.into());
+        self.step_applied_with_input(controls, controls.into());
     }
 
     /// Advance exactly like `step_applied`, with read-only samples before
@@ -169,10 +169,13 @@ impl Session {
                 controls.steer = controls.steer.clamp(-*limit, *limit);
             }
         }
-        self.advance(controls, input);
+        self.step_applied_with_input(controls, input);
     }
 
-    fn advance(&mut self, controls: Controls, input: InputState) {
+    /// Step with post-action-key controls and the corresponding input history.
+    /// Replay buttons can change the timing of seeded start adjustments even
+    /// when the three applied axes stay constant.
+    pub fn step_applied_with_input(&mut self, controls: Controls, input: InputState) {
         self.advance_observed(controls, input, |_, _, _| {});
     }
 
