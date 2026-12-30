@@ -11,13 +11,20 @@ use crate::{
 pub const DT: f32 = 0.010000001;
 
 impl Session {
-    pub(crate) fn tick(&mut self, now: u32, controls: Controls, seed: Option<u32>, input: InputState) {
+    pub(crate) fn tick(
+        &mut self,
+        now: u32,
+        controls: Controls,
+        seed: Option<u32>,
+        input: InputState,
+        observe: impl FnMut(&step::StepCtx<'_>, f32, step::ForcePhase),
+    ) {
         self.replay_inputs(input, seed);
         let scene = self.scene_update(now);
         self.arena_begin(now);
         self.apply_controls(now, controls);
         self.before_dyna(now);
-        let triggers = self.physics(now);
+        let triggers = self.physics(now, observe);
         self.after_dyna();
         self.post(now);
         let crossed = self.respawns.is_some().then(|| self.crossing_waypoints().len());
@@ -93,7 +100,11 @@ impl Session {
         }
     }
 
-    fn physics(&mut self, now: u32) -> Vec<TriggerContact> {
+    fn physics(
+        &mut self,
+        now: u32,
+        observe: impl FnMut(&step::StepCtx<'_>, f32, step::ForcePhase),
+    ) -> Vec<TriggerContact> {
         self.continuous();
         let active = step::prepare_substeps(&mut self.vehicle, &self.dyna);
         if !active || !step::collision_enabled(&self.vehicle, now) || !self.reuse_vehicle_entries() {
@@ -105,7 +116,7 @@ impl Session {
             let contacts = self.config.ghosts.contacts(self.clock.race_ms as f32 * 0.001);
             let mut context = self.step_context(now);
             context.ghost_contacts = &contacts;
-            step::for_each_substep(&mut context, |mut frame, work| {
+            step::for_each_substep(&mut context, observe, |mut frame, work| {
                 last_sample = Some(frame.time_ns);
                 triggers.append(&mut frame.output.triggers);
                 work.vehicle_records = frame.contacts.recycle();

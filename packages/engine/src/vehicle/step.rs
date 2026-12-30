@@ -63,6 +63,14 @@ pub struct Schedule {
     pub repeats: u32,
 }
 
+/// Read-only observation points inside a physics substep. Contacts are
+/// resolved after integration, before the next substep starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForcePhase {
+    BeforeForces,
+    Integrated,
+}
+
 pub fn schedule(vehicle: &Vehicle, tuning: &Tuning, dyna: &Dyna, dt: f32) -> Schedule {
     let body = dyna.body(BodyHandle(vehicle.body));
     let length = |value: Vec3| {
@@ -96,7 +104,7 @@ pub fn schedule(vehicle: &Vehicle, tuning: &Tuning, dyna: &Dyna, dt: f32) -> Sch
 pub fn substeps(ctx: &mut StepCtx<'_>) -> Vec<CollisionFrame> {
     let mut frames = Vec::new();
     if prepare_substeps(ctx.vehicle, ctx.dyna) {
-        for_each_substep(ctx, |frame, _| frames.push(frame));
+        for_each_substep(ctx, |_, _, _| {}, |frame, _| frames.push(frame));
     }
     frames
 }
@@ -123,6 +131,7 @@ pub(crate) fn prepare_substeps(vehicle: &mut Vehicle, dyna: &Dyna) -> bool {
 
 pub(crate) fn for_each_substep(
     ctx: &mut StepCtx<'_>,
+    mut observe: impl FnMut(&StepCtx<'_>, f32, ForcePhase),
     mut emit: impl FnMut(CollisionFrame, &mut crate::dyna::solver::SolverWork),
 ) {
     let plan = schedule(ctx.vehicle, ctx.assets.tuning, ctx.dyna, ctx.dt);
@@ -130,10 +139,10 @@ pub(crate) fn for_each_substep(
     let mut now = ctx.tick as i64 * NS_PER_MS;
     for _ in 0..plan.repeats {
         remaining -= plan.substep;
-        emit(substep(ctx, now, plan.substep, remaining), &mut ctx.dyna.work);
+        emit(substep(ctx, now, plan.substep, remaining, &mut observe), &mut ctx.dyna.work);
         now = now.wrapping_sub(plan.clock_step);
     }
-    emit(substep(ctx, now, remaining, 0.0), &mut ctx.dyna.work);
+    emit(substep(ctx, now, remaining, 0.0, &mut observe), &mut ctx.dyna.work);
     let flags = contacts::ContactFlags(ctx.vehicle.flags);
     if flags.contains(contacts::ContactFlags::OPPOSING)
         && flags.contains(contacts::ContactFlags::SOLVED)
@@ -155,7 +164,13 @@ fn lock_vehicle(ctx: &mut StepCtx<'_>) {
     }
 }
 
-fn substep(ctx: &mut StepCtx<'_>, now: i64, dt: f32, remaining: f32) -> CollisionFrame {
+fn substep(
+    ctx: &mut StepCtx<'_>,
+    now: i64,
+    dt: f32,
+    remaining: f32,
+    observe: &mut impl FnMut(&StepCtx<'_>, f32, ForcePhase),
+) -> CollisionFrame {
     let handle = BodyHandle(ctx.vehicle.body);
     if super::ghost::response(
         ctx.assets.geometry.contact_box,
@@ -172,10 +187,12 @@ fn substep(ctx: &mut StepCtx<'_>, now: i64, dt: f32, remaining: f32) -> Collisio
     ctx.dyna.clear_acc(handle);
     let scale = ctx.dyna.body(handle).record.coefficient * ctx.assets.geometry.mass;
     ctx.dyna.add_force(handle, scale * ctx.dyna.gravity);
+    observe(ctx, dt, ForcePhase::BeforeForces);
     if ctx.dyna.body(handle).forces == crate::dyna::ForceModels::Vehicle {
         with_forces(ctx, now, dt, |force, _| forces::compute_forces(force));
     }
     integrate::integrate_body(ctx.vehicle, ctx.assets.geometry, ctx.dyna, dt);
+    observe(ctx, dt, ForcePhase::Integrated);
     let frame = collision_step(ctx, now, dt, COLLISION_CLIP);
     let forward = ctx.dyna.local_velocity(handle).z;
     let mut events = Vec::new();

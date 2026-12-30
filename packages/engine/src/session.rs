@@ -135,6 +135,16 @@ impl Session {
         self.advance(controls, controls.into());
     }
 
+    /// Advance exactly like `step_applied`, with read-only samples before
+    /// forces and after integration at each substep. Duration is in seconds.
+    pub fn step_applied_observed(
+        &mut self,
+        controls: Controls,
+        observe: impl FnMut(&crate::vehicle::step::StepCtx<'_>, f32, crate::vehicle::step::ForcePhase),
+    ) {
+        self.advance_observed(controls, controls.into(), observe);
+    }
+
     pub fn step_with_input(&mut self, mut controls: Controls, input: InputState) {
         let previous = self.input;
         let tuning = &self.config.model(self.vehicle.model_choice).assets.tuning;
@@ -163,9 +173,18 @@ impl Session {
     }
 
     fn advance(&mut self, controls: Controls, input: InputState) {
+        self.advance_observed(controls, input, |_, _, _| {});
+    }
+
+    fn advance_observed(
+        &mut self,
+        controls: Controls,
+        input: InputState,
+        observe: impl FnMut(&crate::vehicle::step::StepCtx<'_>, f32, crate::vehicle::step::ForcePhase),
+    ) {
         self.input = input;
         self.applied = controls;
-        self.tick(self.clock.now, controls, self.seed, input);
+        self.tick(self.clock.now, controls, self.seed, input, observe);
         self.clock.now += 10;
         self.clock.race_ms += 10;
     }
