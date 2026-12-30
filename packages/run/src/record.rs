@@ -167,12 +167,14 @@ impl Record {
     }
 
     fn open_target(&self, map: &Map, packs: &PackSet, target: PlaybackTarget) -> Result<Session> {
+        self.open_prepared(&gearbox_world::Prepared::new_for_target(map, packs, target)?)
+    }
+
+    /// Replay many independent records on the same prepared course. Each
+    /// session still gets its own countdown, seed, start and clone settings.
+    pub fn open_prepared(&self, prepared: &gearbox_world::Prepared<'_>) -> Result<Session> {
         let options = OpenOptions { t0: self.run.t0, seed: self.run.seed, car: None };
-        gearbox_world::Prepared::new_for_target(map, packs, target)?.open_record(
-            options,
-            self.start_landmark,
-            self.uses_author_clones(),
-        )
+        prepared.open_record(options, self.start_landmark, self.uses_author_clones())
     }
 
     pub fn drive(&self, map: &Map, packs: &PackSet) -> Result<Driven> {
