@@ -388,15 +388,15 @@ pub fn surface_class(material: u8) -> usize {
     }
 }
 
-pub fn observe(session: &Session, course: &Course, ground: &Ground, out: &mut [f32]) {
-    let dots = dots(out.len());
-    assert!(
-        matches!(out.len(), LEN | LEN_V9 | LEN_V10 | LEN_V11 | LEN_V13) || dots.is_some(),
-        "observation length"
-    );
+/// The physical prefix of an observation, without reading the course or casting rays.
+/// Used to measure simulated responses at the native physics rate.
+pub fn vehicle_state(session: &Session, out: &mut [f32]) {
+    assert_eq!(out.len(), TARGETS_START);
     out.fill(0.0);
-    let (out, extra) = out.split_at_mut(LEN);
-    let car = Car::read(session);
+    write_vehicle(session, &Car::read(session), out);
+}
+
+fn write_vehicle(session: &Session, car: &Car, out: &mut [f32]) {
     let vehicle = session.vehicle();
     let tuning = &session.config.model(vehicle.model_choice).assets.tuning;
     let velocity = car.to_car(car.velocity);
@@ -441,6 +441,19 @@ pub fn observe(session: &Session, course: &Course, ground: &Ground, out: &mut [f
         (1.0 - vehicle.level_power_scale).clamp(0.0, 1.0),
     ]);
     dynamics::read(session, &mut out[DYNAMICS_START..TARGETS_START]);
+}
+
+pub fn observe(session: &Session, course: &Course, ground: &Ground, out: &mut [f32]) {
+    let dots = dots(out.len());
+    assert!(
+        matches!(out.len(), LEN | LEN_V9 | LEN_V10 | LEN_V11 | LEN_V13) || dots.is_some(),
+        "observation length"
+    );
+    out.fill(0.0);
+    let (out, extra) = out.split_at_mut(LEN);
+    let car = Car::read(session);
+    let vehicle = session.vehicle();
+    write_vehicle(session, &car, &mut out[..TARGETS_START]);
     out[TARGETS_START..GROUND_START].copy_from_slice(&course.features(&car, &session.race));
     let forward = car.rotation * Vec3::new(0.0, 0.0, 1.0);
     ground.ahead(car.position, [forward.x, forward.z], &mut out[GROUND_START..RAYS_START]);
