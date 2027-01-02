@@ -1,0 +1,94 @@
+namespace search.drive
+
+const STEER_GAIN: f32 = 2.0
+
+fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn steer_toward(body: search.Body, aim: [f32; 3]) -> engine.session.Controls {
+    let p = body.position()
+    let r = body.rotation()
+    let heading = std.f32.atan2(r[2], r[8])
+    let err = std.f32.atan2(aim[0] - p[0], aim[2] - p[2]) - heading
+    while err > std.f32.PI {
+        err = err - std.f32.TAU
+    }
+    while err < -std.f32.PI {
+        err = err + std.f32.TAU
+    }
+    engine.session.Controls {
+        gas: 1.0,
+        brake: 0.0,
+        steer: clamp_f32(-STEER_GAIN * err, -1.0, 1.0),
+    }
+}
+
+fn flat_dist(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = a[0] - b[0]
+    let dz = a[2] - b[2]
+    std.f32.sqrt(dx * dx + dz * dz)
+}
+
+pub enum Path {
+    Route(search.target.Route),
+    Trail(Vec<[f32; 3]>),
+}
+
+pub struct Driver {
+    pub path: Path = Path.Trail([]),
+    pub near: u64 = 0,
+    pub look: f32 = 0.0,
+}
+
+pub fn steer_route(route: search.target.Route, body: search.Body, next: u64, look: f32) -> engine.session.Controls {
+    match route.aim_point(next, body.position(), look) {
+        .Some(aim) => steer_toward(body, aim),
+        .None => engine.session.Controls { gas: 1.0, brake: 0.0, steer: 0.0 },
+    }
+}
+
+pub fn Driver.toward(route: search.target.Route, look: f32) -> Driver {
+    Driver { path: Path.Route(route.clone()), near: 0, look }
+}
+
+pub fn Driver.along(trail: [[f32; 3]], look: f32) -> Driver {
+    Driver { path: Path.Trail(trail.to_vec()), near: 0, look }
+}
+
+pub fn Driver.controls(mut d: Driver, body: search.Body, next: u64) -> engine.session.Controls {
+    let p = body.position()
+    match d.path {
+        .Route(route) => {
+            match route.aim_point(next, p, d.look) {
+                .Some(aim) => steer_toward(body, aim),
+                .None => engine.session.Controls { gas: 1.0, brake: 0.0, steer: 0.0 },
+            }
+        },
+        .Trail(trail) => {
+            if trail.len() < 2 {
+                return engine.session.Controls { gas: 1.0, brake: 0.0, steer: 0.0 }
+            }
+            let win_end = if d.near + 300 < trail.len() { d.near + 300 } else { trail.len() }
+            let best_idx: u64 = 0
+            let best_d: f32 = std.f32.INFINITY
+            let has_best = false
+            for idx in d.near..win_end {
+                let dist = flat_dist(p, trail[idx])
+                if !has_best || dist < best_d {
+                    best_d = dist
+                    best_idx = idx
+                    has_best = true
+                }
+            }
+            d.near = best_idx
+            let aim = d.near
+            let run: f32 = 0.0
+            while aim + 1 < trail.len() && run < d.look {
+                run = run + flat_dist(trail[aim], trail[aim + 1])
+                aim = aim + 1
+            }
+            steer_toward(body, trail[aim])
+        },
+    }
+}

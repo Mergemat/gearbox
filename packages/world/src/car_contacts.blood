@@ -1,0 +1,75 @@
+namespace world.car
+
+const DAMAGE_THRESHOLD: f32 = 0.8
+const DETACH_DELAY_MS: [u32; 2] = [20000, 40000]
+
+pub struct CarAssets {
+    pub car: engine.vehicle.Car = engine.vehicle.Car.Sport,
+    pub tunings: Vec<engine.vehicle.Tuning> = [],
+    pub active_tuning: u64 = 0,
+    pub fluid: engine.water.drag.FluidTuning = engine.water.drag.FluidTuning {},
+    pub shape: engine.vehicle.CarShape = engine.vehicle.CarShape {},
+    pub impacts: engine.vehicle.ImpactModel = engine.vehicle.ImpactModel {},
+    pub body: engine.dyna.DynaModel = engine.dyna.DYNA_MODEL_DEFAULT,
+    pub geometry: engine.vehicle.ForceGeometry = engine.vehicle.ForceGeometry {},
+    pub spawn: engine.vehicle.spawn.Assets = engine.vehicle.spawn.Assets {},
+    pub auxiliary: Auxiliary = Auxiliary {},
+    pub source_collision: engine.ids.ShapeId = engine.ids.ShapeId.Shared(engine.ids.SharedShapeId { raw: 0 }),
+    pub template: engine.ids.ShapeId = engine.ids.ShapeId.Shared(engine.ids.SharedShapeId { raw: 0 }),
+    pub water_shape: engine.ids.ShapeId = engine.ids.ShapeId.Shared(engine.ids.SharedShapeId { raw: 0 }),
+}
+
+pub fn CarAssets.tuning(a: CarAssets) -> view engine.vehicle.Tuning from { a } {
+    a.tunings[a.active_tuning]
+}
+
+pub fn CarAssets.collision_template(
+    a: CarAssets,
+    state: engine.world.State,
+) -> engine.collision.CompoundInstance fails { world.Error } {
+    let .Compound(cid) = a.template else {
+        fail world.Error.new("missing vehicle collision compound")
+    }
+    let idx = cid.raw.to_u64()
+    if idx >= state.compound_instance.len() {
+        fail world.Error.new("unknown vehicle collision compound")
+    }
+    state.compound_instance[idx].clone()
+}
+
+pub fn CarAssets.impacts_model(a: CarAssets) -> engine.vehicle.ImpactModel {
+    a.impacts
+}
+
+pub fn CarAssets.post_model(a: CarAssets) -> engine.vehicle.post.Model {
+    let aux = a.auxiliary
+    let shared = aux.shared
+    let layer_materials: Vec<bool> = Vec.with_capacity(80)
+    for id in 0..80u32 {
+        let present = false
+        if aux.groups.len() > 2 {
+            for g in aux.groups[2] {
+                if g == id {
+                    present = true
+                    break
+                }
+            }
+        }
+        layer_materials.push(present)
+    }
+    engine.vehicle.post.Model {
+        wheel_impact_range: [aux.visual.wheel_impact_min, aux.visual.wheel_impact_max],
+        body_impact_range: [aux.visual.body_impact_min, aux.visual.body_impact_max],
+        impact_delays: shared.impact_delays,
+        spring_stiffness: shared.spring_stiffness,
+        spring_damping: shared.spring_damping,
+        spring_drive_limit: shared.spring_drive_limit,
+        spring_drive_scale: shared.spring_drive_scale,
+        spring_value_limit: shared.spring_value_limit,
+        layer_build_by_speed: shared.wheel_response.clone(),
+        layer_clear_by_speed: shared.steering_response.clone(),
+        layer_materials,
+        damage_threshold: DAMAGE_THRESHOLD,
+        detach_delay: DETACH_DELAY_MS,
+    }
+}

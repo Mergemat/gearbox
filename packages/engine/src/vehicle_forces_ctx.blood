@@ -1,0 +1,119 @@
+namespace engine.vehicle.forces
+
+// Copyable per-step scalar/handle context replacing Rust's borrowed ForceCtx<'a> & VehicleBody<'a>.
+@derive(Copy, Eq, Show)
+pub struct ForceStep {
+    pub manager: u64 = 0,
+    pub body_handle: engine.dyna.BodyHandle = engine.dyna.BodyHandle {},
+    pub body_mass: f32 = 0.0,
+    pub body_inverse_inertia: engine.math.Mat3 = engine.math.MAT3_IDENTITY,
+    pub vehicle_item: Option<engine.ids.DynamicItemId> = .None,
+    pub record_events: bool = false,
+    pub tick: u32 = 0,
+    pub time_ns: i64 = 0,
+    pub dt: f32 = 0.0,
+    pub local_velocity: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub local_angular_velocity: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub local_force: engine.math.Vec3 = engine.math.VEC3_ZERO,
+}
+
+@inline
+pub fn body_state(dyna: engine.dyna.Dyna, step: ForceStep) -> engine.dyna.BodyState {
+    dyna.state(step.body_handle)
+}
+
+@inline
+pub fn body_center_of_mass(dyna: engine.dyna.Dyna, step: ForceStep) -> engine.math.Vec3 {
+    dyna.body_center_of_mass(step.body_handle)
+}
+
+pub fn body_set_gravity(mut dyna: engine.dyna.Dyna, step: ForceStep, gravity: f32) {
+    let slot = dyna.body_slot(step.body_handle)
+    dyna.bodies[slot].record.coefficient = gravity
+}
+
+pub fn body_apply_world_impulse(
+    mut dyna: engine.dyna.Dyna,
+    step: ForceStep,
+    impulse: engine.math.Vec3,
+    point: engine.math.Vec3,
+) {
+    dyna.apply_impulse(step.body_handle, impulse, point, step.body_mass, step.body_inverse_inertia)
+}
+
+@inline
+pub fn body_local_velocity(dyna: engine.dyna.Dyna, step: ForceStep) -> engine.math.Vec3 {
+    dyna.local_velocity(step.body_handle)
+}
+
+@inline
+pub fn body_local_angular_velocity(dyna: engine.dyna.Dyna, step: ForceStep) -> engine.math.Vec3 {
+    dyna.local_angular_velocity(step.body_handle)
+}
+
+@inline
+pub fn body_local_force(dyna: engine.dyna.Dyna, step: ForceStep) -> engine.math.Vec3 {
+    dyna.local_force(step.body_handle)
+}
+
+pub fn body_set_local_velocity(mut dyna: engine.dyna.Dyna, step: ForceStep, v: engine.math.Vec3) {
+    dyna.set_local_velocity(step.body_handle, v)
+}
+
+pub fn body_set_local_angular_velocity(mut dyna: engine.dyna.Dyna, step: ForceStep, v: engine.math.Vec3) {
+    dyna.set_local_angular_velocity(step.body_handle, v)
+}
+
+pub fn body_set_local_force(mut dyna: engine.dyna.Dyna, step: ForceStep, f: engine.math.Vec3) {
+    dyna.set_local_force(step.body_handle, f)
+}
+
+pub fn body_set_local_torque(mut dyna: engine.dyna.Dyna, step: ForceStep, t: engine.math.Vec3) {
+    dyna.set_local_torque(step.body_handle, t)
+}
+
+@inline
+pub fn body_add_force(mut dyna: engine.dyna.Dyna, step: ForceStep, f: engine.math.Vec3) {
+    dyna.add_force(step.body_handle, f)
+}
+
+pub fn body_add_torque(mut dyna: engine.dyna.Dyna, step: ForceStep, t: engine.math.Vec3) {
+    dyna.add_torque(step.body_handle, t)
+}
+
+@inline
+pub fn body_add_local_force(mut dyna: engine.dyna.Dyna, step: ForceStep, f: engine.math.Vec3) {
+    dyna.add_local_force(step.body_handle, f)
+}
+
+@inline
+pub fn body_add_local_torque(mut dyna: engine.dyna.Dyna, step: ForceStep, t: engine.math.Vec3) {
+    dyna.add_local_torque(step.body_handle, t)
+}
+
+@inline
+pub fn body_add_local_force_at(
+    mut dyna: engine.dyna.Dyna,
+    step: ForceStep,
+    f: engine.math.Vec3,
+    point: engine.math.Vec3,
+) {
+    dyna.add_local_force_at(step.body_handle, f, point)
+}
+
+@inline
+pub fn body_velocity_at(dyna: engine.dyna.Dyna, step: ForceStep, point: engine.math.Vec3) -> engine.math.Vec3 {
+    dyna.body_velocity_at(step.body_handle, point)
+}
+
+pub fn body_local_point_velocity(dyna: engine.dyna.Dyna, step: ForceStep, point: engine.math.Vec3) -> engine.math.Vec3 {
+    dyna.local_point_velocity(step.body_handle, point)
+}
+
+pub fn body_set_world_velocity(mut dyna: engine.dyna.Dyna, step: ForceStep, v: engine.math.Vec3) {
+    dyna.set_velocity(step.body_handle, v)
+}
+
+pub fn body_add_world_angular_velocity(mut dyna: engine.dyna.Dyna, step: ForceStep, v: engine.math.Vec3) {
+    dyna.add_angular_velocity(step.body_handle, v)
+}

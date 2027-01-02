@@ -1,0 +1,181 @@
+namespace packs.custom_block
+
+@derive(Copy, Eq, Show)
+pub struct BlockSpawn {
+    pub position: [f32; 3],
+    pub yaw_pitch_roll: [f32; 3],
+}
+
+pub fn BlockSpawn.pose(s: BlockSpawn) -> [u32; 12] {
+    let yaw = s.yaw_pitch_roll[0]
+    let pitch = s.yaw_pitch_roll[1]
+    let roll = s.yaw_pitch_roll[2]
+    let rotation = packs.reader_math.quat_matrix(packs.reader_math.angles_quat(yaw, pitch, roll))
+    let out: [u32; 12] = [0u32; 12]
+    for i in 0..9u64 {
+        out[i] = std.f32.to_bits(rotation[i])
+    }
+    for i in 0..3u64 {
+        out[9 + i] = std.f32.to_bits(s.position[i])
+    }
+    out
+}
+
+@derive(Eq)
+pub struct Mobil {
+    pub id: u32,
+    pub crystal: Option<u64>,
+    pub object: Option<packs.prefab.NodeLink<packs.prefab.StaticObject>>,
+    pub trigger: Option<packs.prefab.NodeLink<packs.surface.Surface>>,
+    pub spawn: Option<BlockSpawn>,
+}
+
+@derive(Eq)
+pub struct BlockItem {
+    pub archetype: str,
+    pub collection: u32,
+    pub mobils: Vec<Mobil>,
+    pub compiled: bool,
+}
+
+pub fn mobil_key(id: u32) -> (bool, u64, u64, u64) {
+    let v = id / 1_000_000
+    (
+        (v % 10) == 0,
+        ((id / 1000) % 1000).to_u64(),
+        ((v / 10) % 100).to_u64(),
+        (id % 1000).to_u64(),
+    )
+}
+
+fn cursor(b: [u8], p: u64) -> gbx.reader.Reader fails { packs.Error } {
+    try {
+        let r = gbx.reader.Reader.new(b)
+        r.skip(p)?
+        r
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+}
+
+fn read_crystal_id(mut r: gbx.reader.Reader) -> (u32, Option<str>) fails { packs.Error } {
+    try {
+        let v = r.u32()?
+        if v == 3 {
+            v = r.u32()?
+        }
+        let name: Option<str> = if v != std.u32.MAX && (v & 0xc0000000) != 0 && (v & 0x3fffffff) == 0 {
+            .Some(r.string()?)
+        } else {
+            .None
+        }
+        (v, name)
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+}
+
+pub fn read(ctx: packs.prefab.Ctx, start: u64) -> BlockItem fails { packs.Error } {
+    let r = cursor(ctx.buf.view_of(), start)?
+    try {
+        if r.u32()? != 0x2e025000 {
+            fail packs.err("block item chunk")
+        }
+        let version = r.u32()?
+        if version > 1 {
+            fail packs.err("block item version $version")
+        }
+        let (_, archetype_opt) = read_crystal_id(mut r)?
+        let .Some(archetype) = archetype_opt else {
+            fail packs.err("block archetype id lookback not decoded")
+        }
+        let (collection, _) = read_crystal_id(mut r)?
+        let count = r.len()?
+        let mobils = Vec.with_capacity<Mobil>(count)
+        for _ in 0..count {
+            let id = r.u32()?
+            let link = ctx.noderef(mut r) { c, mut r, class =>
+                if class != 0x09003000 {
+                    fail packs.err("block crystal class $class")
+                }
+                let s = r.pos()
+                c.skip_node(mut r)?
+                s
+            }?
+            let crystal: Option<u64> = match link {
+                .Null => .None,
+                .Inline(p) => .Some(p),
+                .Earlier(idx) => {
+                    let found: Option<u64> = .None
+                    for ni in 0..ctx.layout.nodes.len() {
+                        if ctx.layout.nodes[ni].index == idx {
+                            found = .Some(ctx.layout.nodes[ni].start)
+                            break
+                        }
+                    }
+                    let .Some(st) = found else {
+                        fail packs.err("block crystal node")
+                    }
+                    .Some(st)
+                },
+                .External(_) => fail packs.err("external block crystal"),
+            }
+            mobils.push(Mobil {
+                id,
+                crystal,
+                object: .None,
+                trigger: .None,
+                spawn: .None,
+            })
+        }
+        let compiled = version >= 1 && r.bool8()?
+        if compiled {
+            for i in 0..mobils.len() {
+                let flags = r.u8()?
+                if (flags & 1) != 0 {
+                    mobils[i].object = .Some(ctx.noderef(mut r) { c, mut r, class =>
+                        if class != 0x09159000 {
+                            fail packs.err("custom mobil static class $class")
+                        }
+                        c.static_object(mut r)?
+                    }?)
+                }
+                if (flags & 2) != 0 {
+                    mobils[i].trigger = .Some(ctx.noderef(mut r) { c, mut r, class =>
+                        if class != 0x0900c000 {
+                            fail packs.err("custom mobil trigger class $class")
+                        }
+                        c.surface(mut r)?
+                    }?)
+                }
+                if (flags & 4) != 0 {
+                    let position = r.vec3()?
+                    let yaw_pitch_roll = r.vec3()?
+                    mobils[i].spawn = .Some(BlockSpawn { position, yaw_pitch_roll })
+                }
+                if (flags & 8) != 0 {
+                    r.skip(12)?
+                }
+                if (flags & (15u8 ^ std.u8.MAX)) != 0 {
+                    fail packs.err("custom mobil flags $flags")
+                }
+            }
+        }
+        BlockItem {
+            archetype,
+            collection,
+            mobils,
+            compiled,
+        }
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+test "mobil_key_decoding" {
+    assert mobil_key(0) == (true, 0u64, 0u64, 0u64)
+    assert mobil_key(1_002_003) == (false, 2u64, 0u64, 3u64)
+    assert mobil_key(20_005_007) == (true, 5u64, 2u64, 7u64)
+    assert mobil_key(31_012_034) == (false, 12u64, 3u64, 34u64)
+}

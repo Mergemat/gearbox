@@ -1,0 +1,235 @@
+namespace engine.dyna.solver
+
+@derive(Copy, Eq, Show)
+pub struct IslandItem {
+    pub parent: u32 = 0,
+    pub link: u32 = 0,
+}
+
+@inline
+pub fn IslandItem.default() -> IslandItem {
+    IslandItem { parent: 0, link: 0 }
+}
+
+@derive(Eq, Show)
+pub struct Islands {
+    pub ids: Vec<u32> = [],
+    pub ends: Vec<u32> = [],
+}
+
+@inline
+pub fn Islands.default() -> Islands {
+    Islands { ids: [], ends: [] }
+}
+
+@inline
+pub fn Islands.count(islands: Islands) -> u64 {
+    islands.ends.len()
+}
+
+@inline
+pub fn Islands.member_range(islands: Islands, island_idx: u64) -> (u64, u64) {
+    let start: u64 = if island_idx == 0 { 0 } else { islands.ends[island_idx - 1].to_u64() }
+    let end: u64 = islands.ends[island_idx].to_u64()
+    (start, end)
+}
+
+@overflow(wrap)
+pub fn build_item_islands(mut items: Vec<IslandItem>, ids: [u32]) -> Islands {
+    let end_sentinel: u32 = 0x7fffffffu32
+    let n = ids.len()
+    let i: u64 = 0
+    while i < n {
+        let p = items[i].parent.to_u64()
+        items[i].parent = items[p].parent
+        items[i].link = end_sentinel
+        i = i + 1
+    }
+    let ri = n
+    while ri > 0 {
+        ri = ri - 1
+        let parent = items[ri].parent.to_u64()
+        if parent != ri {
+            items[ri].link = items[parent].link
+            items[parent].link = ri.to_u32()
+        }
+    }
+    let out_ids: Vec<u32> = []
+    let out_ends: Vec<u32> = []
+    i = 0
+    while i < n {
+        if items[i].link.to_i32() < 0 {
+            i = i + 1
+            continue
+        }
+        let current = i
+        while true {
+            out_ids.push(ids[current])
+            let next = items[current].link
+            items[current].link = out_ends.len().to_u32() | 0x80000000u32
+            items[current].parent = current.to_u32()
+            if next == end_sentinel {
+                break
+            }
+            current = next.to_u64()
+        }
+        out_ends.push(out_ids.len().to_u32())
+        i = i + 1
+    }
+    Islands { ids: out_ids, ends: out_ends }
+}
+
+@overflow(wrap)
+pub fn can_sleep(
+    mut bodies: Vec<engine.dyna.Body>,
+    ids: [u32],
+    now: u32,
+    linear: f32,
+    angular: f32,
+    frames: u32,
+) -> bool {
+    let all = true
+    let k: u64 = 0
+    while k < ids.len() {
+        let idx = ids[k].to_u64()
+        let t = bodies[idx].index.rest_since
+        if t == engine.dyna.constants.NULL_INDEX {
+            t = now
+        }
+        if bodies[idx].record.flags.contains(engine.dyna.SOLVER_FLAGS_EXTERNAL) {
+            t = now
+        }
+        let ok = match bodies[idx].model.kind {
+            0u8 => false,
+            2u8 | 3u8 => {
+                // todo!("sleep test for item kind")
+                assert false
+                false
+            },
+            _ => {
+                let v = bodies[idx].state.vel
+                let w = bodies[idx].state.ang_vel
+                let moving = bodies[idx].record.flags.contains(engine.dyna.SOLVER_FLAGS_IN_WATER)
+                    || v.x * v.x + v.y * v.y + v.z * v.z > linear
+                    || w.x * w.x + w.y * w.y + w.z * w.z > angular
+                if moving {
+                    t = now
+                }
+                engine.numeric.wrap_sub_u32(now, t) > frames
+            },
+        }
+        bodies[idx].index.rest_since = t
+        if !ok {
+            all = false
+        }
+        k = k + 1
+    }
+    all
+}
+
+pub fn sleep(mut bodies: Vec<engine.dyna.Body>, mut active: Vec<u32>, ids: [u32]) {
+    deactivate(mut bodies, mut active, ids, true)
+}
+
+@overflow(wrap)
+pub fn deactivate(mut bodies: Vec<engine.dyna.Body>, mut active: Vec<u32>, ids: [u32], stop: bool) {
+    let k: u64 = 0
+    while k < ids.len() {
+        let id = ids[k].to_u64()
+        let index = bodies[id].index.index
+        if index != std.u16.MAX {
+            let last = active.len() - 1
+            if index.to_u64() != last {
+                let replacement = active[last]
+                active[index.to_u64()] = replacement
+                bodies[replacement.to_u64()].index.index = index
+            }
+            bodies[id].index.index = std.u16.MAX
+            if stop {
+                bodies[id].state.vel = engine.math.VEC3_ZERO
+                bodies[id].state.ang_vel = engine.math.VEC3_ZERO
+            }
+            let _ = active.pop() ?? 0u32
+        }
+        k = k + 1
+    }
+}
+
+test "dyna layer 1 unit tests" {
+    // flags
+    let opts = engine.dyna.BodyOptions.default()
+    opts.set(engine.dyna.BODY_OPTIONS_FIXED, true)
+    opts.set(engine.dyna.BODY_OPTIONS_KINEMATIC, true)
+    assert opts.contains(engine.dyna.BODY_OPTIONS_FIXED)
+    assert opts.contains(engine.dyna.BODY_OPTIONS_KINEMATIC)
+    opts.set(engine.dyna.BODY_OPTIONS_FIXED, false)
+    assert !opts.contains(engine.dyna.BODY_OPTIONS_FIXED)
+    assert opts.bits() == 8u8
+
+    // handles & grow_capacity
+    assert engine.dyna.grow_capacity(0u32, 1u32, 12u32) == 1u32
+    assert engine.dyna.grow_capacity(4u32, 5u32, 12u32) == 6u32
+    let handles = engine.dyna.Handles.default()
+    let h0 = handles.take()
+    let h1 = handles.take()
+    let h2 = handles.take()
+    assert handles.used == 3u32
+    assert handles.slot(h0) == 0u32
+    assert handles.slot(h1) == 1u32
+    assert handles.slot(h2) == 2u32
+    handles.free(h0)
+    assert handles.used == 2u32
+    assert handles.slot(h2) == 0u32
+    assert handles.slot(h1) == 1u32
+
+    // kinematic
+    let curve = engine.dyna.kinematic.MotionCurve {
+        segments: [
+            engine.dyna.kinematic.Segment {
+                easing: engine.dyna.kinematic.Easing.Linear,
+                reversed: 0u8,
+                duration: 1000u32,
+            },
+        ],
+        cached_duration: 0u32,
+    }
+    assert curve.duration() == 1000u32
+    assert curve.eval(500.0) == 0.5
+    assert engine.dyna.kinematic.phase(500000000i64, 1000u32, 0.0) == 500.0
+
+    // islands
+    let items: Vec<IslandItem> = [
+        IslandItem { parent: 0u32, link: 0u32 },
+        IslandItem { parent: 0u32, link: 0u32 },
+        IslandItem { parent: 2u32, link: 0u32 },
+    ]
+    let active: Vec<u32> = [10u32, 20u32, 30u32]
+    let islands = build_item_islands(mut items, active)
+    assert islands.count() == 2
+    let (s0, e0) = islands.member_range(0)
+    assert s0 == 0 && e0 == 2
+    let (s1, e1) = islands.member_range(1)
+    assert s1 == 2 && e1 == 3
+
+    // can_sleep & deactivate with slice and array
+    let bodies: Vec<engine.dyna.Body> = [
+        engine.dyna.Body {
+            model: engine.dyna.DynaModel { kind: 1u8, ..engine.dyna.DYNA_MODEL_DEFAULT },
+            index: engine.dyna.BodyIndex { rest_since: 0u32, index: 0u16, wake_disabled: 0u8 },
+            ..engine.dyna.Body.default()
+        },
+        engine.dyna.Body {
+            model: engine.dyna.DynaModel { kind: 1u8, ..engine.dyna.DYNA_MODEL_DEFAULT },
+            index: engine.dyna.BodyIndex { rest_since: 0u32, index: 1u16, wake_disabled: 0u8 },
+            ..engine.dyna.Body.default()
+        },
+    ]
+    let act: Vec<u32> = [0u32, 1u32]
+    let ids_vec: Vec<u32> = [0u32, 1u32]
+    assert can_sleep(mut bodies, ids_vec[0..2], 2000u32, 0.0025, 0.0025, 1000u32)
+    sleep(mut bodies, mut act, [0u32])
+    assert act.len() == 1
+    assert act[0] == 1u32
+    assert bodies[0].index.index == std.u16.MAX
+    assert bodies[1].index.index == 0u16
+}

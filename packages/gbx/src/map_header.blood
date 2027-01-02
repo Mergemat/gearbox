@@ -1,0 +1,74 @@
+namespace gbx.map
+
+pub struct MapHeader {
+    pub uid: Option<str> = .None,
+    pub name: Option<str> = .None,
+    pub environment: Option<str> = .None,
+    pub author_login: Option<str> = .None,
+    pub author_name: Option<str> = .None,
+    pub author_time_ms: Option<u32> = .None,
+    pub thumbnail: Option<Vec<u8>> = .None,
+}
+
+pub fn MapHeader.default() -> MapHeader {
+    MapHeader {}
+}
+
+pub fn MapHeader.identity(chunk: Option<[u8]>) -> MapHeader fails { gbx.Error } {
+    let h = MapHeader.default()
+    if chunk is .Some(c) {
+        let r = gbx.reader.Reader.new(c)
+        let _ = r.u8()?
+        let ident = r.ident()?
+        h.uid = ident[0].clone()
+        h.environment = ident[1].clone()
+        h.author_login = ident[2].clone()
+        h.name = .Some(r.string()?)
+    }
+    h
+}
+
+fn find_chunk(chunks: [gbx.container.HeaderChunk], id: u32) -> Option<[u8]> from { chunks } {
+    for i in 0..chunks.len() {
+        if chunks[i].id == id {
+            return .Some(chunks[i].data.view_of())
+        }
+    }
+    .None
+}
+
+pub fn MapHeader.read(file: [u8]) -> MapHeader fails { gbx.Error } {
+    let (cls, chunks) = gbx.container.Container.header(file)?
+    if cls != CLASS_MAP {
+        fail gbx.err("not a map (class $cls)")
+    }
+    let h = MapHeader.identity(find_chunk(chunks.view_of(), 0x03043003))?
+    if find_chunk(chunks.view_of(), 0x03043002) is .Some(c) {
+        let r = gbx.reader.Reader.new(c)
+        if r.u8()? >= 1 {
+            let _ = r.u32()?
+            r.skip(12)?
+            let t = r.u32()?
+            h.author_time_ms = if t != std.u32.MAX { .Some(t) } else { .None }
+        }
+    }
+    if find_chunk(chunks.view_of(), 0x03043008) is .Some(c) {
+        let r = gbx.reader.Reader.new(c)
+        let _ = r.u32()?
+        let _ = r.u32()?
+        let _ = r.string()?
+        let author = r.string()?
+        h.author_name = if !author.is_empty() { .Some(author) } else { .None }
+    }
+    if find_chunk(chunks.view_of(), 0x03043007) is .Some(c) {
+        let r = gbx.reader.Reader.new(c)
+        if r.u32()? != 0 {
+            let n = r.u32()?.to_u64()
+            r.skip(15)? // "<Thumbnail.jpg>".len()
+            if n > 0 {
+                h.thumbnail = .Some(r.bytes_vec(n)?)
+            }
+        }
+    }
+    h
+}

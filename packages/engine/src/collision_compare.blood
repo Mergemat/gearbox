@@ -1,0 +1,275 @@
+namespace engine.collision
+
+@inline
+fn cmp_u8(a: u8, b: u8) -> i32 {
+    if a != b {
+        if a < b { -1 } else { 1 }
+    } else {
+        0
+    }
+}
+
+@inline
+fn cmp_u16_le(a: u16, b: u16) -> i32 {
+    if a == b {
+        return 0
+    }
+    let r = cmp_u8((a & 0xFF).to_u8(), (b & 0xFF).to_u8())
+    if r != 0 {
+        return r
+    }
+    cmp_u8(((a >> 8) & 0xFF).to_u8(), ((b >> 8) & 0xFF).to_u8())
+}
+
+@inline
+fn cmp_u32_le(a: u32, b: u32) -> i32 {
+    if a == b {
+        return 0
+    }
+    let r = cmp_u8((a & 0xFF).to_u8(), (b & 0xFF).to_u8())
+    if r != 0 {
+        return r
+    }
+    let r = cmp_u8(((a >> 8) & 0xFF).to_u8(), ((b >> 8) & 0xFF).to_u8())
+    if r != 0 {
+        return r
+    }
+    let r = cmp_u8(((a >> 16) & 0xFF).to_u8(), ((b >> 16) & 0xFF).to_u8())
+    if r != 0 {
+        return r
+    }
+    cmp_u8(((a >> 24) & 0xFF).to_u8(), ((b >> 24) & 0xFF).to_u8())
+}
+
+@inline
+fn cmp_f32_le(a: f32, b: f32) -> i32 {
+    cmp_u32_le(std.f32.to_bits(a), std.f32.to_bits(b))
+}
+
+fn cmp_vec3_le(a: engine.math.Vec3, b: engine.math.Vec3) -> i32 {
+    let r = cmp_f32_le(a.x, b.x)
+    if r != 0 {
+        return r
+    }
+    let r = cmp_f32_le(a.y, b.y)
+    if r != 0 {
+        return r
+    }
+    cmp_f32_le(a.z, b.z)
+}
+
+fn cmp_mesh_data(a: engine.static_world.Mesh, b: engine.static_world.Mesh) -> i32 {
+    if a.triangles.len() != b.triangles.len() {
+        return if a.triangles.len() < b.triangles.len() { 1 } else { -1 }
+    }
+    let i: u64 = 0
+    while i < a.triangles.len() {
+        let ta = a.triangles[i]
+        let tb = b.triangles[i]
+        let r = cmp_u32_le(ta.verts[0], tb.verts[0])
+        if r != 0 {
+            return r
+        }
+        let r = cmp_u32_le(ta.verts[1], tb.verts[1])
+        if r != 0 {
+            return r
+        }
+        let r = cmp_u32_le(ta.verts[2], tb.verts[2])
+        if r != 0 {
+            return r
+        }
+        let r = cmp_u8(ta.surface, tb.surface)
+        if r != 0 {
+            return r
+        }
+        let r = cmp_u8(ta.gameplay, tb.gameplay)
+        if r != 0 {
+            return r
+        }
+        let r = cmp_u16_le(ta.tie_break, tb.tie_break)
+        if r != 0 {
+            return r
+        }
+        i = i + 1
+    }
+    if a.vertices.len() != b.vertices.len() {
+        return if a.vertices.len() < b.vertices.len() { 1 } else { -1 }
+    }
+    let j: u64 = 0
+    while j < a.vertices.len() {
+        let r = cmp_vec3_le(a.vertices[j], b.vertices[j])
+        if r != 0 {
+            return r
+        }
+        j = j + 1
+    }
+    0
+}
+
+fn cmp_mesh_with_b(
+    world: engine.world.World,
+    state: engine.world.State,
+    a_mesh: engine.static_world.Mesh,
+    b: engine.ids.ShapeId,
+) -> i32 {
+    match b {
+        .Shared(id) => match world.statics.shapes[id.index()].geometry {
+            .Mesh(b_mesh) => cmp_mesh_data(a_mesh, b_mesh),
+            _ => {
+                assert false
+                0
+            },
+        },
+        .Owned(id) => match state.owned_shape[id.index()].geometry {
+            .Mesh(b_mesh) => cmp_mesh_data(a_mesh, b_mesh),
+            _ => {
+                assert false
+                0
+            },
+        },
+        _ => {
+            assert false
+            0
+        },
+    }
+}
+
+pub fn item_tie_compare(
+    world: engine.world.World,
+    state: engine.world.State,
+    a: engine.ids.ShapeId,
+    b: engine.ids.ShapeId,
+) -> i32 {
+    let ka = engine.shape.shape_code(world, state, a)
+    let kb = engine.shape.shape_code(world, state, b)
+    if ka != kb {
+        return if ka < kb { 1 } else { -1 }
+    }
+    if a == b {
+        return 0
+    }
+    if !engine.shape.is_mesh(world, state, a) {
+        assert false
+    }
+    let a_box = engine.shape.local_box(world, state, a)
+    let b_box = engine.shape.local_box(world, state, b)
+    let r = cmp_vec3_le(a_box.center, b_box.center)
+    if r != 0 {
+        return r
+    }
+    let r = cmp_vec3_le(a_box.half, b_box.half)
+    if r != 0 || ka != 7 {
+        return r
+    }
+    match a {
+        .Shared(id) => match world.statics.shapes[id.index()].geometry {
+            .Mesh(a_mesh) => cmp_mesh_with_b(world, state, a_mesh, b),
+            _ => {
+                assert false
+                0
+            },
+        },
+        .Owned(id) => match state.owned_shape[id.index()].geometry {
+            .Mesh(a_mesh) => cmp_mesh_with_b(world, state, a_mesh, b),
+            _ => {
+                assert false
+                0
+            },
+        },
+        _ => {
+            assert false
+            0
+        },
+    }
+}
+
+pub fn item_compare(
+    world: engine.world.World,
+    state: engine.world.State,
+    a: Surface,
+    b: Surface,
+) -> i32 {
+    let k: u64 = 0
+    while k < 3 {
+        let x = b.iso.pos.at(k)
+        let y = a.iso.pos.at(k)
+        if !(x <= y) {
+            return 1
+        }
+        if x < y {
+            return -1
+        }
+        k = k + 1
+    }
+    let ra = a.iso.rot.to_array()
+    let rb = b.iso.rot.to_array()
+    let i: u64 = 0
+    while i < 9 {
+        let r = cmp_f32_le(ra[i], rb[i])
+        if r != 0 {
+            return r
+        }
+        i = i + 1
+    }
+    item_tie_compare(world, state, a.shape, b.shape)
+}
+
+fn cmp_vec3_desc(a: engine.math.Vec3, b: engine.math.Vec3) -> i32 {
+    let k: u64 = 0
+    while k < 3 {
+        let va = a.at(k)
+        let vb = b.at(k)
+        if va < vb {
+            return 1
+        }
+        if !(va <= vb) {
+            return -1
+        }
+        k = k + 1
+    }
+    0
+}
+
+pub fn contact_compare(
+    world: engine.world.World,
+    state: engine.world.State,
+    a: Contact,
+    b: Contact,
+) -> i32 {
+    let r = cmp_vec3_desc(a.selected_point(), b.selected_point())
+    if r != 0 {
+        return r
+    }
+    let r = cmp_vec3_desc(a.normal, b.normal)
+    if r != 0 {
+        return r
+    }
+    let r = cmp_vec3_desc(a.penetration, b.penetration)
+    if r != 0 {
+        return r
+    }
+    let fa = a.flags.contains(CONTACT_FLAGS_FACE)
+    let fb = b.flags.contains(CONTACT_FLAGS_FACE)
+    if fa != fb {
+        return if !fa { -1 } else { 1 }
+    }
+    if a.b is .Some(ea) && b.b is .Some(eb) {
+        let ia = entry_item(world, state, ea).id.to_i32()
+        let ib = entry_item(world, state, eb).id.to_i32()
+        if ia != ib {
+            return engine.numeric.wrap_sub_i32(ia, ib)
+        }
+    }
+    if a.a is .Some(ea) && b.a is .Some(eb) {
+        let ia = entry_item(world, state, ea).id.to_i32()
+        let ib = entry_item(world, state, eb).id.to_i32()
+        if ia != ib {
+            return engine.numeric.wrap_sub_i32(ia, ib)
+        }
+    }
+    0
+}
+
+pub fn ContactList.sort(mut list: ContactList, world: engine.world.World, state: engine.world.State) {
+    list.sort_with(|a: Contact, b: Contact| -> i32 { contact_compare(world, state, a, b) })
+}

@@ -1,0 +1,134 @@
+namespace packs.water
+
+const ZONES: [str; 3] = [".zoneflat.gbx", ".zonefrontier.gbx", ".zonetransition.gbx"]
+
+@derive(Eq, Show)
+pub struct TerrainWater {
+    pub blocks: Vec<str>,
+    pub surface: f32,
+    pub bottom: f32,
+}
+
+fn chunk(buf: [u8], start: u64, id: u32) -> gbx.reader.Reader fails { packs.Error } {
+    let found: Option<u64> = .None
+    if start <= buf.len() && buf.len() - start >= 4 {
+        let b0 = (id & 0xFF).to_u8()
+        let b1 = ((id >> 8) & 0xFF).to_u8()
+        let b2 = ((id >> 16) & 0xFF).to_u8()
+        let b3 = ((id >> 24) & 0xFF).to_u8()
+        let limit = buf.len() - 4
+        let p = start
+        while p <= limit {
+            if buf[p] == b0 && buf[p + 1] == b1 && buf[p + 2] == b2 && buf[p + 3] == b3 {
+                found = .Some(p - start)
+                break
+            }
+            p = p + 1
+        }
+    }
+    let .Some(at) = found else {
+        fail packs.err("missing water chunk $id")
+    }
+    try {
+        let reader = gbx.reader.Reader.new(buf)
+        reader.skip(start + at + 4)?
+        reader
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+}
+
+fn identifier(mut reader: gbx.reader.Reader) -> Option<str> fails { packs.Error } {
+    try {
+        let id = reader.u32()?
+        if id == std.u32.MAX {
+            return .None
+        }
+        if id != 0x4000_0000 && id != 0x8000_0000 {
+            fail packs.err("unsupported water identifier $id")
+        }
+        .Some(reader.string()?)
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn is_zone_path(lower: str) -> bool {
+    for i in 0..3u64 {
+        if lower.ends_with(ZONES[i]) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn terrain(ps: packs.packs.PackSet, environment: str) -> TerrainWater needs { std.sys.Fs } fails { packs.Error } {
+    let path = "Collections\\${environment}.Collection.Gbx"
+    let bytes = ps.read_path(path)?
+    let head = match packs.unpack.parse_head(bytes.view_of()) {
+        .Some(.Ok(h)) => h,
+        .Some(.Err(e)) => fail e,
+        .None => fail packs.err("collection header"),
+    }
+    let reader = chunk(bytes.view_of(), head.body_start, 0x03033038u32)?
+    let name: Option<str> = .None
+    let surface: f32 = 0.0
+    let bottom: f32 = 0.0
+    try {
+        if reader.u32()? != 8 {
+            fail packs.err("unsupported collection water version")
+        }
+        if reader.u32()? != std.u32.MAX {
+            fail packs.err("collection water array not decoded")
+        }
+        let _ = reader.u32()?
+        name = identifier(mut reader)?
+        surface = reader.f32()?
+        bottom = reader.f32()?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+    let water = TerrainWater {
+        blocks: [],
+        surface,
+        bottom,
+    }
+    let ref_keys = head.ref_files.keys()
+    for ki in 0..ref_keys.len() {
+        let index = ref_keys[ki]
+        let .Some(zpath) = head.ref_path(path, index) else {
+            continue
+        }
+        let lower = std.text.ascii_lower_str(zpath)
+        if !is_zone_path(lower) {
+            continue
+        }
+        let zbytes = ps.read_path(zpath)?
+        let zone = match packs.unpack.parse_head(zbytes.view_of()) {
+            .Some(.Ok(h)) => h,
+            .Some(.Err(e)) => fail e,
+            .None => fail packs.err("terrain zone header"),
+        }
+        let zreader = chunk(zbytes.view_of(), zone.body_start, 0x0305c003u32)?
+        try {
+            let _ = zreader.u32()?
+            let .Some(block) = zreader.id()? else {
+                fail packs.err("terrain zone name")
+            }
+            let _ = zreader.id()?
+            let water_reader = chunk(zbytes.view_of(), zreader.pos(), 0x0305c00bu32)?
+            let water_at = water_reader.pos()
+            zreader.skip(water_at - zreader.pos())?
+            let zwater = zreader.id()?
+            if zwater == name && name is .Some(_) {
+                water.blocks.push(block)
+            }
+        } catch {
+            gbx.Error { msg } => fail packs.err(msg),
+            _ => ?,
+        }
+    }
+    water
+}

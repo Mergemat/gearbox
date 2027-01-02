@@ -1,0 +1,757 @@
+namespace packs.zones
+
+pub const CLASS_FLAT: u32 = 0x0305_d000
+pub const CLASS_FRONTIER: u32 = 0x0305_e000
+pub const CLASS_TRANSITION: u32 = 0x0314_d000
+
+@derive(Eq)
+pub enum Zone {
+    Flat,
+    Frontier {
+        from: Option<str>,
+        to: Option<str>,
+        height: i32,
+        top: i32,
+    },
+    Transition(Transition),
+}
+
+@derive(Eq)
+struct Border {
+    kind: u32 = 0,
+    steps: Vec<Option<str>> = [],
+}
+
+fn Border.default() -> Border {
+    Border { kind: 0, steps: [] }
+}
+
+@derive(Eq)
+pub struct Transition {
+    mode: u32,
+    sub_zones: [Option<str>; 3],
+    borders: [Border; 4],
+}
+
+fn Transition.default() -> Transition {
+    Transition {
+        mode: 0,
+        sub_zones: [.None, .None, .None],
+        borders: [Border.default(), Border.default(), Border.default(), Border.default()],
+    }
+}
+
+const MODE1_SHAPES: [[(u32, u32); 4]; 9] = [
+    [(3, 4), (0, 1), (2, 1), (1, 2)],
+    [(3, 4), (1, 1), (2, 2), (0, 2)],
+    [(0, 4), (0, 2), (1, 1), (2, 2)],
+    [(0, 4), (2, 1), (1, 2), (0, 1)],
+    [(1, 4), (1, 2), (0, 1), (2, 1)],
+    [(1, 4), (2, 2), (0, 2), (1, 1)],
+    [(0, 1), (0, 2), (1, 1), (1, 2)],
+    [(2, 1), (2, 2), (0, 2), (0, 1)],
+    [(1, 2), (1, 1), (2, 2), (2, 1)],
+]
+
+const MODE2_SHAPES: [[(u32, u32); 4]; 3] = [
+    [(2, 3), (0, 1), (3, 3), (0, 2)],
+    [(2, 1), (1, 1), (3, 2), (0, 2)],
+    [(2, 2), (0, 1), (3, 1), (1, 2)],
+]
+
+fn Transition.borders(t: Transition, zones: Zones, env: str, index: u32) -> [Border; 4] fails { packs.Error } {
+    if t.mode == 0 {
+        return t.borders.clone()
+    }
+    let shape: [(u32, u32); 4] = if t.mode == 1 {
+        if index.to_u64() >= 9 {
+            fail packs.err("invalid transition index $index")
+        }
+        MODE1_SHAPES[index.to_u64()]
+    } else if t.mode == 2 {
+        if index < 9 || (index - 9).to_u64() >= 3 {
+            fail packs.err("invalid transition index $index")
+        }
+        MODE2_SHAPES[(index - 9).to_u64()]
+    } else {
+        fail packs.err("unknown transition mode ${t.mode}")
+    }
+    let repl_idx: u64 = if t.mode == 1 { 1 } else { 0 }
+    let replacement = t.sub_zones[repl_idx].clone()
+    let resolved = zones.resolve(env, replacement)?
+    let from: str = match resolved {
+        .Frontier { from: .Some(f), .. } => f,
+        _ => fail packs.err("transition replacement is not a frontier"),
+    }
+    let out: [Border; 4] = [Border.default(), Border.default(), Border.default(), Border.default()]
+    for i in 0..4u64 {
+        let (path, kind) = shape[i]
+        let steps: Vec<Option<str>> = [.Some("VoidTo${from}")]
+        if path == 0 {
+            steps.push(t.sub_zones[0].clone())
+        } else if t.mode == 1 && path == 1 {
+            steps.push(t.sub_zones[1].clone())
+        } else if (t.mode == 1 && path == 2) || (t.mode == 2 && path == 3) {
+            steps.push(t.sub_zones[0].clone())
+            steps.push(t.sub_zones[2].clone())
+        } else if t.mode == 2 && path == 1 {
+            steps.push(t.sub_zones[2].clone())
+            steps.push(t.sub_zones[1].clone())
+        } else if t.mode == 2 && path == 2 {
+            steps.push(t.sub_zones[2].clone())
+        }
+        out[i] = Border { kind, steps }
+    }
+    out
+}
+
+pub fn Zone.height(z: Zone) -> i32 {
+    match z {
+        .Frontier { height, .. } => height,
+        _ => 0,
+    }
+}
+
+@derive(Eq, Hash)
+struct EnvKey {
+    env: str,
+    name: str,
+}
+
+fn env_key(env: str, name: str) -> EnvKey {
+    EnvKey {
+        env: std.text.ascii_lower_str(env),
+        name: std.text.ascii_lower_str(name),
+    }
+}
+
+pub struct Zones {
+    priv zones: Map<EnvKey, Zone>,
+    priv blocks: Map<EnvKey, str>,
+    priv replacements: Map<str, Vec<(str, str)>>,
+}
+
+pub fn Zones.default() -> Zones {
+    Zones {
+        zones: Map.new<EnvKey, Zone>(),
+        blocks: Map.new<EnvKey, str>(),
+        replacements: Map.new<str, Vec<(str, str)>>(),
+    }
+}
+
+fn split_once_backslash(s: str) -> Option<(str, str)> {
+    let b = std.bytes.of_str(s)
+    for i in 0..b.len() {
+        if b[i] == 0x5C {
+            return .Some((s[0..i].clone(), s[i + 1..s.len()].clone()))
+        }
+    }
+    .None
+}
+
+pub fn Zones.load(set: packs.packs.PackSet) -> Zones needs { std.sys.Fs } fails { packs.Error } {
+    let out = Zones.default()
+    let files = set.files()
+    for i in 0..files.len() {
+        let (r, f) = files[i]
+        let cid = f.class_id
+        if cid != CLASS_FLAT && cid != CLASS_FRONTIER && cid != CLASS_TRANSITION && cid != 0x03033000 {
+            continue
+        }
+        let path = set.paks[r.pak].file_path(r.file)
+        let .Some((env, _)) = split_once_backslash(path) else {
+            continue
+        }
+        let buf = set.read(r)?
+        if cid == 0x03033000 {
+            let key = std.text.ascii_lower_str(packs.packs.block_name(path))
+            out.replacements.insert(key, replacements(buf.view_of())?)
+            continue
+        }
+        let (name, zone) = try {
+            read(buf.view_of())?
+        } catch {
+            packs.Error { msg } => fail packs.err("$path: $msg"),
+        }
+        let head = match packs.unpack.parse_head(buf.view_of()) {
+            .Some(.Ok(h)) => h,
+            .Some(.Err(e)) => fail e,
+            .None => fail packs.err("truncated zone $path"),
+        }
+        let block_class: str = if cid == CLASS_FLAT {
+            "gamectnblockinfoflat"
+        } else if cid == CLASS_FRONTIER {
+            "gamectnblockinfofrontier"
+        } else {
+            "gamectnblockinfotransition"
+        }
+        let ref_keys = head.ref_files.keys()
+        let found_block: Option<str> = .None
+        for ki in 0..ref_keys.len() {
+            if head.ref_path(path, ref_keys[ki]) is .Some(rp) {
+                if std.text.ascii_lower_str(rp).contains(block_class) {
+                    found_block = .Some(rp)
+                    break
+                }
+            }
+        }
+        let .Some(block) = found_block else {
+            fail packs.err("zone without block info: $path")
+        }
+        out.blocks.insert(env_key(env, packs.packs.block_name(block)), name.clone())
+        out.zones.insert(env_key(env, name), zone)
+    }
+    out
+}
+
+pub fn Zones.get(z: Zones, env: str, name: str) -> Option<Zone> {
+    if z.zones.lookup(env_key(env, name)) is .Some(zone) {
+        return .Some(zone)
+    }
+    if !name.starts_with("VoidTo") {
+        return .None
+    }
+    let to = name[6..name.len()].clone()
+    let .Some(target) = z.get(env, to) else {
+        return .None
+    }
+    if target is .Flat {
+        .Some(Zone.Frontier {
+            from: .None,
+            to: .Some(to),
+            height: 0,
+            top: 0,
+        })
+    } else {
+        .None
+    }
+}
+
+fn Zones.resolve(z: Zones, env: str, name: Option<str>) -> Zone fails { packs.Error } {
+    if name is .Some(n) {
+        if z.get(env, n) is .Some(zone) {
+            return zone
+        }
+    }
+    fail packs.err("unknown zone")
+}
+
+fn Zones.block_zone(z: Zones, env: str, block: str) -> (str, Zone) fails { packs.Error } {
+    let .Some(name) = z.blocks.lookup(env_key(env, block)) else {
+        fail packs.err("terrain block without zone: $env/$block")
+    }
+    let .Some(zone) = z.get(env, name) else {
+        fail packs.err("unknown terrain zone $name")
+    }
+    (name, zone)
+}
+
+pub fn Zones.terrain_matches(
+    z: Zones,
+    env: str,
+    column: packs.blockinfo.AutoTerrain,
+    rotation: u32,
+    block: str,
+    index: u32,
+    direction: u32,
+) -> bool fails { packs.Error } {
+    let (name, zone) = z.block_zone(env, block)?
+    let .Some(target) = column.target else {
+        fail packs.err("terrain column without target")
+    }
+    if std.text.eq_ignore_ascii_case(name, target) {
+        if zone is .Flat {
+            return true
+        }
+        if index == column.index {
+            let rotated = (column.dir + rotation) & 3
+            if direction == rotated {
+                return true
+            }
+            if zone is .Frontier { .. } {
+                if index == 4 || index == 13 {
+                    return true
+                }
+                if (index == 2 || index == 11) && direction == ((rotated + 2) & 3) {
+                    return true
+                }
+            }
+        }
+    }
+    if z.replacements.lookup(std.text.ascii_lower_str(env)) is .Some(pairs) {
+        for i in 0..pairs.len() {
+            let (base, repl) = pairs[i]
+            if std.text.eq_ignore_ascii_case(base, target) && std.text.eq_ignore_ascii_case(repl, name) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn Zones.transition_heights(
+    z: Zones,
+    env: str,
+    transition: Transition,
+    index: u32,
+    depth: u64,
+) -> [i32; 4] fails { packs.Error } {
+    if depth > z.zones.len() {
+        fail packs.err("cyclic transition genealogy")
+    }
+    let borders = transition.borders(z, env, index)?
+    let heights: [i32; 4] = [0i32; 4]
+    for i in 0..4u64 {
+        let border = borders[i]
+        let steps = Vec.with_capacity<Zone>(border.steps.len())
+        for j in 0..border.steps.len() {
+            steps.push(z.resolve(env, border.steps[j].clone())?)
+        }
+        if steps.is_empty() {
+            fail packs.err("empty transition border")
+        }
+        let last = steps[steps.len() - 1].clone()
+        let target: Zone = if border.kind == 4 {
+            match last {
+                .Frontier { to, .. } => z.resolve(env, to)?,
+                _ => fail packs.err("transition child is not a frontier"),
+            }
+        } else {
+            last.clone()
+        }
+        let high: i32 = 0
+        for j in 0..steps.len() {
+            high = high + steps[j].height()
+        }
+        let low = high - last.height()
+        heights[i] = match target {
+            .Flat => high,
+            .Frontier { .. } => {
+                let top = match last {
+                    .Frontier { top: t, .. } => t,
+                    _ => 0,
+                }
+                low + top
+            },
+            .Transition(tr) => {
+                let sub = z.transition_heights(env, tr, 0, depth + 1)?
+                let mn = sub[0]
+                if sub[1] < mn { mn = sub[1] }
+                if sub[2] < mn { mn = sub[2] }
+                if sub[3] < mn { mn = sub[3] }
+                low + mn
+            },
+        }
+    }
+    heights
+}
+
+struct Ids {
+    versioned: bool,
+    names: Vec<str>,
+}
+
+fn Ids.read(mut ids: Ids, mut r: gbx.reader.Reader) -> Option<str> fails { packs.Error } {
+    try {
+        if !ids.versioned {
+            if r.u32()? != 3 {
+                fail packs.err("unsupported id version")
+            }
+            ids.versioned = true
+        }
+        let id = r.u32()?
+        if id == std.u32.MAX {
+            return .None
+        }
+        if (id & 0xc000_0000) == 0 {
+            fail packs.err("numeric zone id $id")
+        }
+        let n = (id & 0x3fff_ffff).to_u64()
+        if n == 0 {
+            let name = r.string()?
+            ids.names.push(name.clone())
+            return .Some(name)
+        }
+        if n - 1 >= ids.names.len() {
+            fail packs.err("zone id $n not defined")
+        }
+        .Some(ids.names[n - 1].clone())
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn chunk(mut r: gbx.reader.Reader, id: u32) fails { packs.Error } {
+    let at = try {
+        r.u32()?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+    if at != id {
+        fail packs.err("expected zone chunk $id, found $at")
+    }
+}
+
+fn skippable(mut r: gbx.reader.Reader, id: u32) fails { packs.Error } {
+    chunk(mut r, id)?
+    try {
+        if r.u32()? != gbx.reader.SKIP {
+            fail packs.err("zone chunk $id is not skippable")
+        }
+        let size = r.u32()?.to_u64()
+        r.skip(size)?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn find_word_from(buf: [u8], from: u64, word: u32) -> Option<u64> {
+    if from > buf.len() || buf.len() - from < 4 {
+        return .None
+    }
+    let b0 = (word & 0xFF).to_u8()
+    let b1 = ((word >> 8) & 0xFF).to_u8()
+    let b2 = ((word >> 16) & 0xFF).to_u8()
+    let b3 = ((word >> 24) & 0xFF).to_u8()
+    let limit = buf.len() - 4
+    let p = from
+    while p <= limit {
+        if buf[p] == b0 && buf[p + 1] == b1 && buf[p + 2] == b2 && buf[p + 3] == b3 {
+            return .Some(p - from)
+        }
+        p = p + 1
+    }
+    .None
+}
+
+fn replacements(buf: [u8]) -> Vec<(str, str)> fails { packs.Error } {
+    let head = match packs.unpack.parse_head(buf) {
+        .Some(.Ok(h)) => h,
+        .Some(.Err(e)) => fail e,
+        .None => fail packs.err("truncated collection"),
+    }
+    let .Some(at) = find_word_from(buf, head.body_start, 0x0303301du32) else {
+        return []
+    }
+    let ids = packs.blockinfo.DefinedIds.scan(buf, head.body_start)
+    try {
+        let r = gbx.reader.Reader.new(buf)
+        r.skip(head.body_start + at + 4)?
+        let count = r.u32()?
+        if count >= 65536 {
+            fail packs.err("zone replacement count $count")
+        }
+        let out = Vec.with_capacity<(str, str)>(count.to_u64())
+        for _ in 0..count.to_u64() {
+            let .Some(base) = ids.read(mut r)? else {
+                fail packs.err("zone replacement without base")
+            }
+            let .Some(repl) = ids.read(mut r)? else {
+                fail packs.err("zone replacement without target")
+            }
+            out.push((base, repl))
+        }
+        out
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn read(buf: [u8]) -> (str, Zone) fails { packs.Error } {
+    let layout = packs.nodes.layout(buf)?
+    let class = layout.head.class_id
+    try {
+        let r = gbx.reader.Reader.new(buf)
+        r.skip(layout.head.body_start)?
+        let ids = Ids { versioned: false, names: [] }
+        chunk(mut r, 0x0305_c003u32)?
+        let _ = r.u32()?
+        let .Some(name) = ids.read(mut r)? else {
+            fail packs.err("zone without a name")
+        }
+        let _ = ids.read(mut r)?
+        let _ = r.u32()?
+        skippable(mut r, 0x0305_c004u32)?
+        chunk(mut r, 0x0305_c006u32)?
+        let _ = r.u32()?
+        chunk(mut r, 0x0305_c007u32)?
+        let _ = r.u32()?
+        chunk(mut r, 0x0305_c00bu32)?
+        let _ = ids.read(mut r)?
+        chunk(mut r, 0x0305_c00cu32)?
+        let _ = ids.read(mut r)?
+        let zone: Zone = match class {
+            CLASS_FLAT => .Flat,
+            CLASS_FRONTIER => {
+                chunk(mut r, 0x0305_e001u32)?
+                let _ = r.u32()?
+                let from = ids.read(mut r)?
+                let to = ids.read(mut r)?
+                chunk(mut r, 0x0305_e002u32)?
+                let height = r.i32()?
+                let top = r.i32()?
+                .Frontier { from, to, height, top }
+            },
+            CLASS_TRANSITION => .Transition(read_transition(mut r, mut ids)?),
+            _ => fail packs.err("class $class is not a zone"),
+        }
+        (name, zone)
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn read_transition(mut r: gbx.reader.Reader, mut ids: Ids) -> Transition fails { packs.Error } {
+    let transition = Transition.default()
+    try {
+        while true {
+            let cid = r.u32()?
+            if cid == gbx.reader.FACADE {
+                return transition
+            } else if cid == 0x0314_d000 {
+                let _ = r.u32()?
+            } else if cid == 0x0314_d004 || cid == 0x0314_d008 {
+                if cid == 0x0314_d008 {
+                    let _ = r.u32()?
+                }
+                for bi in 0..4u64 {
+                    transition.borders[bi].kind = r.u32()?
+                    if cid == 0x0314_d004 {
+                        let _ = ids.read(mut r)?
+                    }
+                    chunk(mut r, 0x0311_d002u32)?
+                    let count = r.u32()?
+                    if count >= 256 {
+                        fail packs.err("transition genealogy length $count")
+                    }
+                    let steps = Vec.with_capacity<Option<str>>(count.to_u64())
+                    for _ in 0..count.to_u64() {
+                        steps.push(ids.read(mut r)?)
+                    }
+                    transition.borders[bi].steps = move steps
+                    let _ = r.u32()?
+                    let _ = r.u32()?
+                    let _ = ids.read(mut r)?
+                    chunk(mut r, gbx.reader.FACADE)?
+                }
+            } else if cid == 0x0314_d005 {
+                let _ = r.u32()?
+                let _ = ids.read(mut r)?
+            } else if cid == 0x0314_d006 {
+                let _ = r.u32()?
+                transition.mode = r.u32()?
+            } else if cid == 0x0314_d007 {
+                let _ = r.u32()?
+                for si in 0..3u64 {
+                    transition.sub_zones[si] = ids.read(mut r)?
+                }
+            } else {
+                fail packs.err("unsupported transition chunk $cid")
+            }
+        }
+        transition
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+const PATTERNS: [[i32; 9]; 15] = [
+    [1, 1, 1, 1, 1, 1, 1, 1, 0],
+    [1, 1, 0, 1, 1, 1, 1, 1, 0],
+    [0, 1, 1, 1, 1, 1, 1, 1, 0],
+    [0, 1, 0, 1, 1, 1, 1, 1, 0],
+    [0, 1, 0, 1, 1, 1, 0, 1, 0],
+    [1, 1, 0, 1, 1, 0, 1, 1, 0],
+    [0, 1, 0, 1, 1, 0, 1, 1, 0],
+    [1, 1, 0, 1, 1, 0, 0, 1, 0],
+    [0, 1, 0, 1, 1, 0, 0, 1, 0],
+    [0, 0, 0, 1, 1, 0, 1, 1, 0],
+    [0, 0, 0, 1, 1, 0, 0, 1, 0],
+    [0, 1, 0, 0, 1, 0, 0, 1, 0],
+    [0, 0, 0, 0, 1, 0, 0, 1, 0],
+    [0, 0, 0, 0, 1, 0, 0, 0, 0],
+    [1, 1, 1, 1, 1, 1, 1, 1, 1],
+]
+
+const EDGES: [[i32; 3]; 5] = [
+    [0, 0, 0],
+    [0, 1, 1],
+    [1, 1, 0],
+    [0, 1, 0],
+    [1, 1, 1],
+]
+
+fn pattern(index: u32, dir: u32) -> [i32; 9] {
+    let grid: [i32; 9] = if index.to_u64() < 15 {
+        PATTERNS[index.to_u64()]
+    } else {
+        [-1i32; 9]
+    }
+    let out: [i32; 9] = [0i32; 9]
+    for i in 0..9u64 {
+        let row = i / 3
+        let col = i % 3
+        out[i] = match dir {
+            1 => grid[col * 3 + 2 - row],
+            2 => grid[8 - i],
+            3 => grid[(2 - col) * 3 + row],
+            _ => grid[i],
+        }
+    }
+    out
+}
+
+fn edge(grid: [i32; 9], face: u64) -> u64 {
+    let cells: [i32; 3] = match face {
+        0 => [grid[8], grid[5], grid[2]],
+        1 => [grid[2], grid[1], grid[0]],
+        2 => [grid[0], grid[3], grid[6]],
+        _ => [grid[6], grid[7], grid[8]],
+    }
+    for i in 0..5u64 {
+        if EDGES[i] == cells {
+            return i
+        }
+    }
+    5
+}
+
+@overflow(wrap)
+fn wrap_sub_u32(a: u32, b: u32) -> u32 {
+    a - b
+}
+
+@derive(Eq)
+pub enum Ground {
+    None,
+    Level(i32),
+    Frontier {
+        grid: [i32; 9],
+        low: Option<i32>,
+        high: i32,
+        side: i32,
+    },
+    Transition([i32; 4]),
+    Unsupported(str),
+}
+
+pub fn Ground.of(
+    zones: Zones,
+    env: str,
+    column: packs.blockinfo.AutoTerrain,
+    offset: i32,
+) -> Ground {
+    if column.steps.is_empty() {
+        return .None
+    }
+    let steps: Vec<Zone> = []
+    for i in 0..column.steps.len() {
+        match try zones.resolve(env, column.steps[i].clone()) {
+            .Ok(z) => steps.push(z),
+            .Err(packs.Error { msg }) => return .Unsupported(msg),
+        }
+    }
+    let heights = Vec.with_capacity<i32>(steps.len())
+    let h: i32 = 0
+    for i in 0..steps.len() {
+        h = h + steps[i].height()
+        heights.push(h)
+    }
+    let high = heights[heights.len() - 1] + offset
+    let low: Option<i32> = if heights.len() >= 2 {
+        .Some(heights[heights.len() - 2] + offset)
+    } else {
+        .None
+    }
+    let top: i32 = match steps[steps.len() - 1] {
+        .Frontier { top: t, .. } => t,
+        _ => 0,
+    }
+    let resolved = try zones.resolve(env, column.target.clone())
+    match resolved {
+        .Ok(.Flat) => .Level(high),
+        .Ok(.Frontier { .. }) => .Frontier {
+            grid: pattern(column.index, column.dir),
+            low,
+            high,
+            side: (low ?? offset) + top,
+        },
+        .Ok(.Transition(tr)) => {
+            match try zones.transition_heights(env, tr, column.index, 0) {
+                .Ok(th) => {
+                    let out: [i32; 4] = [0i32; 4]
+                    let base = low ?? offset
+                    for face in 0..4u64 {
+                        let idx = (wrap_sub_u32(face.to_u32(), column.dir) & 3).to_u64()
+                        out[face] = base + th[idx]
+                    }
+                    .Transition(out)
+                },
+                .Err(packs.Error { msg }) => .Unsupported(msg),
+            }
+        },
+        .Err(packs.Error { msg }) => .Unsupported(msg),
+    }
+}
+
+pub fn Ground.contains(g: Ground, y: i32, face: u64) -> bool fails { packs.Error } {
+    if face >= 4 {
+        return false
+    }
+    match g {
+        .None => false,
+        .Level(height) => y == height,
+        .Transition(heights) => y == heights[face],
+        .Frontier { grid, low, high, side } => {
+            let e = edge(grid, face)
+            let expected: i32 = if e == 4 {
+                high
+            } else if e == 0 {
+                let .Some(l) = low else {
+                    fail packs.err("single-step frontier ground")
+                }
+                l
+            } else {
+                side
+            }
+            y == expected
+        },
+        .Unsupported(reason) => fail packs.err("ground zone not supported: $reason"),
+    }
+}
+
+test "zones_pattern_and_edge_and_ground" {
+    let p0 = pattern(14, 0)
+    assert p0 == [1, 1, 1, 1, 1, 1, 1, 1, 1]
+    assert edge(p0, 0) == 4
+    assert edge(p0, 1) == 4
+    assert edge(p0, 2) == 4
+    assert edge(p0, 3) == 4
+
+    // Rotation 4x of pattern 0 returns original
+    let r1 = pattern(0, 1)
+    let r2 = pattern(0, 2)
+    let r3 = pattern(0, 3)
+    assert r1 != PATTERNS[0]
+    assert r2[8] == PATTERNS[0][0]
+    assert r3[0] == PATTERNS[0][6]
+
+    let g_level = Ground.Level(5)
+    assert g_level.contains(5, 0)?
+    assert !g_level.contains(4, 0)?
+    assert !g_level.contains(5, 4)?
+
+    let g_front = Ground.Frontier {
+        grid: pattern(14, 0),
+        low: .Some(1),
+        high: 3,
+        side: 2,
+    }
+    assert g_front.contains(3, 0)?
+    assert !g_front.contains(2, 0)?
+}

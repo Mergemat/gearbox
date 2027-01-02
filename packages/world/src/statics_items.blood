@@ -1,0 +1,57 @@
+namespace world.statics.items
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Solid,
+    Gate,
+    Waypoint(Option<u32>),
+    DecorationWaypoint,
+}
+
+pub fn Kind.attributes(k: Kind, mut next_gate: u32) -> (engine.static_world.Entity, u8, engine.collision.ItemEvents) {
+    match k {
+        .Solid => (engine.static_world.Entity.None, engine.static_world.LAYER_STATIC, engine.collision.ITEM_EVENTS_NONE),
+        .Gate => {
+            let gate = next_gate
+            next_gate = next_gate + 1
+            (engine.static_world.Entity.Gate(gate), engine.static_world.LAYER_GATE, engine.collision.ITEM_EVENTS_NONE)
+        },
+        .Waypoint(id) => (
+            engine.static_world.Entity.Waypoint(id),
+            engine.static_world.LAYER_TRIGGER,
+            engine.collision.ITEM_EVENTS_CONTACT_TIME,
+        ),
+        .DecorationWaypoint => (
+            engine.static_world.Entity.Waypoint(.None),
+            engine.static_world.LAYER_TRIGGER,
+            engine.collision.ITEM_EVENTS_NONE,
+        ),
+    }
+}
+
+@derive(Copy)
+pub struct ItemSpec {
+    pub kind: Kind = Kind.Solid,
+    pub shape: u32 = 0,
+    pub transform: engine.math.Iso = engine.math.ISO_IDENTITY,
+}
+
+test "only_gates_consume_gate_ids_and_only_course_waypoints_request_contact_times" {
+    let next: u32 = 0
+    let (e0, l0, f0) = Kind.Gate.attributes(mut next)
+    assert e0 == engine.static_world.Entity.Gate(0)
+    assert l0 == engine.static_world.LAYER_GATE
+    assert f0 == engine.collision.ITEM_EVENTS_NONE
+    let (e1, l1, f1) = Kind.Waypoint(.Some(4u32)).attributes(mut next)
+    assert e1 == engine.static_world.Entity.Waypoint(.Some(4u32))
+    assert l1 == engine.static_world.LAYER_TRIGGER
+    assert f1 == engine.collision.ITEM_EVENTS_CONTACT_TIME
+    let (e2, l2, f2) = Kind.DecorationWaypoint.attributes(mut next)
+    assert e2 == engine.static_world.Entity.Waypoint(.None)
+    assert l2 == engine.static_world.LAYER_TRIGGER
+    assert f2 == engine.collision.ITEM_EVENTS_NONE
+    let (e3, l3, f3) = Kind.Gate.attributes(mut next)
+    assert e3 == engine.static_world.Entity.Gate(1)
+    assert l3 == engine.static_world.LAYER_GATE
+    assert f3 == engine.collision.ITEM_EVENTS_NONE
+}

@@ -1,0 +1,94 @@
+namespace engine.collision
+
+@derive(Copy, Eq, Show)
+pub struct Lists {
+    pub raw: u8 = 0,
+}
+
+pub const LISTS_SURFACES: Lists = Lists { raw: 1 }
+pub const LISTS_CONTINUOUS: Lists = Lists { raw: 2 }
+pub const LISTS_DISCRETE: Lists = Lists { raw: 4 }
+pub const LISTS_ALL: Lists = Lists { raw: 7 }
+
+@inline pub fn Lists.from_bits(bits: u8) -> Lists { Lists { raw: bits } }
+@inline pub fn Lists.bits(f: Lists) -> u8 { f.raw }
+@inline pub fn Lists.contains(f: Lists, flag: Lists) -> bool { (f.raw & flag.raw) == flag.raw }
+@inline pub fn Lists.intersects(f: Lists, flags: Lists) -> bool { (f.raw & flags.raw) != 0 }
+@inline pub fn Lists.set(mut f: Lists, flag: Lists, enabled: bool) {
+    if enabled {
+        f.raw = f.raw | flag.raw
+    } else {
+        f.raw = f.raw & (flag.raw ^ std.u8.MAX)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ItemFlags {
+    pub raw: u32 = 0,
+}
+
+pub const ITEM_FLAGS_NONE: ItemFlags = ItemFlags { raw: 0 }
+
+@inline pub fn ItemFlags.from_bits(bits: u32) -> ItemFlags { ItemFlags { raw: bits } }
+@inline pub fn ItemFlags.bits(f: ItemFlags) -> u32 { f.raw }
+@inline pub fn ItemFlags.contains(f: ItemFlags, flag: ItemFlags) -> bool { (f.raw & flag.raw) == flag.raw }
+@inline pub fn ItemFlags.intersects(f: ItemFlags, flags: ItemFlags) -> bool { (f.raw & flags.raw) != 0 }
+@inline pub fn ItemFlags.set(mut f: ItemFlags, flag: ItemFlags, enabled: bool) {
+    if enabled {
+        f.raw = f.raw | flag.raw
+    } else {
+        f.raw = f.raw & (flag.raw ^ std.u32.MAX)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ItemEvents {
+    pub raw: u8 = 0,
+}
+
+pub const ITEM_EVENTS_NONE: ItemEvents = ItemEvents { raw: 0 }
+pub const ITEM_EVENTS_CONTACT_TIME: ItemEvents = ItemEvents { raw: 2 }
+
+@inline pub fn ItemEvents.from_bits(bits: u8) -> ItemEvents { ItemEvents { raw: bits } }
+@inline pub fn ItemEvents.bits(f: ItemEvents) -> u8 { f.raw }
+@inline pub fn ItemEvents.contains(f: ItemEvents, flag: ItemEvents) -> bool { (f.raw & flag.raw) == flag.raw }
+@inline pub fn ItemEvents.intersects(f: ItemEvents, flags: ItemEvents) -> bool { (f.raw & flags.raw) != 0 }
+@inline pub fn ItemEvents.set(mut f: ItemEvents, flag: ItemEvents, enabled: bool) {
+    if enabled {
+        f.raw = f.raw | flag.raw
+    } else {
+        f.raw = f.raw & (flag.raw ^ std.u8.MAX)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ContactFlags {
+    pub raw: u32 = 0,
+}
+
+pub const CONTACT_FLAGS_NONE: ContactFlags = ContactFlags { raw: 0 }
+pub const CONTACT_FLAGS_FACE: ContactFlags = ContactFlags { raw: 1 }
+pub const CONTACT_FLAGS_OTHER_POINT: ContactFlags = ContactFlags { raw: 2 }
+
+@inline pub fn ContactFlags.from_bits(bits: u32) -> ContactFlags { ContactFlags { raw: bits } }
+@inline pub fn ContactFlags.bits(f: ContactFlags) -> u32 { f.raw }
+@inline pub fn ContactFlags.contains(f: ContactFlags, flag: ContactFlags) -> bool { (f.raw & flag.raw) == flag.raw }
+@inline pub fn ContactFlags.intersects(f: ContactFlags, flags: ContactFlags) -> bool { (f.raw & flags.raw) != 0 }
+@inline pub fn ContactFlags.set(mut f: ContactFlags, flag: ContactFlags, enabled: bool) {
+    if enabled {
+        f.raw = f.raw | flag.raw
+    } else {
+        f.raw = f.raw & (flag.raw ^ std.u32.MAX)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SkipMaterial {
+    pub raw: u8 = 255,
+}
+
+pub const SKIP_MATERIAL_NONE: SkipMaterial = SkipMaterial { raw: 255 }
+
+@inline pub fn SkipMaterial.from_id(material: u8) -> SkipMaterial { SkipMaterial { raw: material } }
+@inline pub fn SkipMaterial.id(s: SkipMaterial) -> u8 { s.raw }
+@inline pub fn SkipMaterial.skips(s: SkipMaterial, material: u8) -> bool { s.raw == material }

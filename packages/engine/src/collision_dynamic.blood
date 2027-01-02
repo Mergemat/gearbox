@@ -1,0 +1,95 @@
+namespace engine.collision
+
+const REBALANCE_THRESHOLD: u32 = 200
+
+pub fn CollisionWorld.update_continuous(mut cw: CollisionWorld, mut items: Vec<DynamicItem>) {
+    cw.continuous_entries = RANGE_U32_EMPTY
+    let i: u64 = 0
+    while i < cw.continuous_items.len() {
+        let id = cw.continuous_items[i]
+        let idx = id.index()
+        items[idx].entry_count = 0
+        if items[idx].layer == 0 {
+            items[idx].entry_start = std.u16.MAX
+        } else {
+            assert false
+        }
+        i = i + 1
+    }
+}
+
+pub fn CollisionWorld.rebuild_entries(
+    cw: CollisionWorld,
+    world: engine.world.World,
+    state: engine.world.State,
+) -> (Vec<ShapeEntry>, Vec<(u32, u16, u16)>) {
+    let out: Vec<ShapeEntry> = []
+    let ranges: Vec<(u32, u16, u16)> = []
+    let i: u64 = 0
+    while i < cw.discrete_items.len() {
+        let id = cw.discrete_items[i]
+        if add_item_entries(world, state, id, mut out) is .Some(pair) {
+            ranges.push((id.raw, pair.0, pair.1))
+        }
+        i = i + 1
+    }
+    (out, ranges)
+}
+
+pub fn CollisionWorld.dynamic_update(mut cw: CollisionWorld) {
+    if cw.dynamic_items.len() > REBALANCE_THRESHOLD.to_u64() && cw.dynamic_dirty == 0 {
+        assert false
+    }
+    if cw.dynamic_dirty != 0 {
+        assert false
+    }
+    if !cw.dynamic_items.is_empty() {
+        assert false
+    }
+    cw.updated_surfaces = RANGE_U32_EMPTY
+    cw.updated_tree_nodes.clear()
+}
+
+pub fn CollisionWorld.world_update(mut cw: CollisionWorld, mut items: Vec<DynamicItem>) {
+    if cw.static_dirty != 0 {
+        assert false
+    }
+    cw.dynamic_update()
+    let i: u64 = 0
+    while i < cw.discrete_items.len() {
+        let id = cw.discrete_items[i]
+        let idx = id.index()
+        let item = items[idx]
+        item.pos = item.iso.pos
+        item.quat = engine.math.Quat.from_mat3(item.iso.rot)
+        item.cached_body = std.u32.MAX
+        items[idx] = item
+        i = i + 1
+    }
+    if !cw.continuous_items.is_empty() {
+        assert false
+    }
+}
+
+pub fn add_item_entries(
+    world: engine.world.World,
+    state: engine.world.State,
+    id: engine.ids.DynamicItemId,
+    mut out: Vec<ShapeEntry>,
+) -> Option<(u16, u16)> {
+    let item = state.dynamic_item[id.index()]
+    if item.layer == 0 {
+        return .None
+    }
+    let start = out.len()
+    engine.shape.add_entries(
+        world,
+        state,
+        item.shape,
+        item.iso,
+        .Some(engine.ids.ItemId.Dynamic(id)),
+        std.u32.MAX.to_u64(),
+        mut out,
+    )
+    .Some((start.to_u16(), (out.len() - start).to_u16()))
+}

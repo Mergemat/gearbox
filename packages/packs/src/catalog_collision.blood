@@ -1,0 +1,384 @@
+namespace packs.catalog
+
+@derive(Copy, Eq)
+enum MeshCollision {
+    Generated,
+    Ignored,
+}
+
+enum StaticFile {
+    Model(EntModel),
+    Mesh {
+        mesh: packs.prefab.NodeLink<u64>,
+        head: packs.unpack.GbxHead,
+        generated: Option<EntModel>,
+    },
+}
+
+fn generates_mesh_collision(so: packs.prefab.StaticObject) -> bool {
+    so.mesh_collidable && (so.shape is .Null) && !(so.mesh is .Null)
+}
+
+fn with_source(move model: EntModel, path: str) -> EntModel {
+    match model {
+        .Static { shape, mesh_collidable, source: _ } => EntModel.Static {
+            shape,
+            mesh_collidable,
+            source: .Some(path.clone()),
+        },
+        other => other,
+    }
+}
+
+fn Crawler.read_collision<T>(
+    c: Crawler,
+    path: str,
+    class: u32,
+    decode: |packs.prefab.Ctx, mut gbx.reader.Reader| -> T fails E,
+) -> (T, packs.unpack.GbxHead) needs { std.sys.Fs } fails { packs.Error, E } {
+    let (buf, layout) = c.read(path)?
+    if layout.head.class_id != class {
+        fail packs.err("expected collision class $class, got ${layout.head.class_id}")
+    }
+    let body_start = layout.head.body_start
+    let head = layout.head.clone()
+    let ctx = packs.prefab.Ctx.new(buf.view_of(), layout, path)
+    let reader = gbx.reader.Reader.new(buf.view_of())
+    try {
+        reader.skip(body_start)?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+    let val = decode(ctx, mut reader)?
+    (val, head)
+}
+
+fn Crawler.shape_file(mut c: Crawler, path: str) -> Option<u64> needs { std.sys.Fs } {
+    let key = packs.packs.path_key(path)
+    if c.shape_files.lookup(key) is .Some(id) {
+        return id
+    }
+    let res: Result<(packs.surface.Surface, packs.unpack.GbxHead), packs.Error> = try {
+        c.read_collision(path, 0x0900c000) { ctx, mut r => ctx.surface(mut r)? }?
+    }
+    let id: Option<u64> = match res {
+        .Ok((surface, head)) => .Some(c.add_surface(move surface, path.clone(), head, path)),
+        .Err(e) => {
+            c.cat.index.errors.push("$path: ${e.msg}")
+            .None
+        },
+    }
+    c.shape_files.insert(key, id)
+    id
+}
+
+fn Crawler.static_object(
+    mut c: Crawler,
+    move so: packs.prefab.StaticObject,
+    owner: str,
+    head: packs.unpack.GbxHead,
+    source: str,
+    collision: MeshCollision,
+) -> EntModel needs { std.sys.Fs } {
+    if generates_mesh_collision(so) {
+        return match collision {
+            .Generated => c.mesh_static(owner, so.mesh, head, source),
+            .Ignored => EntModel.None,
+        }
+    }
+    let shape: Option<u64> = match so.shape {
+        .Inline(s) => .Some(c.add_surface(move s, source, head, owner)),
+        .External(p) => c.shape_file(p),
+        .Earlier(index) => {
+            let result: Result<packs.surface.Surface, packs.Error> = try c.inline_surface(owner, index)
+            match result {
+                .Ok(s) => .Some(c.add_surface(move s, source, head, owner)),
+                .Err(e) => {
+                    c.cat.index.errors.push("$owner: ${e.msg}")
+                    .None
+                },
+            }
+        },
+        .Null => return EntModel.None,
+    }
+    EntModel.Static {
+        shape,
+        mesh_collidable: so.mesh_collidable,
+        source: .None,
+    }
+}
+
+fn Crawler.mesh_static(
+    mut c: Crawler,
+    owner: str,
+    mesh: packs.prefab.NodeLink<u64>,
+    head: packs.unpack.GbxHead,
+    source: str,
+) -> EntModel needs { std.sys.Fs } {
+    let res: Result<packs.surface.Surface, packs.Error> = try c.mesh_collision(owner, mesh)
+    let shape: Option<u64> = match res {
+        .Ok(s) => {
+            if s.surf is .Some(_) {
+                .Some(c.add_surface(move s, source, head, owner))
+            } else {
+                return EntModel.None
+            }
+        },
+        .Err(e) => {
+            c.cat.index.errors.push("$owner: mesh collision: ${e.msg}")
+            .None
+        },
+    }
+    EntModel.Static {
+        shape,
+        mesh_collidable: true,
+        source: .None,
+    }
+}
+
+fn Crawler.inline_surface(
+    c: Crawler,
+    path: str,
+    index: u32,
+) -> packs.surface.Surface needs { std.sys.Fs } fails { packs.Error } {
+    let (buf, l) = c.read(path)?
+    let node_opt: Option<packs.nodes.NodeSpan> = .None
+    for i in 0..l.nodes.len() {
+        if l.nodes[i].index == index {
+            node_opt = .Some(l.nodes[i])
+            break
+        }
+    }
+    let .Some(n) = node_opt else {
+        fail packs.err("missing shape node $index")
+    }
+    if n.class_id != 0x0900c000 {
+        fail packs.err("shared shape class ${n.class_id}")
+    }
+    let ctx = packs.prefab.Ctx.new(buf.view_of(), l, path)
+    let r = gbx.reader.Reader.new(buf.view_of())
+    try {
+        r.skip(n.start)?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+    ctx.surface(mut r)?
+}
+
+fn Crawler.inline_static_object(
+    mut c: Crawler,
+    path: str,
+    index: u32,
+    source: str,
+) -> EntModel needs { std.sys.Fs } fails { packs.Error } {
+    let key = NodeKey { path: packs.packs.path_key(path), index }
+    if c.shared_statics.lookup(key) is .Some(model) {
+        return model
+    }
+    let (buf, l) = c.read(path)?
+    let node_opt: Option<packs.nodes.NodeSpan> = .None
+    for i in 0..l.nodes.len() {
+        if l.nodes[i].index == index {
+            node_opt = .Some(l.nodes[i])
+            break
+        }
+    }
+    let .Some(n) = node_opt else {
+        fail packs.err("missing static object node $index")
+    }
+    if n.class_id != 0x09159000 {
+        fail packs.err("shared static object class ${n.class_id}")
+    }
+    let head = l.head.clone()
+    let ctx = packs.prefab.Ctx.new(buf.view_of(), l, path)
+    let r = gbx.reader.Reader.new(buf.view_of())
+    try {
+        r.skip(n.start)?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+    let object = ctx.static_object(mut r)?
+    let model = c.static_object(move object, path, head, source, MeshCollision.Generated)
+    c.shared_statics.insert(key, model.clone())
+    model
+}
+
+fn Crawler.mesh_collision(
+    mut c: Crawler,
+    owner: str,
+    mesh: packs.prefab.NodeLink<u64>,
+) -> packs.surface.Surface needs { std.sys.Fs } fails { packs.Error } {
+    let path = match mesh {
+        .External(p) => p.clone(),
+        _ => owner.clone(),
+    }
+    let (buf, l) = c.read(path)?
+    let start: u64 = match mesh {
+        .Inline(st) => st,
+        .External(_) => l.head.body_start,
+        .Earlier(index) => {
+            let found: Option<u64> = .None
+            for i in 0..l.nodes.len() {
+                if l.nodes[i].index == index {
+                    found = .Some(l.nodes[i].start)
+                    break
+                }
+            }
+            let .Some(st) = found else {
+                fail packs.err("missing mesh node $index")
+            }
+            st
+        },
+        .Null => fail packs.err("collidable static object has no mesh"),
+    }
+    let ctx = packs.prefab.Ctx.new(buf.view_of(), l, path)
+    packs.solid.collision(ctx, start) { p => c.crystal_material(p)? }?
+}
+
+fn Crawler.dyna(
+    mut c: Crawler,
+    move d: packs.prefab.DynaObject,
+    owner: str,
+    head: packs.unpack.GbxHead,
+    source: str,
+    file: Option<str>,
+) -> EntModel needs { std.sys.Fs } {
+    let dyna_shape: Option<u64> = match d.dyna_shape {
+        .Inline(s) => .Some(c.add_surface(move s, "${source}#dyna", head, owner)),
+        .External(p) => c.shape_file(p),
+        _ => .None,
+    }
+    let static_shape: Option<u64> = match d.static_shape {
+        .Inline(s) => .Some(c.add_surface(move s, "${source}#static", head, owner)),
+        .External(p) => c.shape_file(p),
+        _ => .None,
+    }
+    EntModel.Dyna {
+        dyna_shape,
+        static_shape,
+        is_static: d.is_static,
+        source: file.clone(),
+    }
+}
+
+fn Crawler.dyna_file(mut c: Crawler, path: str) -> EntModel needs { std.sys.Fs } {
+    let res: Result<(packs.prefab.DynaObject, packs.unpack.GbxHead), packs.Error> = try {
+        c.read_collision(path, 0x09144000) { ctx, mut r => ctx.dyna_object(mut r)? }?
+    }
+    match res {
+        .Ok((d, head)) => c.dyna(move d, path, head, path.clone(), .Some(path.clone())),
+        .Err(e) => {
+            c.cat.index.errors.push("$path: ${e.msg}")
+            EntModel.Other {
+                class_id: .Some(0x09144000),
+                path: .Some(path.clone()),
+            }
+        },
+    }
+}
+
+fn Crawler.static_file(
+    mut c: Crawler,
+    path: str,
+    collision: MeshCollision,
+) -> EntModel needs { std.sys.Fs } {
+    let key = packs.packs.path_key(path)
+    let file = match c.static_files.lookup(key) {
+        .Some(f) => f,
+        .None => {
+            let f = c.load_static_file(path)
+            c.static_files.insert(key.clone(), f.clone())
+            f
+        },
+    }
+    match file {
+        .Model(model) => model,
+        .Mesh { mesh, head, generated } => match collision {
+            .Ignored => EntModel.None,
+            .Generated => match generated {
+                .Some(model) => model,
+                .None => {
+                    let model = with_source(
+                        c.mesh_static(path, mesh.clone(), head, "${path}#shape"),
+                        path,
+                    )
+                    c.static_files.insert(
+                        key,
+                        StaticFile.Mesh {
+                            mesh,
+                            head,
+                            generated: .Some(model.clone()),
+                        },
+                    )
+                    model
+                },
+            },
+        },
+    }
+}
+
+fn Crawler.load_static_file(mut c: Crawler, path: str) -> StaticFile needs { std.sys.Fs } {
+    let res: Result<(packs.prefab.StaticObject, packs.unpack.GbxHead), packs.Error> = try {
+        c.read_collision(path, 0x09159000) { ctx, mut r => ctx.static_object(mut r)? }?
+    }
+    match res {
+        .Ok((so, head)) => {
+            if generates_mesh_collision(so) {
+                StaticFile.Mesh {
+                    mesh: so.mesh,
+                    head,
+                    generated: .None,
+                }
+            } else {
+                StaticFile.Model(with_source(
+                    c.static_object(move so, path, head, "${path}#shape", MeshCollision.Ignored),
+                    path,
+                ))
+            }
+        },
+        .Err(e) => {
+            c.cat.index.errors.push("$path: ${e.msg}")
+            StaticFile.Model(EntModel.Other {
+                class_id: .Some(0x09159000),
+                path: .Some(path.clone()),
+            })
+        },
+    }
+}
+
+fn Crawler.veget_file(mut c: Crawler, path: str) -> EntModel needs { std.sys.Fs } {
+    let key = packs.packs.path_key(path)
+    if c.shape_files.lookup(key) is .Some(id) {
+        return match id {
+            .Some(sid) => EntModel.Surface(sid),
+            .None => EntModel.None,
+        }
+    }
+    let res: Result<Option<u64>, packs.Error> = try {
+        let (buf, l) = c.read(path)?
+        let head = l.head.clone()
+        let ctx = packs.prefab.Ctx.new(buf.view_of(), l, path)
+        let (surface_opt, params) = packs.veget.collision(ctx)?
+        match surface_opt {
+            .Some(s) => {
+                let id = c.add_surface(move s, path.clone(), head, path)
+                c.cat.index.surfaces[id - c.id_base].extra_refs = 1
+                c.cat.index.surfaces[id - c.id_base].tree = .Some(params)
+                .Some(id)
+            },
+            .None => .None,
+        }
+    }
+    let id: Option<u64> = match res {
+        .Ok(opt_id) => opt_id,
+        .Err(e) => {
+            c.cat.index.errors.push("$path: ${e.msg}")
+            .None
+        },
+    }
+    c.shape_files.insert(key, id)
+    match id {
+        .Some(sid) => EntModel.Surface(sid),
+        .None => EntModel.None,
+    }
+}

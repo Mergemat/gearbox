@@ -1,0 +1,143 @@
+namespace engine.collision.profile
+
+const TINY: f32 = 1.0e-10
+const FLOOR_BLEND: f32 = 0.1
+
+fn normalise(v: engine.math.Vec3, square: f32) -> engine.math.Vec3 {
+    if square > TINY && std.f32.MAX > square {
+        v.scale(1.0 / std.f32.sqrt(square))
+    } else {
+        v
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PipeProfile {
+    pub radius: f32 = 0.0,
+    pub height: f32 = 0.0,
+    pub inner: f32 = 0.0,
+    pub outer: f32 = 0.0,
+    pub tilt: f32 = 0.0,
+}
+
+pub fn PipeProfile.contact_normal(
+    p: PipeProfile,
+    point: engine.math.Vec3,
+    axis_start: engine.math.Vec3,
+    axis_end: engine.math.Vec3,
+    mut normal: engine.math.Vec3,
+    mut velocity: engine.math.Vec3,
+) -> u32 {
+    let old = normal
+    let r1 = p.height * p.inner
+    let r2 = p.height * p.outer
+    let sc = engine.math.sincos(p.tilt)
+    let tilt_sine = sc.0
+    let delta = axis_end.sub(axis_start)
+    let floor = if r1 > std.f32.abs(delta.x) {
+        let n = normalise(
+            engine.math.Vec3.new(0.0, delta.y, delta.z),
+            delta.y * delta.y + 0.0 + delta.z * delta.z,
+        )
+        normal = n.neg()
+        !(normal.y > tilt_sine)
+    } else if r2 > std.f32.abs(delta.x) {
+        let n = normalise(
+            engine.math.Vec3.new(0.0, delta.y, delta.z),
+            delta.y * delta.y + 0.0 + delta.z * delta.z,
+        )
+        let square = 1.0 - r2 * r2 / (p.height * p.height)
+        if 0.0 > square {
+            assert false
+        }
+        let t = std.f32.sqrt(square) * p.radius
+        let y = n.y * t
+        let z = n.z * t
+        let sign: f32 = if (std.f32.to_bits(delta.x) >> 31) == 0 { 1.0 } else { -1.0 }
+        if delta.y > 0.0 {
+            y = delta.y
+        }
+        let n2 = engine.math.Vec3.new(sign * r1 - delta.x, y - delta.y, z - delta.z)
+        normal = normalise(n2, n2.y * n2.y + n2.x * n2.x + n2.z * n2.z)
+        !(normal.y > tilt_sine)
+    } else {
+        true
+    }
+    if floor {
+        let n = engine.math.Vec3.new(point.x - axis_end.x, 0.0, (point.z - axis_end.z) * FLOOR_BLEND)
+        normal = normalise(n, n.x * n.x + 0.0 + n.z * n.z)
+    }
+    let n = normal
+    let alignment = n.x * old.x + old.y * n.y + n.z * old.z
+    if FLOOR_BLEND > alignment {
+        normal = old
+    } else {
+        let vv = n.x * velocity.x + n.y * velocity.y + n.z * velocity.z
+        velocity = engine.math.Vec3.new(n.x * vv, vv * n.y, n.z * vv)
+    }
+    if floor { 3u32 } else { 1u32 }
+}
+
+@derive(Eq)
+pub struct HeightField {
+    pub planes: Vec<[f32; 4]> = [],
+    pub origin: [f32; 2] = [0.0, 0.0],
+    pub cells: [u32; 2] = [0, 0],
+    pub inverse_cell: [f32; 2] = [0.0, 0.0],
+    pub cell_size: [f32; 2] = [0.0, 0.0],
+}
+
+pub fn height_at(
+    planes: [[f32; 4]],
+    origin: [f32; 2],
+    cells: [u32; 2],
+    inverse_cell: [f32; 2],
+    cell_size: [f32; 2],
+    point: engine.math.Vec3,
+) -> f32 {
+    let fx = point.x - origin[0]
+    let fz = point.z - origin[1]
+    let i_raw = engine.math.cvtt(engine.numeric.floorf(fx * inverse_cell[0]))
+    let max_i = engine.numeric.wrap_sub_u32(cells[0], 1).to_i32()
+    let i = if i_raw > 0 { if i_raw < max_i { i_raw } else { max_i } } else { 0i32 }
+    let j_raw = engine.math.cvtt(engine.numeric.floorf(fz * inverse_cell[1]))
+    let max_j = engine.numeric.wrap_sub_u32(cells[1], 1).to_i32()
+    let j = if j_raw > 0 { if j_raw < max_j { j_raw } else { max_j } } else { 0i32 }
+    let lx = fx - i.to_u32().to_f32() * cell_size[0]
+    let lz = fz - j.to_u32().to_f32() * cell_size[1]
+    let tri: u32 = if !(lx > lz) { 1 } else { 0 }
+    let row_off = engine.numeric.wrap_add_u32(engine.numeric.wrap_mul_u32(cells[0], j.to_u32()), i.to_u32())
+    let index = engine.numeric.wrap_add_u32(engine.numeric.wrap_mul_u32(row_off, 2), tri)
+    let plane = planes[index.to_u64()]
+    point.y - (point.y * plane[1] + point.x * plane[0] + point.z * plane[2] + plane[3]) * plane[1]
+}
+
+@inline
+pub fn height_at_planes(
+    planes: [engine.water.surface.Plane],
+    origin: [f32; 2],
+    cells: [u32; 2],
+    inverse_cell: [f32; 2],
+    cell_size: [f32; 2],
+    point: engine.math.Vec3,
+) -> f32 {
+    let fx = point.x - origin[0]
+    let fz = point.z - origin[1]
+    let i_raw = engine.math.cvtt(engine.numeric.floorf(fx * inverse_cell[0]))
+    let max_i = engine.numeric.wrap_sub_u32(cells[0], 1).to_i32()
+    let i = if i_raw > 0 { if i_raw < max_i { i_raw } else { max_i } } else { 0i32 }
+    let j_raw = engine.math.cvtt(engine.numeric.floorf(fz * inverse_cell[1]))
+    let max_j = engine.numeric.wrap_sub_u32(cells[1], 1).to_i32()
+    let j = if j_raw > 0 { if j_raw < max_j { j_raw } else { max_j } } else { 0i32 }
+    let lx = fx - i.to_u32().to_f32() * cell_size[0]
+    let lz = fz - j.to_u32().to_f32() * cell_size[1]
+    let tri: u32 = if !(lx > lz) { 1 } else { 0 }
+    let row_off = engine.numeric.wrap_add_u32(engine.numeric.wrap_mul_u32(cells[0], j.to_u32()), i.to_u32())
+    let index = engine.numeric.wrap_add_u32(engine.numeric.wrap_mul_u32(row_off, 2), tri)
+    let plane = planes[index.to_u64()]
+    point.y - (point.y * plane.normal.y + point.x * plane.normal.x + point.z * plane.normal.z + plane.offset) * plane.normal.y
+}
+
+pub fn HeightField.height(hf: HeightField, point: engine.math.Vec3) -> f32 {
+    height_at(hf.planes, hf.origin, hf.cells, hf.inverse_cell, hf.cell_size, point)
+}

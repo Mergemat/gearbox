@@ -1,0 +1,230 @@
+namespace engine.collision
+
+@derive(Copy, Eq, Show)
+pub struct RangeU32 {
+    pub start: u32 = 0,
+    pub end: u32 = 0,
+}
+
+pub const RANGE_U32_EMPTY: RangeU32 = RangeU32 { start: 0, end: 0 }
+
+@inline pub fn RangeU32.new(start: u32, end: u32) -> RangeU32 { RangeU32 { start, end } }
+@inline pub fn RangeU32.is_empty(r: RangeU32) -> bool { r.start >= r.end }
+@inline pub fn RangeU32.len(r: RangeU32) -> u32 { if r.end > r.start { r.end - r.start } else { 0 } }
+
+@derive(Eq, Show)
+pub struct CollisionWorld {
+    pub merge_pass: u32 = 0,
+    pub post_filter: u64 = 0,
+    pub static_dirty: u32 = 0,
+    pub warp_item: Option<engine.ids.ItemId> = .None,
+    pub warp_bounds: engine.math.Aabb = engine.math.AABB_ZERO,
+    pub warp_surfaces: RangeU32 = RANGE_U32_EMPTY,
+    pub warp_boxes: Vec<engine.math.Aabb> = [],
+    pub dynamic_surfaces: RangeU32 = RANGE_U32_EMPTY,
+    pub dynamic_tree_nodes: Vec<engine.arrays.TreeNode> = [],
+    pub updated_surfaces: RangeU32 = RANGE_U32_EMPTY,
+    pub updated_tree_nodes: Vec<engine.arrays.TreeNode> = [],
+    pub dynamic_dirty: u32 = 0,
+    pub dynamic_items: Vec<engine.ids.DynamicItemId> = [],
+    pub discrete_items: Vec<engine.ids.DynamicItemId> = [],
+    pub shape_entries: RangeU32 = RANGE_U32_EMPTY,
+    pub continuous_items: Vec<engine.ids.DynamicItemId> = [],
+    pub continuous_entries: RangeU32 = RANGE_U32_EMPTY,
+}
+
+pub fn CollisionWorld.default() -> CollisionWorld {
+    CollisionWorld {
+        merge_pass: 0,
+        post_filter: 0,
+        static_dirty: 0,
+        warp_item: .None,
+        warp_bounds: engine.math.AABB_ZERO,
+        warp_surfaces: RANGE_U32_EMPTY,
+        warp_boxes: [],
+        dynamic_surfaces: RANGE_U32_EMPTY,
+        dynamic_tree_nodes: [],
+        updated_surfaces: RANGE_U32_EMPTY,
+        updated_tree_nodes: [],
+        dynamic_dirty: 0,
+        dynamic_items: [],
+        discrete_items: [],
+        shape_entries: RANGE_U32_EMPTY,
+        continuous_items: [],
+        continuous_entries: RANGE_U32_EMPTY,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct DynamicItem {
+    pub class: u32 = 0,
+    pub kind: u8 = 0,
+    pub layer: u8 = 0,
+    pub flags: ItemFlags = ITEM_FLAGS_NONE,
+    pub blocked_layers: u32 = 0,
+    pub id: u32 = 0,
+    pub event_flags: ItemEvents = ITEM_EVENTS_NONE,
+    pub has_contact_callback: bool = false,
+    pub receives_triggers: bool = false,
+    pub shape: engine.ids.ShapeId = engine.ids.ShapeId.Shared(engine.ids.SharedShapeId { raw: 0 }),
+    pub iso: engine.math.Iso = engine.math.ISO_IDENTITY,
+    pub entry_start: u16 = 0,
+    pub entry_count: u16 = 0,
+    pub quat: engine.math.Quat = engine.math.QUAT_IDENTITY,
+    pub pos: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub body: u32 = 0,
+    pub cached_body: u32 = 0,
+}
+
+pub fn DynamicItem.default() -> DynamicItem {
+    DynamicItem {
+        class: 0,
+        kind: 0,
+        layer: 0,
+        flags: ITEM_FLAGS_NONE,
+        blocked_layers: 0,
+        id: 0,
+        event_flags: ITEM_EVENTS_NONE,
+        has_contact_callback: false,
+        receives_triggers: false,
+        shape: engine.ids.ShapeId.default(),
+        iso: engine.math.ISO_IDENTITY,
+        entry_start: 0,
+        entry_count: 0,
+        quat: engine.math.QUAT_IDENTITY,
+        pos: engine.math.VEC3_ZERO,
+        body: 0,
+        cached_body: 0,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Contact {
+    pub a: Option<engine.ids.EntryId> = .None,
+    pub b: Option<engine.ids.EntryId> = .None,
+    pub penetration: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub normal: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub point: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub face_normal: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub other_point: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub event_time: u32 = 0,
+    pub material_a: u16 = 0,
+    pub material_b: u16 = 0,
+    pub flags: ContactFlags = CONTACT_FLAGS_NONE,
+}
+
+pub const CONTACT_ZERO: Contact = Contact {
+    a: .None,
+    b: .None,
+    penetration: engine.math.VEC3_ZERO,
+    normal: engine.math.VEC3_ZERO,
+    point: engine.math.VEC3_ZERO,
+    face_normal: engine.math.VEC3_ZERO,
+    other_point: engine.math.VEC3_ZERO,
+    event_time: 0,
+    material_a: 0,
+    material_b: 0,
+    flags: CONTACT_FLAGS_NONE,
+}
+
+pub fn Contact.default() -> Contact { CONTACT_ZERO }
+
+@derive(Copy, Eq, Show)
+pub struct Surface {
+    pub shape: engine.ids.ShapeId = engine.ids.ShapeId.Shared(engine.ids.SharedShapeId { raw: 0 }),
+    pub iso: engine.math.Iso = engine.math.ISO_IDENTITY,
+    pub item: Option<engine.ids.ItemId> = .None,
+    pub tag: u64 = 0,
+}
+
+pub fn Surface.default() -> Surface {
+    Surface {
+        shape: engine.ids.ShapeId.default(),
+        iso: engine.math.ISO_IDENTITY,
+        item: .None,
+        tag: 0,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ShapeEntry {
+    pub shape: engine.ids.ShapeId = engine.ids.ShapeId.Shared(engine.ids.SharedShapeId { raw: 0 }),
+    pub iso: engine.math.Iso = engine.math.ISO_IDENTITY,
+    pub item: Option<engine.ids.ItemId> = .None,
+    pub tag: u64 = 0,
+    pub bounds: engine.math.Aabb = engine.math.AABB_ZERO,
+}
+
+pub fn ShapeEntry.default() -> ShapeEntry {
+    ShapeEntry {
+        shape: engine.ids.ShapeId.default(),
+        iso: engine.math.ISO_IDENTITY,
+        item: .None,
+        tag: 0,
+        bounds: engine.math.AABB_ZERO,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ContinuousEntry {
+    pub shape: engine.ids.ShapeId = engine.ids.ShapeId.Shared(engine.ids.SharedShapeId { raw: 0 }),
+    pub iso: engine.math.Iso = engine.math.ISO_IDENTITY,
+    pub item: Option<engine.ids.ItemId> = .None,
+    pub tag: u64 = 0,
+    pub bounds: engine.math.Aabb = engine.math.AABB_ZERO,
+}
+
+pub fn ContinuousEntry.default() -> ContinuousEntry {
+    ContinuousEntry {
+        shape: engine.ids.ShapeId.default(),
+        iso: engine.math.ISO_IDENTITY,
+        item: .None,
+        tag: 0,
+        bounds: engine.math.AABB_ZERO,
+    }
+}
+
+@derive(Eq, Show)
+pub struct CompoundInstance {
+    pub base: engine.ids.ShapeId = engine.ids.ShapeId.Shared(engine.ids.SharedShapeId { raw: 0 }),
+    pub transforms: Vec<engine.math.Iso> = [],
+    pub tags: Vec<u64> = [],
+}
+
+pub fn CompoundInstance.default() -> CompoundInstance {
+    CompoundInstance {
+        base: engine.ids.ShapeId.default(),
+        transforms: [],
+        tags: [],
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SphereShape {
+    pub material: u16 = 0,
+    pub radius: f32 = 0.0,
+}
+
+pub fn SphereShape.default() -> SphereShape {
+    SphereShape { material: 0, radius: 0.0 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct EllipsoidShape {
+    pub material: u16 = 0,
+    pub radii: engine.math.Vec3 = engine.math.VEC3_ZERO,
+}
+
+pub fn EllipsoidShape.default() -> EllipsoidShape {
+    EllipsoidShape { material: 0, radii: engine.math.VEC3_ZERO }
+}
+
+@derive(Copy, Eq, Show)
+pub struct BoxShape {
+    pub material: u16 = 0,
+    pub bounds: engine.math.Aabb = engine.math.AABB_ZERO,
+}
+
+pub fn BoxShape.default() -> BoxShape {
+    BoxShape { material: 0, bounds: engine.math.AABB_ZERO }
+}

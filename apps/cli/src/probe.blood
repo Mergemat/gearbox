@@ -1,0 +1,70 @@
+namespace gearbox_cli.probe
+
+pub fn run(args: [str], game: Option<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { gearbox_cli.Error } {
+    if args.len() != 3 {
+        fail gearbox_cli.Error.new("usage: gearbox probe MAP INPUTS CSV")
+    }
+    let map = args[0]
+    let inputs_path = args[1]
+    let csv_path = args[2]
+    let inputs = match try run.Run.read(inputs_path) {
+        .Ok(r) => r,
+        .Err(e) => fail gearbox_cli.Error.new(e.message),
+    }
+    let located = match try packs.install.Game.locate(game) {
+        .Ok(g) => g,
+        .Err(e) => fail gearbox_cli.Error.new(e.msg),
+    }
+    let session = match try search.session.open(located.packs, map, .Some(inputs.clone())) {
+        .Ok(s) => s,
+        .Err(e) => fail gearbox_cli.Error.new(e.message),
+    }
+    if session.race_ms() != inputs.t0 {
+        fail gearbox_cli.Error.new("input coverage must begin at session start")
+    }
+    let saved = session.save()
+    let out = std.bytes.Bytes.new()
+    out.push_str("ms,speed,slip_deg,pitch_deg,fl,fr,rr,rl,hard_contact,bugslide,nosebug,uberbug\n")
+    let detector = search.tricks.Detector {}
+    let bodies: Vec<[u32; 18]> = Vec.with_capacity(inputs.controls.len())
+    let rad_to_deg: f64 = 180.0 / 3.14159265358979323846
+    for i in 0..inputs.controls.len() {
+        let c = inputs.controls[i]
+        session.step(c)
+        let body = search.Body.from_state(session.body())
+        let bits: [u32; 18] = [0; 18]
+        for k in 0..18u64 {
+            bits[k] = body.values[k].to_bits()
+        }
+        bodies.push(bits)
+        let o = search.tricks.Observation.read(session, body)
+        let prev = detector.events
+        detector.observe(o)
+        let e = detector.events
+        if e != prev && (e.bugslide_ticks == 1 || e.nosebug_ticks == 1 || e.uberbug_ticks == 1) {
+            gearbox_cli.eprintln("signature at ${session.race_ms()} ms: $e")
+        }
+        let spd = gearbox_cli.fmt_fixed(o.speed, 6)
+        let slip = gearbox_cli.fmt_fixed(o.slip * rad_to_deg, 3)
+        let pitch = gearbox_cli.fmt_fixed(o.pitch.to_f64() * rad_to_deg, 3)
+        let line = "${session.race_ms()},$spd,$slip,$pitch,${o.wheels[0]},${o.wheels[1]},${o.wheels[2]},${o.wheels[3]},${o.body_contact},${e.bugslide_ticks},${e.nosebug_ticks},${e.uberbug_ticks}\n"
+        out.push_str(line)
+    }
+    let out_bytes = std.bytes.Bytes.into_vec(move out)
+    match try std.sys.Fs.write(csv_path, out_bytes) {
+        .Ok(_) => {},
+        .Err(_) => fail gearbox_cli.Error.new("writing $csv_path"),
+    }
+    gearbox_cli.println("signatures ${detector.events}; race ${session.race_state()}")
+    session.restore(saved)
+    for i in 0..inputs.controls.len() {
+        session.step(inputs.controls[i])
+        let body = search.Body.from_state(session.body())
+        for k in 0..18u64 {
+            if body.values[k].to_bits() != bodies[i][k] {
+                fail gearbox_cli.Error.new("replay differs at tick $i")
+            }
+        }
+    }
+    gearbox_cli.println("full trajectory replay: exact (${inputs.controls.len()} ticks)")
+}

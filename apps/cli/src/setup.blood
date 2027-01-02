@@ -1,0 +1,59 @@
+namespace gearbox_cli.setup
+
+pub const USAGE: str = "usage: gearbox setup [--game DIR]\n\nFinds Trackmania (DIR is the game folder or its Packs folder; without it,\nthe saved one or a standard install), saves it for every gearbox command,\nand builds the pack catalog cache. Safe to run again."
+
+pub fn run(args: [str], game_arg: Option<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { gearbox_cli.Error } {
+    for a in args {
+        if a == "help" || a == "--help" || a == "-h" {
+            gearbox_cli.println(USAGE)
+            return
+        }
+    }
+    if !args.is_empty() {
+        fail gearbox_cli.Error.new("unknown argument ${args[0]}\n$USAGE")
+    }
+    let game = match game_arg {
+        .Some(dir) => match try packs.install.Game.at(dir, packs.install.Origin.Given) {
+            .Ok(g) => g,
+            .Err(e) => fail gearbox_cli.Error.new(e.msg),
+        },
+        .None => match try packs.install.Game.locate(.None) {
+            .Ok(g) => g,
+            .Err(e) => match packs.install.detect() {
+                .Some(g) => g,
+                .None => fail gearbox_cli.Error.new(e.msg),
+            },
+        },
+    }
+    let how = match game.origin {
+        .Given => "as given",
+        .Saved => "as saved before",
+        .Detected => "found in a standard install",
+    }
+    gearbox_cli.println("Trackmania packs: ${game.packs} ($how)")
+    let config = match try game.save() {
+        .Ok(c) => c,
+        .Err(e) => fail gearbox_cli.Error.new(e.msg),
+    }
+    gearbox_cli.println("saved to $config")
+    let began = std.sys.Clock.now()
+    let set = match try game.open() {
+        .Ok(s) => s,
+        .Err(e) => fail gearbox_cli.Error.new(e.msg),
+    }
+    let catalog = match try packs.catalog.cached(set) {
+        .Ok(c) => c,
+        .Err(e) => fail gearbox_cli.Error.new(e.msg),
+    }
+    let elapsed_s = (std.sys.Clock.now() - began).to_f64() / 1_000_000_000.0
+    let secs = gearbox_cli.fmt_fixed(elapsed_s, 1)
+    let cache = packs.install.cache_dir()
+    gearbox_cli.println("pack catalog: ${catalog.index.blocks.len()} blocks, ${catalog.index.items.len()} items, ${catalog.surfaces.len()} surfaces in $secs s, cached in $cache")
+    let editor_dir = std.path.join(packs.install.data_dir(), "editor")
+    gearbox_cli.println("editor projects and layout: $editor_dir")
+    let maps = packs.install.maps_dirs(.Some(game))
+    for m in maps {
+        gearbox_cli.println("your maps: $m")
+    }
+    gearbox_cli.println("ready: try `gearbox golden check`")
+}

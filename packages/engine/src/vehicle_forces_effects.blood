@@ -1,0 +1,193 @@
+namespace engine.vehicle.forces
+
+const EFFECT_IDLE: u32 = 0
+const EFFECT_RISING: u32 = 1
+const EFFECT_FALLING: u32 = 2
+
+pub fn wheel_on_material(w: engine.vehicle.Wheel, materials: [u8]) -> bool {
+    if w.contact == 0 {
+        return false
+    }
+    for m in materials {
+        if w.material == m {
+            return true
+        }
+    }
+    false
+}
+
+pub fn wheel_has_boost_material(w: engine.vehicle.Wheel) -> bool {
+    w.material == 3 || w.material == 0x4a || w.material == 0x15
+}
+
+pub fn wheel_update_effect(
+    mut w: engine.vehicle.Wheel,
+    active: bool,
+    now: u32,
+    tuning: engine.vehicle.Tuning,
+    cap_in: f32,
+    reset: bool,
+) {
+    let cap = cap_in
+    let previous_mode = w.effect_mode
+    if cap < w.effect_floor {
+        w.effect_floor = cap
+    }
+    if reset {
+        w.effect_floor = 0.0
+    }
+    let contact = w.contact
+    let material = w.material
+    let boosting = contact != 0
+        && (material == 3 || material == 0x4a || (material == 0x15 && tuning.special_material_enabled != 0))
+    if previous_mode == EFFECT_RISING {
+        if !active {
+            w.effect_mode = EFFECT_IDLE
+        } else if contact == 0 || !(material == 3 || material == 0x4a || material == 0x15) {
+            w.effect_mode = EFFECT_FALLING
+        }
+    } else if previous_mode == EFFECT_FALLING {
+        if !active {
+            w.effect_mode = EFFECT_IDLE
+        } else if boosting {
+            w.effect_mode = EFFECT_RISING
+        }
+    } else if active {
+        w.effect_mode = EFFECT_FALLING - (if boosting { 1u32 } else { 0u32 })
+    }
+    if previous_mode == w.effect_mode && contact == w.previous_contact {
+        return
+    }
+    let elapsed = engine.numeric.wrap_sub_u32(now, w.effect_start).to_f32()
+    if previous_mode == EFFECT_RISING {
+        let x = elapsed / tuning.effect_rise_ms.to_f32() + w.effect_level
+        let coefficient = engine.math.minss(1.0, x)
+        cap = engine.math.minss(coefficient, cap)
+        w.effect_floor = cap
+        w.effect_level = coefficient
+    } else if previous_mode == EFFECT_FALLING {
+        let duration_ms = if w.previous_contact == 0 {
+            tuning.effect_air_fall_ms
+        } else {
+            tuning.effect_ground_fall_ms
+        }
+        let x = w.effect_level - elapsed / duration_ms.to_f32()
+        w.effect_level = engine.math.maxss(w.effect_floor, x)
+    } else if previous_mode == EFFECT_IDLE {
+        let x = w.effect_level - elapsed / tuning.effect_idle_fall_ms.to_f32()
+        w.effect_level = engine.math.maxss(w.effect_floor, x)
+    }
+    if w.effect_mode == EFFECT_RISING || w.effect_level != 0.0 {
+        w.effect_start = now
+    }
+}
+
+pub fn wheel_effect_coefficient(
+    w: engine.vehicle.Wheel,
+    tuning: engine.vehicle.Tuning,
+    now: u32,
+    with_base: bool,
+) -> f32 {
+    let elapsed = engine.numeric.wrap_sub_u32(now, w.effect_start).to_f32()
+    let coefficient: f32 = 0.0
+    let base: f32 = 0.0
+    if w.effect_mode == EFFECT_IDLE {
+        if w.effect_start != std.u32.MAX {
+            coefficient = engine.math.maxss(w.effect_floor, w.effect_level - elapsed / tuning.effect_idle_fall_ms.to_f32())
+        }
+    } else if w.effect_mode == EFFECT_RISING {
+        coefficient = engine.math.minss(1.0, elapsed / tuning.effect_rise_ms.to_f32() + w.effect_level)
+    } else if w.effect_mode == EFFECT_FALLING {
+        let duration_ms = if w.contact != 0 { tuning.effect_ground_fall_ms } else { tuning.effect_air_fall_ms }
+        coefficient = engine.math.maxss(w.effect_floor, w.effect_level - elapsed / duration_ms.to_f32())
+    }
+    let minimum_grip = tuning.effect_minimum_grip
+    if with_base {
+        let base_loss = 1.0 - tuning.effect_base_grip
+        base = (minimum_grip - base_loss) * coefficient + base_loss
+    }
+    let response = (1.0 - (1.0 - minimum_grip) * coefficient) - base
+    engine.math.maxss(response, tuning.effect_coefficient_minimum)
+}
+
+@derive(Copy, Eq, Show)
+pub struct WheelEffectCoefficients {
+    pub wheels: [f32; 4] = [0.0, 0.0, 0.0, 0.0],
+    pub contacting: f32 = 0.0,
+    pub free: f32 = 0.0,
+    pub all: f32 = 0.0,
+    pub boost_material: bool = false,
+}
+
+pub fn vehicle_advance_wheel_effects(
+    mut v: engine.vehicle.Vehicle,
+    tuning: engine.vehicle.Tuning,
+    now: u32,
+) {
+    let x = v.vel.x
+    let y = v.vel.y
+    let z = v.vel.z
+    let speed = std.f32.sqrt(x * x + y * y + z * z) * KMH
+    let active = speed >= tuning.effect_activation_speed
+    let cap = v.immersion
+    let reset = v.in_water != 0
+    for i in 0..4u64 {
+        let w = v.wheels[i]
+        wheel_update_effect(mut w, active, now, tuning, cap, reset)
+        v.wheels[i] = w
+    }
+}
+
+pub fn vehicle_wheel_effect_coefficients(
+    v: engine.vehicle.Vehicle,
+    tuning: engine.vehicle.Tuning,
+    now: u32,
+    contacts: [bool],
+) -> WheelEffectCoefficients {
+    assert contacts.len() <= 4
+    let coefficients = WheelEffectCoefficients {}
+    let with_base = ((v.effect_flags >> 4) & 1) != 0
+    let contacting_count: u32 = 0
+    let free_count: u32 = 0
+    for index in 0..contacts.len() {
+        let wheel = v.wheels[index]
+        let coefficient = wheel_effect_coefficient(wheel, tuning, now, with_base)
+        coefficients.wheels[index] = coefficient
+        coefficients.all = coefficients.all + coefficient
+        if contacts[index] {
+            contacting_count = contacting_count + 1
+            coefficients.contacting = coefficients.contacting + coefficient
+        } else {
+            free_count = free_count + 1
+            coefficients.free = coefficients.free + coefficient
+        }
+        if wheel_has_boost_material(wheel) {
+            coefficients.boost_material = true
+        }
+    }
+    if contacting_count != 0 {
+        coefficients.contacting = coefficients.contacting / contacting_count.to_f32()
+    }
+    if free_count != 0 {
+        coefficients.free = coefficients.free / free_count.to_f32()
+    }
+    if contacting_count + free_count != 0 {
+        coefficients.all = coefficients.all / (contacting_count + free_count).to_f32()
+    }
+    coefficients
+}
+
+pub fn vehicle_pre_forces_effects(
+    mut v: engine.vehicle.Vehicle,
+    tuning: engine.vehicle.Tuning,
+    now: u32,
+    contacts: [bool],
+) {
+    vehicle_advance_wheel_effects(mut v, tuning, now)
+    let coefficient = vehicle_wheel_effect_coefficients(v, tuning, now, contacts)
+    v.wheel_grip = coefficient.wheels
+    v.front_grip = coefficient.contacting
+    v.rear_grip = coefficient.free
+    v.grip = coefficient.all
+    v.special_material_present = if coefficient.boost_material { 1 } else { 0 }
+}

@@ -1,3 +1,2 @@
 [alias]
 editor = "run --release -q -p gearbox-editor --"
-gearbox = "run --release -q -p gearbox-cli --bin gearbox --"

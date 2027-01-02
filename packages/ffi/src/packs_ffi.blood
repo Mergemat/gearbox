@@ -1,0 +1,510 @@
+namespace ffi
+
+fn origin_from_u8(v: u8) -> packs.install.Origin {
+    match v {
+        0 => packs.install.Origin.Given,
+        1 => packs.install.Origin.Saved,
+        _ => packs.install.Origin.Detected,
+    }
+}
+
+fn origin_to_u8(o: packs.install.Origin) -> u8 {
+    match o {
+        .Given => 0u8,
+        .Saved => 1u8,
+        .Detected => 2u8,
+    }
+}
+
+pub fn car_from_u8(v: u8) -> engine.vehicle.Car {
+    match v {
+        1 => engine.vehicle.Car.Snow,
+        2 => engine.vehicle.Car.Rally,
+        3 => engine.vehicle.Car.Desert,
+        _ => engine.vehicle.Car.Sport,
+    }
+}
+
+pub fn car_to_u8(c: engine.vehicle.Car) -> u8 {
+    match c {
+        .Sport => 0u8,
+        .Snow => 1u8,
+        .Rally => 2u8,
+        .Desert => 3u8,
+    }
+}
+
+@export("gb_install_locate")
+pub fn gb_install_locate(given: [u8], has_given: bool, mut origin_out: u8, mut err_out: u64) -> u64 {
+    origin_out = 0u8
+    err_out = 0u64
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let opt: Option<str> = if has_given { .Some(bytes_to_str(given)) } else { .None }
+        match try packs.install.Game.locate(opt) {
+            .Ok(g) => {
+                origin_out = origin_to_u8(g.origin)
+                box_str(g.packs)
+            },
+            .Err(e) => {
+                err_out = box_str(e.msg)
+                0u64
+            },
+        }
+    }
+}
+
+@export("gb_install_at")
+pub fn gb_install_at(path: [u8], origin: u8, mut origin_out: u8, mut err_out: u64) -> u64 {
+    origin_out = origin
+    err_out = 0u64
+    provide { std.sys.SystemFs } {
+        match try packs.install.Game.at(bytes_to_str(path), origin_from_u8(origin)) {
+            .Ok(g) => {
+                origin_out = origin_to_u8(g.origin)
+                box_str(g.packs)
+            },
+            .Err(e) => {
+                err_out = box_str(e.msg)
+                0u64
+            },
+        }
+    }
+}
+
+@export("gb_install_detect")
+pub fn gb_install_detect(mut found_out: bool) -> u64 {
+    found_out = false
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        match packs.install.detect() {
+            .Some(g) => {
+                found_out = true
+                box_str(g.packs)
+            },
+            .None => 0u64,
+        }
+    }
+}
+
+@export("gb_install_save")
+pub fn gb_install_save(packs_path: [u8], origin: u8, mut err_out: u64) -> u64 {
+    err_out = 0u64
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let g = packs.install.Game { packs: bytes_to_str(packs_path), origin: origin_from_u8(origin) }
+        match try g.save() {
+            .Ok(cfg) => box_str(cfg),
+            .Err(e) => {
+                err_out = box_str(e.msg)
+                0u64
+            },
+        }
+    }
+}
+
+@export("gb_install_data_dir")
+pub fn gb_install_data_dir() -> u64 {
+    provide { std.sys.SystemEnv } {
+        box_str(packs.install.data_dir())
+    }
+}
+
+@export("gb_install_cache_dir")
+pub fn gb_install_cache_dir() -> u64 {
+    provide { std.sys.SystemEnv } {
+        box_str(packs.install.cache_dir())
+    }
+}
+
+@export("gb_install_maps_dirs")
+pub fn gb_install_maps_dirs(packs_path: [u8], has_game: bool) -> u64 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let g: Option<packs.install.Game> = if has_game {
+            .Some(packs.install.Game { packs: bytes_to_str(packs_path), origin: packs.install.Origin.Given })
+        } else {
+            .None
+        }
+        let dirs = packs.install.maps_dirs(g)
+        let b = std.bytes.Bytes.new()
+        write_u32(mut b, dirs.len().to_u32())
+        for d in dirs {
+            write_str(mut b, d)
+        }
+        box_bytes(std.bytes.Bytes.into_vec(move b))
+    }
+}
+
+@export("gb_packset_open")
+pub fn gb_packset_open(dir: [u8], mut err_out: u64) -> u64 {
+    err_out = 0u64
+    provide { std.sys.SystemFs } {
+        match try packs.packs.PackSet.open(bytes_to_str(dir)) {
+            .Ok(ps) => box_shared(move ps),
+            .Err(e) => {
+                err_out = box_str(e.msg)
+                0u64
+            },
+        }
+    }
+}
+
+@export("gb_packset_drop")
+pub fn gb_packset_drop(handle: u64) {
+    if handle != 0 {
+        let _ = std.hot.try_box_drop<packs.packs.PackSet>(handle)
+    }
+}
+
+@export("gb_packset_read_path")
+pub fn gb_packset_read_path(handle: u64, path: [u8], mut err_out: u64) -> u64 {
+    err_out = 0u64
+    let .Some(ps) = std.hot.try_box_take<packs.packs.PackSet>(handle) else {
+        err_out = box_str("invalid packset handle")
+        return 0u64
+    }
+    let out: u64 = provide { std.sys.SystemFs } {
+        match try ps.read_path(bytes_to_str(path)) {
+            .Ok(bytes) => box_bytes(move bytes),
+            .Err(e) => {
+                err_out = box_str(e.msg)
+                0u64
+            },
+        }
+    }
+    let _ = std.hot.try_box_put<packs.packs.PackSet>(handle, move ps)
+    out
+}
+
+@export("gb_catalog_cached")
+pub fn gb_catalog_cached(packset_h: u64, mut err_out: u64) -> u64 {
+    err_out = 0u64
+    let .Some(ps) = std.hot.try_box_take<packs.packs.PackSet>(packset_h) else {
+        err_out = box_str("invalid packset handle")
+        return 0u64
+    }
+    let out: u64 = provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        match try packs.catalog.cached(ps) {
+            .Ok(cat) => box_shared(move cat),
+            .Err(e) => {
+                err_out = box_str(e.msg)
+                0u64
+            },
+        }
+    }
+    let _ = std.hot.try_box_put<packs.packs.PackSet>(packset_h, move ps)
+    out
+}
+
+@export("gb_catalog_drop")
+pub fn gb_catalog_drop(handle: u64) {
+    if handle != 0 {
+        let _ = std.hot.try_box_drop<packs.catalog.Catalog>(handle)
+    }
+}
+
+@export("gb_assets_from_catalog")
+pub fn gb_assets_from_catalog(cat_h: u64, mut err_out: u64) -> u64 {
+    err_out = 0u64
+    let .Some(cat) = std.hot.try_box_take<packs.catalog.Catalog>(cat_h) else {
+        err_out = box_str("invalid catalog handle")
+        return 0u64
+    }
+    let assets = packs.assets.Assets.from_catalog(cat.clone())
+    let _ = std.hot.try_box_put<packs.catalog.Catalog>(cat_h, move cat)
+    box_shared(move assets)
+}
+
+@export("gb_assets_drop")
+pub fn gb_assets_drop(handle: u64) {
+    if handle != 0 {
+        let _ = std.hot.try_box_drop<packs.assets.Assets>(handle)
+    }
+}
+
+fn dds_format_to_u8(f: packs.visual.DdsFormat) -> u8 {
+    match f {
+        .BC1Unorm => 1u8,
+        .BC1UnormSrgb => 2u8,
+        .BC2Unorm => 3u8,
+        .BC2UnormSrgb => 4u8,
+        .BC3Unorm => 5u8,
+        .BC3UnormSrgb => 6u8,
+        .BC4Unorm => 7u8,
+        .BC4Snorm => 8u8,
+        .BC5RgUnorm => 9u8,
+        .BC5RgSnorm => 10u8,
+        .BC7Unorm => 11u8,
+        .BC7UnormSrgb => 12u8,
+        .B8G8R8A8Unorm => 13u8,
+        .B8G8R8A8UnormSrgb => 14u8,
+        .B8G8R8X8Unorm => 15u8,
+        .B8G8R8X8UnormSrgb => 16u8,
+        .R8G8B8A8Unorm => 17u8,
+        .R8G8B8A8UnormSrgb => 18u8,
+        .R8G8B8X8Unorm => 19u8,
+        .R8G8Unorm => 20u8,
+        .R8Unorm => 21u8,
+    }
+}
+
+fn texture_role_to_u8(r: packs.visual.TextureRole) -> u8 {
+    match r {
+        .Albedo => 0u8,
+        .Normal => 1u8,
+        .Specular => 2u8,
+        .Emissive => 3u8,
+        .Other => 4u8,
+    }
+}
+
+fn write_visual_instance(mut b: std.bytes.Bytes, inst: packs.visual.Instance) {
+    write_str(mut b, inst.name)
+    write_u64(mut b, inst.mesh_id)
+    for k in 0..12u64 {
+        write_f32(mut b, inst.transform[k])
+    }
+    write_u32(mut b, inst.material_overrides.len().to_u32())
+    for (k, v) in inst.material_overrides.entries() {
+        write_u64(mut b, k)
+        write_u64(mut b, v)
+    }
+}
+
+@export("gb_visual_cache_new")
+pub fn gb_visual_cache_new(packset_h: u64, mut err_out: u64) -> u64 {
+    err_out = 0u64
+    let .Some(ps) = std.hot.try_box_take<packs.packs.PackSet>(packset_h) else {
+        err_out = box_str("invalid packset handle")
+        return 0u64
+    }
+    let cache = packs.visual.VisualCache.new(ps.clone())
+    let _ = std.hot.try_box_put<packs.packs.PackSet>(packset_h, move ps)
+    box_shared(move cache)
+}
+
+@export("gb_visual_cache_drop")
+pub fn gb_visual_cache_drop(handle: u64) {
+    if handle != 0 {
+        let _ = std.hot.try_box_drop<packs.visual.VisualCache>(handle)
+    }
+}
+
+@export("gb_visual_scene_bin")
+pub fn gb_visual_scene_bin(map_h: u64, assets_h: u64, cache_h: u64, mut err_out: u64) -> u64 {
+    err_out = 0u64
+    let .Some(map) = std.hot.try_box_take<gbx.map.Map>(map_h) else {
+        err_out = box_str("invalid map handle")
+        return 0u64
+    }
+    let .Some(assets) = std.hot.try_box_take<packs.assets.Assets>(assets_h) else {
+        let _ = std.hot.try_box_put<gbx.map.Map>(map_h, move map)
+        err_out = box_str("invalid assets handle")
+        return 0u64
+    }
+    let .Some(cache) = std.hot.try_box_take<packs.visual.VisualCache>(cache_h) else {
+        let _ = std.hot.try_box_put<gbx.map.Map>(map_h, move map)
+        let _ = std.hot.try_box_put<packs.assets.Assets>(assets_h, move assets)
+        err_out = box_str("invalid visual cache handle")
+        return 0u64
+    }
+    let out: u64 = provide { std.sys.SystemFs } {
+        match try packs.visual.visual_scene(map, assets, mut cache) {
+            .Ok(sc) => {
+                let b = std.bytes.Bytes.new()
+                write_u64(mut b, sc.placements)
+                write_u64(mut b, sc.decoded_placements)
+                write_u32(mut b, sc.instances.len().to_u32())
+                for inst in sc.instances {
+                    write_visual_instance(mut b, inst)
+                }
+                write_u32(mut b, sc.diagnostics.len().to_u32())
+                for d in sc.diagnostics {
+                    write_str(mut b, d.feature)
+                    write_str(mut b, d.asset)
+                    write_str(mut b, d.message)
+                }
+                box_bytes(std.bytes.Bytes.into_vec(move b))
+            },
+            .Err(e) => {
+                err_out = box_str(e.msg)
+                0u64
+            },
+        }
+    }
+    let _ = std.hot.try_box_put<gbx.map.Map>(map_h, move map)
+    let _ = std.hot.try_box_put<packs.assets.Assets>(assets_h, move assets)
+    let _ = std.hot.try_box_put<packs.visual.VisualCache>(cache_h, move cache)
+    out
+}
+
+@export("gb_visual_car_bin")
+pub fn gb_visual_car_bin(cache_h: u64, car_id: u8, mut err_out: u64) -> u64 {
+    err_out = 0u64
+    let .Some(cache) = std.hot.try_box_take<packs.visual.VisualCache>(cache_h) else {
+        err_out = box_str("invalid visual cache handle")
+        return 0u64
+    }
+    let out: u64 = provide { std.sys.SystemFs } {
+        match try cache.car(car_from_u8(car_id)) {
+            .Ok(cv) => {
+                let b = std.bytes.Bytes.new()
+                write_str(mut b, cv.car)
+                write_u32(mut b, cv.instances.len().to_u32())
+                for inst in cv.instances {
+                    write_visual_instance(mut b, inst)
+                }
+                write_u32(mut b, cv.wheels.len().to_u32())
+                for w in cv.wheels {
+                    write_str(mut b, w.name)
+                    for k in 0..12u64 { write_f32(mut b, w.transform[k]) }
+                    write_u8(mut b, if w.steering { 1u8 } else { 0u8 })
+                    write_u8(mut b, if w.driven { 1u8 } else { 0u8 })
+                    write_u32(mut b, w.instances.len().to_u32())
+                    for idx in w.instances { write_u64(mut b, idx) }
+                    write_u32(mut b, w.hubs.len().to_u32())
+                    for idx in w.hubs { write_u64(mut b, idx) }
+                }
+                box_bytes(std.bytes.Bytes.into_vec(move b))
+            },
+            .Err(e) => {
+                err_out = box_str(e.msg)
+                0u64
+            },
+        }
+    }
+    let _ = std.hot.try_box_put<packs.visual.VisualCache>(cache_h, move cache)
+    out
+}
+
+@export("gb_visual_cache_snapshot_bin")
+pub fn gb_visual_cache_snapshot_bin(cache_h: u64, mut err_out: u64) -> u64 {
+    err_out = 0u64
+    let res = std.hot.try_with_box<packs.visual.VisualCache, Vec<u8>>(cache_h, |cache| {
+        let b = std.bytes.Bytes.new()
+        write_u32(mut b, cache.meshes.len().to_u32())
+        for m in cache.meshes {
+            write_str(mut b, m.name)
+            write_u32(mut b, m.positions.len().to_u32())
+            for p in m.positions {
+                write_f32(mut b, p[0]); write_f32(mut b, p[1]); write_f32(mut b, p[2])
+            }
+            write_u32(mut b, m.normals.len().to_u32())
+            for n in m.normals {
+                write_f32(mut b, n[0]); write_f32(mut b, n[1]); write_f32(mut b, n[2])
+            }
+            write_u32(mut b, m.uvs.len().to_u32())
+            for ch in m.uvs {
+                write_u32(mut b, ch.len().to_u32())
+                for uv in ch {
+                    write_f32(mut b, uv[0]); write_f32(mut b, uv[1])
+                }
+            }
+            write_u32(mut b, m.indices.len().to_u32())
+            for idx in m.indices { write_u32(mut b, idx) }
+            write_u32(mut b, m.submeshes.len().to_u32())
+            for sm in m.submeshes {
+                write_u32(mut b, sm.first_index)
+                write_u32(mut b, sm.index_count)
+                write_u64(mut b, sm.material)
+                write_u32(mut b, sm.lod_mask)
+            }
+        }
+        write_u32(mut b, cache.materials.len().to_u32())
+        for mat in cache.materials {
+            write_str(mut b, mat.name)
+            match mat.surface_id {
+                .Some(v) => { write_u8(mut b, 1u8); write_u8(mut b, v) },
+                .None => write_u8(mut b, 0u8),
+            }
+            match mat.gameplay_id {
+                .Some(v) => { write_u8(mut b, 1u8); write_u8(mut b, v) },
+                .None => write_u8(mut b, 0u8),
+            }
+            match mat.base_color {
+                .Some(c) => {
+                    write_u8(mut b, 1u8)
+                    for k in 0..4u64 { write_f32(mut b, c[k]) }
+                },
+                .None => write_u8(mut b, 0u8),
+            }
+            write_u32(mut b, mat.textures.len().to_u32())
+            for tb in mat.textures {
+                write_str(mut b, tb.sampler)
+                write_u8(mut b, texture_role_to_u8(tb.role))
+                write_u64(mut b, tb.texture)
+                match tb.bitmap_usage {
+                    .Some(u) => { write_u8(mut b, 1u8); write_u8(mut b, u) },
+                    .None => write_u8(mut b, 0u8),
+                }
+            }
+        }
+        write_u32(mut b, cache.textures.len().to_u32())
+        for tex in cache.textures {
+            write_str(mut b, tex.name)
+            write_u32(mut b, tex.width)
+            write_u32(mut b, tex.height)
+            match tex.data {
+                .Dds { format, mipmaps, layers, depth, blocks } => {
+                    write_u8(mut b, 0u8)
+                    write_u8(mut b, dds_format_to_u8(format))
+                    write_u32(mut b, mipmaps)
+                    write_u32(mut b, layers)
+                    write_u32(mut b, depth)
+                    write_bytes(mut b, blocks.view_of())
+                },
+                .Encoded { file, .. } => {
+                    write_u8(mut b, 1u8)
+                    write_bytes(mut b, file.view_of())
+                },
+            }
+        }
+        std.bytes.Bytes.into_vec(move b)
+    })
+    match res {
+        .Some(v) => box_bytes(move v),
+        .None => {
+            err_out = box_str("invalid visual cache handle")
+            0u64
+        },
+    }
+}
+
+@export("gb_visual_texture_rgba8")
+pub fn gb_visual_texture_rgba8(
+    cache_h: u64,
+    tex_id: u64,
+    mut w_out: u32,
+    mut h_out: u32,
+    mut err_out: u64,
+) -> u64 {
+    w_out = 0u32
+    h_out = 0u32
+    err_out = 0u64
+    let tex_res = std.hot.try_with_box<packs.visual.VisualCache, Result<packs.visual.Texture, str>>(cache_h, |cache| {
+        if tex_id >= cache.textures.len() {
+            return .Err("texture id out of range")
+        }
+        .Ok(cache.textures[tex_id].clone())
+    })
+    match move tex_res {
+        .Some(.Ok(tex)) => {
+            match try tex.rgba8() {
+                .Ok(t) => {
+                    w_out = t.0
+                    h_out = t.1
+                    box_bytes(move t.2)
+                },
+                .Err(e) => {
+                    err_out = box_str(e.msg)
+                    0u64
+                },
+            }
+        },
+        .Some(.Err(msg)) => {
+            err_out = box_str(msg)
+            0u64
+        },
+        .None => {
+            err_out = box_str("invalid visual cache handle")
+            0u64
+        },
+    }
+}

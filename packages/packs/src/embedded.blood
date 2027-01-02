@@ -1,0 +1,155 @@
+namespace packs.embedded
+
+pub fn plain_gbx(buf: [u8]) -> Vec<u8> fails { packs.Error } {
+    if buf.len() < 3 || buf[0] != 0x47 || buf[1] != 0x42 || buf[2] != 0x58 {
+        fail packs.err("not a GBX file")
+    }
+    let head = match packs.unpack.parse_head(buf) {
+        .Some(.Ok(h)) => h,
+        .Some(.Err(e)) => fail e,
+        .None => fail packs.err("truncated header"),
+    }
+    if buf[7] == 0x55 {
+        // 'U'
+        return buf.to_vec()
+    } else if buf[7] != 0x43 {
+        // not 'C'
+        fail packs.err("unknown embedded GBX compression ${buf[7]}")
+    }
+    try {
+        let reader = gbx.reader.Reader.new(buf[head.body_start..buf.len()])
+        let ulen = reader.len()?
+        let data = reader.data()?
+        let body = gbx.lzo.decompress_all(data, .Some(ulen))?
+        if body.len() != ulen {
+            fail packs.err("embedded GBX decoded size ${body.len()} != $ulen")
+        }
+        let out = buf[0..head.body_start].to_vec()
+        out[7] = 0x55 // 'U'
+        out.push_bytes(body.view_of())
+        out
+    } catch {
+        gbx.Error { msg } => fail packs.err("LZO: $msg"),
+        _ => ?,
+    }
+}
+
+fn trim_bom(p: str) -> str {
+    let b = std.bytes.of_str(p)
+    let start: u64 = 0
+    while start + 3 <= b.len() && b[start] == 0xEF && b[start + 1] == 0xBB && b[start + 2] == 0xBF {
+        start = start + 3
+    }
+    if start == 0 {
+        p.clone()
+    } else {
+        p[start..p.len()].clone()
+    }
+}
+
+fn norm(p: str) -> str {
+    packs.packs.path_key(trim_bom(p))
+}
+
+pub fn pack_class_of(ps: packs.packs.PackSet, path: str) -> Option<u32> {
+    match ps.find(path) {
+        .Some(r) => .Some(ps.paks[r.pak].files[r.file].class_id),
+        .None => .None,
+    }
+}
+
+pub struct Files {
+    priv by_path: Map<str, Vec<u8>>,
+}
+
+pub fn Files.new(files: [(str, Vec<u8>)]) -> Files {
+    let by_path = Map.new<str, Vec<u8>>()
+    for i in 0..files.len() {
+        by_path.insert(norm(files[i].0), files[i].1.clone())
+    }
+    Files { by_path }
+}
+
+pub fn Files.empty() -> Files {
+    Files { by_path: Map.new<str, Vec<u8>>() }
+}
+
+pub fn Files.read_embedded(f: Files, path: str) -> Option<Vec<u8>> fails { packs.Error } {
+    match f.by_path.lookup(norm(path)) {
+        .Some(b) => .Some(plain_gbx(b.view_of())?),
+        .None => .None,
+    }
+}
+
+pub fn Files.class_of_embedded(f: Files, path: str) -> Option<u32> {
+    let .Some(b) = f.by_path.lookup(norm(path)) else {
+        return .None
+    }
+    match packs.unpack.parse_head(b.view_of()) {
+        .Some(.Ok(h)) => .Some(h.class_id),
+        _ => .None,
+    }
+}
+
+pub fn Files.read_path(
+    f: Files,
+    ps: packs.packs.PackSet,
+    path: str,
+) -> Vec<u8> needs { std.sys.Fs } fails { packs.Error } {
+    match f.by_path.lookup(norm(path)) {
+        .Some(b) => plain_gbx(b.view_of())?,
+        .None => ps.read_path(path)?,
+    }
+}
+
+pub fn Files.class_of(f: Files, ps: packs.packs.PackSet, path: str) -> Option<u32> {
+    let .Some(b) = f.by_path.lookup(norm(path)) else {
+        return pack_class_of(ps, path)
+    }
+    match packs.unpack.parse_head(b.view_of()) {
+        .Some(.Ok(h)) => .Some(h.class_id),
+        _ => .None,
+    }
+}
+
+pub enum Source {
+    Packs(packs.packs.PackSet),
+    Embedded {
+        files: Files,
+        packs: packs.packs.PackSet,
+    },
+}
+
+pub fn Source.read_path(src: Source, path: str) -> Vec<u8> needs { std.sys.Fs } fails { packs.Error } {
+    match src {
+        .Packs(ps) => ps.read_path(path)?,
+        .Embedded { files, packs: ps } => files.read_path(ps, path)?,
+    }
+}
+
+pub fn Source.class_of(src: Source, path: str) -> Option<u32> {
+    match src {
+        .Packs(ps) => pack_class_of(ps, path),
+        .Embedded { files, packs: ps } => files.class_of(ps, path),
+    }
+}
+
+test "plain_gbx_uncompressed_passthrough" {
+    // Minimal uncompressed GBX v6 header: GBX\x06\0BUUR + class_id + user_len(0) + num_nodes(1) + nrefs(0)
+    let buf: Vec<u8> = [
+        0x47u8, 0x42, 0x58, 0x06, 0x00, 0x42, 0x55, 0x55, 0x52,
+        0x00, 0x50, 0x14, 0x09,
+        0x00, 0x00, 0x00, 0x00,
+        0x01, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+        0x01, 0xde, 0xca, 0xfa,
+    ]
+    let out = plain_gbx(buf.view_of())?
+    assert out == buf
+}
+
+test "norm_strips_bom_and_normalizes_slashes" {
+    let raw: Vec<u8> = [0xEFu8, 0xBB, 0xBF, 0x41, 0x2F, 0x42]
+    let s = raw.into_str_lossy()
+    assert norm(s) == "a\\b"
+}

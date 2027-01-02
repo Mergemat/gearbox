@@ -1,0 +1,8 @@
+Package {
+    name: "packs"
+    deps: [
+        Dep { name: "gbx" }
+        Dep { name: "engine" }
+        Dep { name: "image", source: .Blood }
+    ]
+}

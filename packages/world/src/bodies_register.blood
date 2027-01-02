@@ -1,0 +1,141 @@
+namespace world.bodies
+
+const MAP_BODY_CLASS: u32 = 0x3009_8000
+const DISCRETE_ITEM: u8 = 2
+const MAP_BODY_LAYER: u8 = 21
+const NO_BODY: u32 = std.u32.MAX
+const REGISTRATION_COEFFICIENT: f32 = 1.9
+const INITIAL_RANDOM_SEED: u32 = 0x4174_7526
+
+pub fn manager(start: u32) -> engine.dyna.Dyna {
+    engine.dyna.Dyna {
+        coefficient: REGISTRATION_COEFFICIENT,
+        gravity: engine.math.Vec3.new(0.0, -10.0, 0.0),
+        race_origin: start,
+        rng: INITIAL_RANDOM_SEED,
+        ..engine.dyna.Dyna {}
+    }
+}
+
+@derive(Copy)
+pub struct Instance {
+    pub model: engine.dyna.DynaModel = engine.dyna.DYNA_MODEL_DEFAULT,
+    pub shape: u32 = 0,
+    pub animation: Option<u32> = .None,
+    pub phase: f32 = 0.0,
+    pub placement: engine.math.Iso = engine.math.ISO_IDENTITY,
+}
+
+pub struct Selection {
+    pub omitted_items: Vec<u64> = [],
+}
+
+pub struct Built {
+    pub statics: engine.static_world.StaticWorld = engine.static_world.StaticWorld {},
+    pub selection: Selection = Selection {},
+    pub gates: Vec<engine.race.GateRecord> = [],
+    pub animations: Vec<engine.dyna.kinematic.KinematicModel> = [],
+    pub instances: Vec<Instance> = [],
+}
+
+fn create_item(
+    w: engine.world.World,
+    mut state: engine.world.State,
+    shape: u32,
+    pose: engine.math.Iso,
+) -> engine.ids.DynamicItemId {
+    let index = state.dynamic_item.len().to_u32()
+    state.dynamic_item.push(engine.collision.DynamicItem {
+        class: MAP_BODY_CLASS,
+        kind: DISCRETE_ITEM,
+        layer: MAP_BODY_LAYER,
+        id: w.statics.items.len().to_u32() + index,
+        shape: engine.ids.ShapeId.Shared(engine.ids.SharedShapeId { raw: shape }),
+        iso: pose,
+        entry_start: std.u16.MAX,
+        quat: engine.math.Quat.from_mat3(pose.rot),
+        pos: pose.pos,
+        body: NO_BODY,
+        ..engine.collision.DynamicItem {}
+    })
+    let item = engine.ids.DynamicItemId { raw: index }
+    state.collision_world[0].discrete_items.push(item)
+    item
+}
+
+pub fn Built.register(
+    move b: Built,
+    mut w: engine.world.World,
+    mut state: engine.world.State,
+    mut dyna: engine.dyna.Dyna,
+) -> Vec<engine.dyna.BodyHandle> fails { world.Error } {
+    if !dyna.bodies.is_empty() || !state.dynamic_item.is_empty() {
+        fail world.Error.new("map bodies must register before vehicles")
+    }
+    if state.collision_world.is_empty() {
+        state.collision_world.push(engine.collision.CollisionWorld {})
+    }
+    if state.collision_world.len() != 1 {
+        fail world.Error.new("multiple collision managers")
+    }
+    w.statics = move b.statics
+    w.gate_record = move b.gates
+    let motions: Vec<(u32, u32)> = []
+    let handles: Vec<engine.dyna.BodyHandle> = []
+    for body in b.instances {
+        if body.shape.to_u64() >= w.statics.shapes.len() {
+            fail world.Error.new("missing kinematic shape")
+        }
+        validate_bounds(w.statics.shapes.view_of(), body.shape)?
+        let anim_idx: Option<u32> = match body.animation {
+            .Some(animation) => {
+                if animation.to_u64() >= b.animations.len() {
+                    fail world.Error.new("missing kinematic animation")
+                }
+                let key = (animation, std.f32.to_bits(body.phase))
+                let found: Option<u32> = .None
+                for mi in 0..motions.len() {
+                    if motions[mi] == key {
+                        found = .Some(mi.to_u32())
+                        break
+                    }
+                }
+                match found {
+                    .Some(idx) => .Some(idx),
+                    .None => {
+                        let model = b.animations[animation.to_u64()].clone()
+                        let current = model.transform(0, body.phase)
+                        let past = model.transform(-1_000_000, body.phase)
+                        dyna.animations.push(engine.dyna.kinematic.Motion { model, phase: body.phase, current, past })
+                        motions.push(key)
+                        .Some((motions.len() - 1).to_u32())
+                    },
+                }
+            },
+            .None => .None,
+        }
+        let pose = match anim_idx {
+            .Some(ai) => body.placement.compose(dyna.animations[ai.to_u64()].current),
+            .None => body.placement,
+        }
+        let item = create_item(w, mut state, body.shape, pose)
+        let params = engine.dyna.BodyParams {
+            model: body.model,
+            item: .Some(item),
+            fixed: true,
+            ..engine.dyna.BodyParams.default()
+        }
+        let handle = engine.collision.with_dyna_collision(mut w, mut state, 0, |mut dc| {
+            dyna.register(params, pose, mut dc)
+        })
+        if anim_idx is .Some(ai) {
+            dyna.constraints.push(engine.dyna.kinematic.KinematicConstraint {
+                body: handle,
+                placement: body.placement,
+                animation: ai,
+            })
+        }
+        handles.push(handle)
+    }
+    handles
+}

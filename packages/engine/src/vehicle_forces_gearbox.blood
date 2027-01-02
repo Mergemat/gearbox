@@ -1,0 +1,372 @@
+namespace engine.vehicle.forces
+
+const LEGACY_SHIFT_SECONDS: f32 = 0.04
+const SHIFT_SECONDS: f32 = 0.025
+const PIVOT_SHIFT_SECONDS: f32 = 0.002
+const MAX_RPM_BOOST: f32 = 1.15
+const UPSHIFT_RPM_RATE: f32 = -5000.0
+const DOWNSHIFT_RPM_RATE: f32 = 5000.0
+const LEGACY_SPEED_SCALE: f32 = 0.2
+const LATERAL_RPM_WEIGHT: f32 = 0.3
+const RPM_BOOST_RATE: f32 = 0.3
+const SHIFT_RPM_DECAY: f32 = 1.9
+const LEGACY_GROUND_RPM_RATE: f32 = 12.0
+const LEGACY_AIR_RPM_RATE: f32 = 3.5
+const DIRECTION_CHANGE_RPM: f32 = 1000.0
+const TOP_GEAR: u32 = 5
+
+@derive(Copy, Eq, Show)
+pub enum GearboxState {
+    ForwardLaunch,
+    Shifting,
+    Loaded,
+    ReverseLaunch,
+    Pivot,
+}
+
+pub fn GearboxState.from_code(code: u32) -> Option<GearboxState> {
+    match code {
+        0 => .Some(GearboxState.ForwardLaunch),
+        2 => .Some(GearboxState.Shifting),
+        3 => .Some(GearboxState.Loaded),
+        4 => .Some(GearboxState.ReverseLaunch),
+        5 => .Some(GearboxState.Pivot),
+        _ => .None,
+    }
+}
+
+pub fn GearboxState.code(s: GearboxState) -> u32 {
+    match s {
+        .ForwardLaunch => 0,
+        .Shifting => 2,
+        .Loaded => 3,
+        .ReverseLaunch => 4,
+        .Pivot => 5,
+    }
+}
+
+pub fn vehicle_ground_speed(v: engine.vehicle.Vehicle) -> f32 {
+    let any_boost = wheel_has_boost_material(v.wheels[0])
+        || wheel_has_boost_material(v.wheels[1])
+        || wheel_has_boost_material(v.wheels[2])
+        || wheel_has_boost_material(v.wheels[3])
+    if !any_boost {
+        return v.force_velocity_forward
+    }
+    std.f32.sqrt(
+        v.force_velocity_lateral * v.force_velocity_lateral
+            + 0.0
+            + v.force_velocity_forward * v.force_velocity_forward,
+    )
+}
+
+pub fn vehicle_update_engine_gearbox(
+    mut v: engine.vehicle.Vehicle,
+    tuning: engine.vehicle.Tuning,
+    gas: f32,
+    dt: f32,
+) {
+    if vehicle_effect_mode_is(v, PedalMode.Cut) {
+        v.rpm = 0.0
+        return
+    }
+    let throttle = gas > PEDAL_THRESHOLD
+    let low_grip = tuning.low_grip_threshold >= v.grip
+    let airborne = !vehicle_any_wheel_contact(v)
+    let timer = v.shift_remaining
+    if timer > 0.0 {
+        timer = timer - dt
+        v.shift_remaining = timer
+    }
+    let held = airborne || timer > 0.0
+    if tuning.car_model_kind().uses_legacy_gearbox() {
+        advance_legacy_rpm(mut v, tuning, gas, dt, held, timer)
+    } else if held {
+        v.rpm = if throttle {
+            dt * tuning.rpm_air_acceleration + v.rpm
+        } else {
+            v.rpm - dt * tuning.rpm_air_deceleration
+        }
+    } else {
+        let pivot = PivotState.from_code(v.pivot_state).uses_pivot_rpm()
+        advance_sport_rpm(mut v, tuning, throttle, low_grip, pivot, dt)
+        select_launch(mut v, tuning, throttle, low_grip)
+        select_gear(mut v, tuning, pivot)
+    }
+    finish_rpm(mut v, tuning, v.rpm)
+}
+
+fn begin_legacy_shift(mut v: engine.vehicle.Vehicle, gear: u32) {
+    v.gear = gear
+    v.shift_remaining = LEGACY_SHIFT_SECONDS
+}
+
+fn finish_rpm(mut v: engine.vehicle.Vehicle, tuning: engine.vehicle.Tuning, rpm: f32) {
+    v.rpm = if rpm >= 0.0 { engine.math.minss(rpm, tuning.maximum_rpm) } else { 0.0 }
+}
+
+fn advance_legacy_rpm(
+    mut v: engine.vehicle.Vehicle,
+    tuning: engine.vehicle.Tuning,
+    gas: f32,
+    dt: f32,
+    held: bool,
+    timer: f32,
+) {
+    let pedal = std.f32.abs(gas)
+    let scale = tuning.forward_speed_limit * LEGACY_SPEED_SCALE
+    let gear = v.gear
+    let ratio_index = (if gear > 1 { gear - 1 } else { 0 }).to_u64()
+    let lateral = v.force_velocity_lateral
+    let forward = v.force_velocity_forward
+    let vertical = v.force_velocity_vertical
+    let down = tuning.downshift_ratios.at(ratio_index)
+    let speed = std.f32.sqrt(
+        lateral * lateral * LATERAL_RPM_WEIGHT
+            + forward * forward
+            + vertical * vertical * PEDAL_THRESHOLD,
+    )
+    let ratio = speed / scale * tuning.gear_ratios.at(ratio_index)
+    let target: f32 = 0.0
+    let rate: f32 = 0.0
+    if !held {
+        if v.reversing != 0 {
+            if gear != 0 {
+                begin_legacy_shift(mut v, 0)
+            }
+        } else if gear == 0 {
+            begin_legacy_shift(mut v, 1)
+        } else if ratio > tuning.upshift_ratios.at(ratio_index) && gear < TOP_GEAR {
+            begin_legacy_shift(mut v, gear + 1)
+        } else if down > ratio && gear > 1 {
+            begin_legacy_shift(mut v, gear - 1)
+        }
+        target = ratio
+        rate = LEGACY_GROUND_RPM_RATE
+    } else {
+        if timer >= 0.0 && dt + dt >= timer {
+            v.rpm = v.rpm - dt * tuning.maximum_rpm * SHIFT_RPM_DECAY
+        }
+        target = pedal
+        rate = LEGACY_AIR_RPM_RATE
+    }
+    let current = v.rpm
+    v.rpm = (target * tuning.maximum_rpm - current) * dt * rate + current
+}
+
+fn advance_sport_rpm(
+    mut v: engine.vehicle.Vehicle,
+    tuning: engine.vehicle.Tuning,
+    throttle: bool,
+    low_grip: bool,
+    pivot: bool,
+    dt: f32,
+) {
+    if pivot && v.gear != 0 {
+        v.gearbox_state = GearboxState.Pivot.code()
+        advance_pivot_rpm(mut v, tuning, dt)
+        return
+    }
+    match GearboxState.from_code(v.gearbox_state) {
+        .Some(.Pivot) => {
+            v.gearbox_state = GearboxState.Loaded.code()
+            advance_loaded_rpm(mut v, tuning, throttle, pivot, dt)
+        },
+        .Some(.ForwardLaunch) => {
+            advance_launch_rpm(mut v, tuning, throttle, low_grip, false, dt)
+        },
+        .Some(.Shifting) | .Some(.Loaded) => {
+            advance_loaded_rpm(mut v, tuning, throttle, pivot, dt)
+        },
+        .Some(.ReverseLaunch) => {
+            advance_launch_rpm(mut v, tuning, throttle, low_grip, true, dt)
+        },
+        .None => {
+            v.gearbox_state = GearboxState.Loaded.code()
+        },
+    }
+}
+
+fn select_launch(mut v: engine.vehicle.Vehicle, tuning: engine.vehicle.Tuning, throttle: bool, low_grip: bool) {
+    let forward = v.force_velocity_forward
+    let reverse = v.reversing != 0
+    let loaded = GearboxState.from_code(v.gearbox_state) == .Some(GearboxState.Loaded)
+    let forward_launch = forward > tuning.forward_launch_lower_speed
+        && tuning.forward_launch_upper_speed > forward
+        && throttle
+        && loaded
+        && !reverse
+        && !low_grip
+    let reverse_launch = false
+    let forward_grip_launch = false
+    if forward > tuning.reverse_launch_lower_speed
+        && tuning.reverse_launch_upper_speed > forward
+        && throttle
+        && loaded
+        && reverse
+        && !low_grip
+    {
+        reverse_launch = true
+    } else {
+        forward_grip_launch = low_grip && tuning.forward_hold_speed > forward && !reverse
+    }
+    let reverse_grip_launch = low_grip && forward > tuning.reverse_hold_speed && reverse
+    if forward_launch || forward_grip_launch {
+        v.gearbox_state = GearboxState.ForwardLaunch.code()
+        if v.gear == 0 {
+            v.gear = 1
+            v.shift_remaining = SHIFT_SECONDS
+        }
+    } else if reverse_launch || reverse_grip_launch {
+        v.gearbox_state = GearboxState.ReverseLaunch.code()
+        if v.gear != 0 {
+            v.gear = 0
+            v.shift_remaining = SHIFT_SECONDS
+        }
+    }
+}
+
+fn select_gear(mut v: engine.vehicle.Vehicle, tuning: engine.vehicle.Tuning, pivot: bool) {
+    let st = GearboxState.from_code(v.gearbox_state)
+    if !(st == .Some(GearboxState.Shifting) || st == .Some(GearboxState.Loaded)) {
+        return
+    }
+    let gear = v.gear
+    if v.reversing != 0 {
+        if gear != 0 {
+            v.gearbox_state = GearboxState.Shifting.code()
+            v.shift_rpm_rate = DOWNSHIFT_RPM_RATE
+            if DIRECTION_CHANGE_RPM > v.rpm {
+                v.gear = 0
+                v.shift_remaining = if pivot { PIVOT_SHIFT_SECONDS } else { SHIFT_SECONDS }
+            }
+        }
+        return
+    }
+    if gear == 0 {
+        v.gearbox_state = GearboxState.Shifting.code()
+        v.shift_rpm_rate = UPSHIFT_RPM_RATE
+        if DIRECTION_CHANGE_RPM > v.rpm {
+            v.gear = 1
+            gear = 1
+            v.shift_remaining = SHIFT_SECONDS
+        } else {
+            return
+        }
+    }
+    let maximum = tuning.maximum_rpm
+    let target = v.target_rpm
+    if target > maximum * tuning.upshift_ratios.at(gear.to_u64()) && gear < TOP_GEAR {
+        v.gear = gear + 1
+        v.shift_remaining = SHIFT_SECONDS
+        v.gearbox_state = GearboxState.Shifting.code()
+        v.shift_rpm_rate = UPSHIFT_RPM_RATE
+    } else if maximum * tuning.downshift_ratios.at(gear.to_u64()) > target && gear > 1 {
+        v.gear = gear - 1
+        v.shift_remaining = SHIFT_SECONDS
+        v.gearbox_state = GearboxState.Shifting.code()
+        v.shift_rpm_rate = DOWNSHIFT_RPM_RATE
+    }
+}
+
+fn advance_pivot_rpm(mut v: engine.vehicle.Vehicle, tuning: engine.vehicle.Tuning, dt: f32) {
+    let maximum = tuning.maximum_rpm
+    let current = v.rpm
+    v.rpm_boost = MAX_RPM_BOOST
+    v.target_rpm = maximum
+    if maximum > current {
+        v.rpm = dt * tuning.rpm_pivot_rate + current
+    } else if current > maximum {
+        v.rpm = dt * tuning.rpm_air_deceleration + current
+    }
+}
+
+fn advance_loaded_rpm(
+    mut v: engine.vehicle.Vehicle,
+    tuning: engine.vehicle.Tuning,
+    throttle: bool,
+    pivot: bool,
+    dt: f32,
+) {
+    let armed = v.slip_armed
+    let boost: f32 = if armed != 0 && throttle {
+        let current = v.rpm_boost
+        let next = if MAX_RPM_BOOST > current {
+            (MAX_RPM_BOOST - current) * RPM_BOOST_RATE * dt + current
+        } else {
+            MAX_RPM_BOOST
+        }
+        v.rpm_boost = next
+        next
+    } else {
+        v.rpm_boost = 1.0
+        1.0
+    }
+    let gear = v.gear
+    let gs = vehicle_ground_speed(v)
+    let target = std.f32.abs(gs * boost) * tuning.gear_ratios.at(gear.to_u64())
+    v.target_rpm = target
+    if (v.reversing != 0) == (gear != 0) {
+        target = 0.0
+        v.target_rpm = 0.0
+    }
+    let current = v.rpm
+    if target > current {
+        let next = dt * tuning.rpm_loaded_acceleration + current
+        v.rpm = next
+        if next > target {
+            v.gearbox_state = GearboxState.Loaded.code()
+        }
+    } else {
+        let rate = if throttle {
+            if armed != 0 && !pivot {
+                tuning.rpm_air_deceleration
+            } else {
+                tuning.rpm_loaded_deceleration
+            }
+        } else {
+            tuning.rpm_coast_rate
+        }
+        let next = current - dt * rate
+        v.rpm = next
+        if target > next {
+            v.gearbox_state = GearboxState.Loaded.code()
+        }
+    }
+}
+
+fn advance_launch_rpm(
+    mut v: engine.vehicle.Vehicle,
+    tuning: engine.vehicle.Tuning,
+    throttle: bool,
+    low_grip: bool,
+    reverse: bool,
+    dt: f32,
+) {
+    let forward = v.force_velocity_forward
+    let coasting = if reverse {
+        if low_grip {
+            tuning.reverse_hold_speed > forward
+        } else {
+            tuning.reverse_launch_lower_speed > forward || forward > tuning.reverse_launch_upper_speed
+        }
+    } else if low_grip {
+        forward > tuning.forward_hold_speed
+    } else {
+        forward > tuning.forward_launch_upper_speed || tuning.forward_launch_lower_speed > forward
+    }
+    v.rpm_boost = 1.0
+    let ratio_index: u64 = if reverse { 0 } else { 1 }
+    let target = std.f32.abs(forward) * tuning.gear_ratios.at(ratio_index)
+    v.target_rpm = target
+    if coasting || !throttle {
+        let next = v.rpm - dt * tuning.rpm_coast_rate
+        v.rpm = next
+        if target >= next {
+            v.rpm = target
+            v.gearbox_state = GearboxState.Loaded.code()
+        }
+    } else {
+        v.rpm = v.rpm + dt * tuning.rpm_launch_rate
+    }
+}

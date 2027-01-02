@@ -1,0 +1,184 @@
+namespace packs.catalog
+
+fn read_u32_le_opt(b: [u8], p: u64) -> Option<u32> {
+    if p > b.len() || b.len() - p < 4 {
+        return .None
+    }
+    let v = b[p].to_u32()
+        | (b[p + 1].to_u32() << 8)
+        | (b[p + 2].to_u32() << 16)
+        | (b[p + 3].to_u32() << 24)
+    .Some(v)
+}
+
+fn find_u32_le(b: [u8], word: u32) -> Option<u64> {
+    if b.len() < 4 {
+        return .None
+    }
+    let b0 = (word & 0xFF).to_u8()
+    let b1 = ((word >> 8) & 0xFF).to_u8()
+    let b2 = ((word >> 16) & 0xFF).to_u8()
+    let b3 = ((word >> 24) & 0xFF).to_u8()
+    let limit = b.len() - 4
+    let i: u64 = 0
+    while i <= limit {
+        if b[i] == b0 && b[i + 1] == b1 && b[i + 2] == b2 && b[i + 3] == b3 {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+fn decoration(
+    set: packs.packs.PackSet,
+    path: str,
+) -> Decoration needs { std.sys.Fs } fails { packs.Error } {
+    let buf = set.read_path(path)?
+    let head = match packs.unpack.parse_head(buf.view_of()) {
+        .Some(.Ok(h)) => h,
+        .Some(.Err(e)) => fail e,
+        .None => fail packs.err("truncated header"),
+    }
+    let stem = packs.packs.block_name(path)
+    let id_opt: Option<str> = .None
+    let hdr_slice = buf.view_of()[0..head.body_start]
+    if hdr_slice.len() >= 8 {
+        let limit = hdr_slice.len() - 8
+        let p: u64 = 0
+        while p <= limit {
+            if hdr_slice[p] == 3
+                && hdr_slice[p + 1] == 0
+                && hdr_slice[p + 2] == 0
+                && hdr_slice[p + 3] == 0
+                && hdr_slice[p + 4] == 0
+                && hdr_slice[p + 5] == 0
+                && hdr_slice[p + 6] == 0
+                && hdr_slice[p + 7] == 0x40
+            {
+                if read_u32_le_opt(buf.view_of(), p + 8) is .Some(n_u32) {
+                    let n = n_u32.to_u64()
+                    if p + 12 <= buf.len() && n <= buf.len() - (p + 12) {
+                        id_opt = .Some(buf.view_of()[p + 12..p + 12 + n].to_vec().into_str_lossy())
+                    }
+                }
+                break
+            }
+            p = p + 1
+        }
+    }
+    let name: str = match id_opt {
+        .Some(id) => id,
+        .None => {
+            if stem.starts_with("Base") {
+                stem[4..stem.len()].clone()
+            } else {
+                stem.clone()
+            }
+        },
+    }
+    let ref_keys = head.ref_files.keys_view().to_vec()
+    ref_keys.sort()
+    let refs: Vec<str> = []
+    for i in 0..ref_keys.len() {
+        if head.ref_path(path, ref_keys[i]) is .Some(rp) {
+            refs.push(rp)
+        }
+    }
+    let map: Option<str> = .None
+    let dim_path: Option<str> = .None
+    for i in 0..refs.len() {
+        let low = std.text.ascii_lower_str(refs[i])
+        if map is .None && low.ends_with(".map.gbx") {
+            map = .Some(refs[i].clone())
+        }
+        if dim_path is .None && low.ends_with(".decorationsize.gbx") {
+            dim_path = .Some(refs[i].clone())
+        }
+    }
+    let dimensions: Option<Vec<u8>> = match dim_path {
+        .Some(p) => .Some(set.read_path(p)?),
+        .None => .None,
+    }
+    let lvl0: Option<u32> = match dimensions {
+        .Some(b) => level0(b.view_of()),
+        .None => .None,
+    }
+    let map_size: Option<[i32; 3]> = match dimensions {
+        .Some(b) => .Some(decoration_map_size(b.view_of())?),
+        .None => .None,
+    }
+    let d = Decoration {
+        name,
+        map: map.clone(),
+        level0: lvl0,
+        map_size,
+        ..Decoration.default()
+    }
+    if map is .Some(m) {
+        let mbytes = set.read_path(m)?
+        let parsed = try {
+            gbx.map.Map.parse(mbytes.view_of())?
+        } catch {
+            gbx.Error { msg } => fail packs.err(msg),
+        }
+        d.collection = parsed.collection.clone()
+        d.size = parsed.size
+        let blocks = Vec.with_capacity<(str, u8, [i32; 3], u32)>(parsed.blocks.len())
+        for bi in 0..parsed.blocks.len() {
+            let b = parsed.blocks[bi]
+            blocks.push((b.name.clone(), b.dir, b.coord, b.flags))
+        }
+        d.blocks = move blocks
+    }
+    d
+}
+
+fn decoration_map_size(b: [u8]) -> [i32; 3] fails { packs.Error } {
+    let .Some(p) = find_u32_le(b, 0x0303b002u32) else {
+        fail packs.err("decoration size chunk")
+    }
+    try {
+        let r = gbx.reader.Reader.new(b[p + 4..b.len()])
+        let _ = r.u32()?
+        let x = r.i32()?
+        let y = r.i32()?
+        let z = r.i32()?
+        [x, y, z]
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+}
+
+fn level0(b: [u8]) -> Option<u32> {
+    let .Some(p) = find_u32_le(b, 0x0303b002u32) else {
+        return .None
+    }
+    let .Some(a) = read_u32_le_opt(b, p + 4) else {
+        return .None
+    }
+    let .Some(flag) = read_u32_le_opt(b, p + 20) else {
+        return .None
+    }
+    let base: u32 = match find_u32_le(b, 0x0303b003u32) {
+        .Some(q) => {
+            if read_u32_le_opt(b, q + 4) == .Some(gbx.reader.SKIP) {
+                let .Some(v) = read_u32_le_opt(b, q + 16) else {
+                    return .None
+                }
+                v
+            } else {
+                0u32
+            }
+        },
+        .None => 0u32,
+    }
+    if flag != 0 {
+        let a1: Option<u32> = try std.u32.checked_add(a, 1)
+        let .Some(a1v) = a1 else { return .None }
+        let res: Option<u32> = try std.u32.checked_add(a1v, base)
+        res
+    } else {
+        .Some(base)
+    }
+}

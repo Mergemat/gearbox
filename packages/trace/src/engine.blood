@@ -1,0 +1,210 @@
+namespace trace
+
+pub trait Engine {
+    fn step(mut e: Self, c: engine.session.Controls)
+    fn state(mut e: Self) -> TickState
+}
+
+impl Engine for engine.session.Session {
+    fn step(mut e: engine.session.Session, c: engine.session.Controls) {
+        e.step(c)
+    }
+
+    fn state(mut e: engine.session.Session) -> TickState {
+        session_state(e)
+    }
+}
+
+@derive(Eq, Show)
+pub struct Setup {
+    pub map: str = "",
+    pub t0: i32 = 0,
+    pub seed: Option<u32> = .None,
+    pub packs: Option<str> = .None,
+}
+
+pub fn record<E: Engine>(mut eng: E, steps_in: [engine.session.Controls]) -> Vec<TickState> {
+    let out = Vec.with_capacity<TickState>(steps_in.len() + 1)
+    out.push(eng.state())
+    for c in steps_in {
+        eng.step(c)
+        out.push(eng.state())
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub enum Outcome {
+    Exact(u64),
+    Diff(u64, i32, FieldDiff),
+}
+
+pub fn check<E: Engine>(mut eng: E, trace: Trace) -> Outcome fails { Error } {
+    trace.case.validate_state_count(trace.states.len())?
+    let tick: u64 = 0
+    while true {
+        let want = trace.states[tick]
+        if first_diff(want, eng.state()) is .Some(diff) {
+            return Outcome.Diff(tick, want.race_ms, move diff)
+        }
+        if tick >= trace.case.steps.len() {
+            break
+        }
+        eng.step(trace.case.steps[tick])
+        tick = tick + 1
+    }
+    Outcome.Exact(trace.states.len())
+}
+
+pub struct Perturbed<E: Engine> {
+    pub inner: E,
+    pub tick: u64 = 0,
+    pub at: u64 = 0,
+    pub word: u64 = 0,
+}
+
+impl<E: Engine> Engine for Perturbed<E> {
+    fn step(mut p: Perturbed<E>, c: engine.session.Controls) {
+        p.inner.step(c)
+        p.tick = p.tick + 1
+    }
+
+    fn state(mut p: Perturbed<E>) -> TickState {
+        let s = p.inner.state()
+        if p.tick != p.at {
+            return s
+        }
+        let w = s.words()
+        w[p.word] = w[p.word] ^ 1u32
+        TickState.from_words(w, move s.race)
+    }
+}
+
+fn file_matches(path: str, expected_len: u64, expected_hash: u64) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(md) => {
+            if md.kind != std.sys.FileKind.File || md.len != expected_len {
+                return false
+            }
+        },
+        .Err(_) => return false,
+    }
+    match try std.sys.Fs.read(path) {
+        .Ok(bytes) => fnv64(bytes.view_of()) == expected_hash,
+        .Err(_) => false,
+    }
+}
+
+pub fn find_map(trace: Trace, dir: str, search: [str]) -> Option<str> needs { std.sys.Fs } {
+    let m = trace.case.map
+    if !m.path.is_empty() && file_matches(m.path, m.len, m.hash) {
+        return .Some(m.path.clone())
+    }
+    let local = std.path.join(dir, "maps")
+    let dirs: Vec<str> = [local]
+    for s in search {
+        dirs.push(s.clone())
+    }
+    for d in dirs {
+        let cand = std.path.join(d, m.file)
+        if file_matches(cand, m.len, m.hash) {
+            return .Some(cand)
+        }
+    }
+    for d in dirs {
+        let entries = match try std.sys.Fs.list(d) {
+            .Ok(es) => es,
+            .Err(_) => continue,
+        }
+        for e in entries {
+            let cand = std.path.join(d, e.name)
+            if file_matches(cand, m.len, m.hash) {
+                return .Some(cand)
+            }
+        }
+    }
+    .None
+}
+
+struct ToyEngine {
+    state: TickState,
+}
+
+impl Engine for ToyEngine {
+    fn step(mut e: ToyEngine, c: engine.session.Controls) {
+        e.state.race_ms = e.state.race_ms + 10
+        e.state.body.position[0] = F32.new(e.state.body.position[0].get() + c.steer)
+    }
+
+    fn state(mut e: ToyEngine) -> TickState {
+        e.state.clone()
+    }
+}
+
+fn toy_trace() -> Trace {
+    let steps_vec: Vec<engine.session.Controls> = []
+    for k in 0..6u64 {
+        steps_vec.push(engine.session.Controls { gas: 1.0, brake: 0.0, steer: k.to_f32() * 0.25 })
+    }
+    let e = ToyEngine { state: TickState { race_ms: -20, ..TickState {} } }
+    let states = record(mut e, steps_vec.view_of())
+    Trace {
+        case: Case {
+            id: "toy",
+            map: MapRef {},
+            source: "",
+            t0: -20,
+            seed: .None,
+            start_ms: -20,
+            steps: move steps_vec,
+        },
+        engine: "toy",
+        states: move states,
+    }
+}
+
+test "incomplete_in_memory_traces_are_rejected_before_playback" {
+    let t = toy_trace()
+    t.states.clear()
+    let e = ToyEngine { state: TickState {} }
+    assert (try check(mut e, t)) is .Err(_)
+}
+
+test "check_passes_the_same_engine_and_names_the_first_perturbed_word" {
+    let t = toy_trace()
+    assert t.states.len() == 7
+    let e1 = ToyEngine { state: TickState { race_ms: -20, ..TickState {} } }
+    assert check(mut e1, t)? == Outcome.Exact(7)
+    let names = TickState.names()
+    let word: u64 = 0
+    for i in 0..names.len() {
+        if names[i].0.format() == "wheels[1].steer" {
+            word = i
+            break
+        }
+    }
+    let p = Perturbed<ToyEngine> {
+        inner: ToyEngine { state: TickState { race_ms: -20, ..TickState {} } },
+        tick: 0,
+        at: 4,
+        word,
+    }
+    match check(mut p, t)? {
+        .Diff(tick, race_ms, diff) => {
+            assert tick == 4
+            assert race_ms == 20
+            assert diff.field == "wheels[1].steer"
+        },
+        .Exact(_) => assert false,
+    }
+    let other = t.clone()
+    other.case.steps[2].steer = 0.0
+    let e2 = ToyEngine { state: TickState { race_ms: -20, ..TickState {} } }
+    match check(mut e2, other)? {
+        .Diff(tick, _, diff) => {
+            assert tick == 3
+            assert diff.field == "body.position.x"
+        },
+        .Exact(_) => assert false,
+    }
+}

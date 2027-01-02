@@ -1,0 +1,197 @@
+namespace engine.collision.narrow.sphere_convex
+
+@overflow(wrap)
+pub fn contacts(
+    sphere: engine.collision.SphereShape,
+    a_ref: engine.ids.EntryId,
+    a: engine.collision.Surface,
+    shape: engine.static_world.Convex,
+    b_ref: engine.ids.EntryId,
+    b: engine.collision.Surface,
+    mut out: engine.collision.ContactList,
+) {
+    assert !shape.faces.is_empty()
+    let center = local_center(a.iso.pos.sub(b.iso.pos), b.iso.rot)
+    let radius = sphere.radius
+    let behind: u64 = 0
+    let nearest_dist: f32 = std.f32.MIN
+    let nearest_normal = engine.math.VEC3_ZERO
+    let edges: [[u32; 2]; 64] = [[0u32, 0u32]; 64]
+    let edge_count: u64 = 0
+    let face_contact: Option<(f32, engine.math.Vec3)> = .None
+    let fi: u64 = 0
+    while fi < shape.faces.len() {
+        let face = shape.faces[fi]
+        let normal = face.normal
+        let distance = center.dot_yxz(normal) + face.offset
+        if distance > radius {
+            fi = fi + 1
+            continue
+        }
+        if 0.0 > distance {
+            behind = behind + 1
+            if !(nearest_dist > distance) {
+                nearest_dist = distance
+                nearest_normal = normal
+            }
+            fi = fi + 1
+            continue
+        }
+        let projected = engine.math.Vec3.scale_l(-distance, normal).add(center)
+        match outside_edge(shape, face, projected) {
+            .Some(pair) => {
+                let edge = pair.0
+                let side = pair.1
+                if radius > side && edge_count < 64 && !contains_edge(edges[0..edge_count], edge) {
+                    edges[edge_count] = edge
+                    edge_count = edge_count + 1
+                }
+            },
+            .None => {
+                face_contact = .Some((distance, normal))
+                break
+            },
+        }
+        fi = fi + 1
+    }
+    if face_contact is .None && behind == shape.faces.len() {
+        face_contact = .Some((nearest_dist, nearest_normal))
+    }
+    if face_contact is .Some(fc) {
+        let distance = fc.0
+        let normal = fc.1
+        let point = engine.math.Vec3.scale_l(-distance, normal).add(center)
+        let x = b.iso.rot.rows[0]
+        let y = b.iso.rot.rows[1]
+        let z = b.iso.rot.rows[2]
+        let world_normal = rotate(normal.neg(), b.iso.rot).neg()
+        out.take_with(|mut contact: engine.collision.Contact| -> () {
+            contact.flags.set(engine.collision.CONTACT_FLAGS_FACE, true)
+            contact.flags.set(engine.collision.CONTACT_FLAGS_OTHER_POINT, false)
+            contact.normal = world_normal
+            contact.penetration = engine.math.Vec3.scale_l(radius - distance, world_normal)
+            contact.point = engine.math.Vec3.new(point.dot(x), point.dot_yxz(y), point.dot_yxz(z)).add(b.iso.pos)
+            contact.a = .Some(a_ref)
+            contact.b = .Some(b_ref)
+            contact.material_a = sphere.material
+            contact.material_b = shape.material
+        })
+    } else if closest_edge(shape, edges[0..edge_count], center, radius) is .Some(ce) {
+        let distance = ce.0
+        let point = ce.1
+        let world_point = rotate(point, b.iso.rot).add(b.iso.pos)
+        let world_normal = engine.collision.narrow.convex.unit(world_point.sub(a.iso.pos)).neg()
+        out.take_with(|mut contact: engine.collision.Contact| -> () {
+            contact.normal = world_normal
+            contact.penetration = engine.math.Vec3.scale_l(radius - std.f32.sqrt(distance), world_normal)
+            contact.point = world_point
+            contact.a = .Some(a_ref)
+            contact.b = .Some(b_ref)
+            contact.material_a = sphere.material
+            contact.material_b = shape.material
+        })
+    }
+}
+
+@overflow(wrap)
+fn contains_edge(edges: [[u32; 2]], target: [u32; 2]) -> bool {
+    let i: u64 = 0
+    while i < edges.len() {
+        if edges[i][0] == target[0] && edges[i][1] == target[1] {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+fn outside_edge(
+    hull: engine.static_world.Convex,
+    face: engine.static_world.Face,
+    projected: engine.math.Vec3,
+) -> Option<([u32; 2], f32)> {
+    let start = face.start.to_u64()
+    let count = face.count.to_u64()
+    let previous = hull.indices[start]
+    let point = hull.vertices[previous.to_u64()]
+    let normal = face.normal
+    let k = count
+    while k > 0 {
+        k = k - 1
+        let id = hull.indices[start + k]
+        let next = hull.vertices[id.to_u64()]
+        let edge = engine.collision.narrow.convex.unit(point.sub(next))
+        let delta = projected.sub(next)
+        let side = (edge.z * normal.x - edge.x * normal.z) * delta.y
+            + (edge.y * normal.z - edge.z * normal.y) * delta.x
+            + (edge.x * normal.y - edge.y * normal.x) * delta.z
+        if side > 0.0 {
+            let lo = if id < previous { id } else { previous }
+            let hi = if id > previous { id } else { previous }
+            return .Some(([lo, hi], side))
+        }
+        previous = id
+        point = next
+    }
+    .None
+}
+
+@overflow(wrap)
+fn closest_edge(
+    hull: engine.static_world.Convex,
+    edges: [[u32; 2]],
+    center: engine.math.Vec3,
+    radius: f32,
+) -> Option<(f32, engine.math.Vec3)> {
+    let best: f32 = std.f32.MAX
+    let has_closest = false
+    let closest_pt = engine.math.VEC3_ZERO
+    let idx: u64 = 0
+    while idx < edges.len() {
+        let e = edges[idx]
+        let a = hull.vertices[e[0].to_u64()]
+        let b = hull.vertices[e[1].to_u64()]
+        let midpoint = b.add(a).scale(0.5)
+        let edge = b.sub(a)
+        let squared = edge.dot_yxz(edge)
+        let direction = edge
+        let half: f32 = 0.0
+        if squared > 1.0e-10 && std.f32.MAX > squared {
+            let length = std.f32.sqrt(squared)
+            direction = edge.scale(1.0 / length)
+            half = length * 0.5
+        }
+        let seg = engine.collision.narrow.convex.segment_distance(midpoint, direction, half, center)
+        let distance = seg.0
+        let t = seg.1
+        if distance > radius * radius || distance >= best {
+            idx = idx + 1
+            continue
+        }
+        best = distance
+        closest_pt = direction.scale(t).add(midpoint)
+        has_closest = true
+        idx = idx + 1
+    }
+    if has_closest {
+        .Some((best, closest_pt))
+    } else {
+        .None
+    }
+}
+
+fn local_center(delta: engine.math.Vec3, rotation: engine.math.Mat3) -> engine.math.Vec3 {
+    engine.math.Vec3.new(
+        delta.dot_yxz(rotation.col(0)),
+        delta.dot(rotation.col(1)),
+        delta.dot(rotation.col(2)),
+    )
+}
+
+fn rotate(point: engine.math.Vec3, rotation: engine.math.Mat3) -> engine.math.Vec3 {
+    engine.math.Vec3.new(
+        point.dot_yxz(rotation.rows[0]),
+        point.dot_yxz(rotation.rows[1]),
+        point.dot_yxz(rotation.rows[2]),
+    )
+}

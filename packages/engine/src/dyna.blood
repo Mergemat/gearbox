@@ -1,0 +1,814 @@
+namespace engine.dyna
+
+pub trait Collision {
+    fn placement(c: Self, item: engine.ids.DynamicItemId) -> engine.math.Iso
+    fn set_placement(mut c: Self, item: engine.ids.DynamicItemId, pose: engine.math.Iso)
+    fn restore_placement(mut c: Self, item: engine.ids.DynamicItemId, pose: engine.math.Iso)
+    fn set_body(mut c: Self, item: engine.ids.DynamicItemId, handle: BodyHandle)
+    fn is_water(c: Self, item: engine.ids.DynamicItemId) -> bool
+    fn refresh_bodies(mut c: Self, handles: Handles, bodies: [Body])
+    fn cache_into(
+        mut c: Self,
+        handles: Handles,
+        bodies: [Body],
+        mut out: Vec<engine.dyna.solver.CollisionRecord>,
+    )
+    fn detect(
+        mut c: Self,
+        records: [engine.dyna.solver.CollisionRecord],
+        skip_flagged: bool,
+        mut work: engine.dyna.solver.SolverWork,
+    )
+}
+
+@derive(Copy, Eq, Show)
+pub struct Tick {
+    pub ms: u32 = 0,
+    pub dt: f32 = 0.0,
+}
+
+@derive(Eq, Show)
+pub struct Dyna {
+    pub bodies: Vec<Body> = [],
+    pub handles: Handles = Handles {},
+    pub active: Vec<u32> = [],
+    pub animations: Vec<engine.dyna.kinematic.Motion> = [],
+    pub constraints: Vec<engine.dyna.kinematic.KinematicConstraint> = [],
+    pub gravity: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub coefficient: f32 = 0.0,
+    pub dynamic_registered: bool = false,
+    pub race_origin: u32 = 0,
+    pub step_count: u32 = 0,
+    pub tick_ms: u32 = 0,
+    pub rng: u32 = 0,
+    pub centered: bool = false,
+    pub pending_wakes: Vec<BodyHandle> = [],
+    pub pending_removals: Vec<BodyHandle> = [],
+    pub props_count: u32 = 0,
+    pub work: engine.dyna.solver.SolverWork = engine.dyna.solver.SolverWork {},
+}
+
+@inline
+pub fn Dyna.default() -> Dyna {
+    Dyna {}
+}
+
+@inline
+fn wake_index(idx: BodyIndex) {
+    if idx.index == std.u16.MAX && idx.wake_disabled != 1u8 {
+        assert false
+    }
+}
+
+pub fn Dyna.clone_with_work(dyna: Dyna, move work: engine.dyna.solver.SolverWork) -> Dyna {
+    Dyna {
+        bodies: dyna.bodies.clone(),
+        handles: dyna.handles.clone(),
+        active: dyna.active.clone(),
+        animations: dyna.animations.clone(),
+        constraints: dyna.constraints.clone(),
+        gravity: dyna.gravity,
+        coefficient: dyna.coefficient,
+        dynamic_registered: dyna.dynamic_registered,
+        race_origin: dyna.race_origin,
+        step_count: dyna.step_count,
+        tick_ms: dyna.tick_ms,
+        rng: dyna.rng,
+        centered: dyna.centered,
+        pending_wakes: dyna.pending_wakes.clone(),
+        pending_removals: dyna.pending_removals.clone(),
+        props_count: dyna.props_count,
+        work,
+    }
+}
+
+pub fn Dyna.clone_for_save(dyna: Dyna) -> Dyna {
+    dyna.clone_with_work(move dyna.work.clone_state())
+}
+
+@overflow(wrap)
+pub fn Dyna.kinematic_update<C: Collision>(mut dyna: Dyna, now: i64, mut collision: C) {
+    let start = if dyna.race_origin == engine.dyna.constants.NULL_INDEX {
+        0i64
+    } else {
+        dyna.race_origin.to_i64() * 1000000i64
+    }
+    let t = if now > start { now - start } else { 10000000i64 }
+    let i: u64 = 0
+    while i < dyna.animations.len() {
+        let phase = dyna.animations[i].phase
+        dyna.animations[i].current = dyna.animations[i].model.transform(t, phase)
+        dyna.animations[i].past = dyna.animations[i].model.transform(t - 1000000i64, phase)
+        i = i + 1
+    }
+    let has_prev = false
+    let prev_anim: u32 = 0u32
+    let prev_rot: [u32; 9] = [0u32; 9]
+    let prev_state = BODY_STATE_DEFAULT
+    i = 0
+    while i < dyna.constraints.len() {
+        let row = dyna.constraints[i]
+        let anim_idx = row.animation.to_u64()
+        let cur_motion = dyna.animations[anim_idx].current
+        let past_motion = dyna.animations[anim_idx].past
+        let slot = dyna.handles.slot(row.body).to_u64()
+        let rot_arr = row.placement.rot.to_array()
+        let rotation: [u32; 9] = [
+            std.f32.to_bits(rot_arr[0]),
+            std.f32.to_bits(rot_arr[1]),
+            std.f32.to_bits(rot_arr[2]),
+            std.f32.to_bits(rot_arr[3]),
+            std.f32.to_bits(rot_arr[4]),
+            std.f32.to_bits(rot_arr[5]),
+            std.f32.to_bits(rot_arr[6]),
+            std.f32.to_bits(rot_arr[7]),
+            std.f32.to_bits(rot_arr[8]),
+        ]
+        let state = if has_prev && prev_anim == row.animation && prev_rot == rotation {
+            prev_state.translated(
+                row.placement.transform_point(cur_motion.pos),
+                row.placement.transform_point(past_motion.pos),
+                engine.dyna.constants.SAMPLE_DT,
+            )
+        } else {
+            let current = row.placement.compose(cur_motion)
+            let past = row.placement.compose(past_motion)
+            let s = BodyState.kinematic(current, past, engine.dyna.constants.SAMPLE_DT)
+            has_prev = true
+            prev_anim = row.animation
+            prev_rot = rotation
+            prev_state = s
+            s
+        }
+        dyna.bodies[slot].state = state
+        if dyna.bodies[slot].item is .Some(item) {
+            collision.set_placement(item, dyna.bodies[slot].state.pose())
+        }
+        i = i + 1
+    }
+}
+
+@overflow(wrap)
+pub fn Dyna.update<C: Collision>(mut dyna: Dyna, tick: Tick, mut collision: C) {
+    dyna.step_count = engine.numeric.wrap_add_u32(dyna.step_count, 1u32)
+    dyna.work.buckets.reset()
+    if !dyna.pending_wakes.is_empty() {
+        // todo!("pending wake list")
+        assert false
+    }
+    let all_external = true
+    let i: u64 = 0
+    while i < dyna.bodies.len() {
+        if !(dyna.bodies[i].model.externally_simulated != 0u32 && (dyna.bodies[i].owner_item is .None)) {
+            all_external = false
+            break
+        }
+        i = i + 1
+    }
+    dyna.tick_ms = tick.ms
+    if all_external {
+        collision.refresh_bodies(dyna.handles, dyna.bodies.view_of())
+    } else {
+        let cache = std.mem.replace(mut dyna.work.records, [])
+        collision.cache_into(dyna.handles, dyna.bodies.view_of(), mut cache)
+        let now = engine.numeric.wrap_mul_u32(
+            engine.math.cvtt64(tick.dt * 1000.0).to_u32(),
+            dyna.step_count,
+        )
+        engine.dyna.solver.internal_step(mut dyna, now, cache.view_of(), mut collision)
+        dyna.work.records = move cache
+    }
+    i = 0
+    while i < dyna.bodies.len() {
+        dyna.bodies[i].record.added_mass = 0.0
+        i = i + 1
+    }
+    dyna.process_removals()
+}
+
+pub fn Dyna.step<C: Collision>(mut dyna: Dyna, tick: Tick, mut collision: C) {
+    dyna.kinematic_update(tick.ms.to_i64() * 1000000i64, mut collision)
+    dyna.finish_step(tick, mut collision)
+}
+
+pub fn Dyna.finish_step<C: Collision>(mut dyna: Dyna, tick: Tick, mut collision: C) {
+    dyna.update(tick, mut collision)
+    if dyna.props_count != 0u32 {
+        // todo!("attached props")
+        assert false
+    }
+}
+
+pub fn Dyna.register<C: Collision>(
+    mut dyna: Dyna,
+    params: BodyParams,
+    pose: engine.math.Iso,
+    mut collision: C,
+) -> BodyHandle {
+    let handle = dyna.handles.take()
+    let state = BODY_STATE_DEFAULT
+    state.set_pose(pose)
+    let parent_raw = if params.parent is .Some(h) {
+        h.raw
+    } else {
+        engine.dyna.constants.NULL_INDEX
+    }
+    let record = DynaBody {
+        coefficient: dyna.coefficient,
+        has_pre_collision_callback: params.has_pre_collision_callback,
+        parent: parent_raw,
+        ..DYNA_BODY_DEFAULT
+    }
+    if params.parent is .Some(parent) {
+        let slot = dyna.handles.slot(parent)
+        dyna.bodies[slot.to_u64()].record.parent = handle.raw
+    }
+    let index = dyna.active.len().to_u16()
+    let slot = dyna.bodies.len().to_u32()
+    dyna.active.push(slot)
+    dyna.dynamic_registered = dyna.dynamic_registered || params.special
+    if params.item is .Some(item) {
+        collision.set_body(item, handle)
+    }
+    if params.owner_item is .Some(item) {
+        collision.set_body(item, handle)
+    }
+    let flags = BODY_OPTIONS_EMPTY
+    flags.set(BODY_OPTIONS_FIXED, params.fixed)
+    flags.set(BODY_OPTIONS_SPECIAL, params.special)
+    flags.set(BODY_OPTIONS_KINEMATIC, params.kinematic)
+    dyna.bodies.push(Body {
+        inertia: BodyInertia { diagonal: params.model.inverse_inertia(), inverse_mass: 0.0 },
+        model: params.model,
+        record,
+        state,
+        item: params.item,
+        owner_item: params.owner_item,
+        flags,
+        index: BodyIndex { rest_since: engine.dyna.constants.NULL_INDEX, index, wake_disabled: 0u8 },
+        forces: params.forces,
+        acc: FORCE_ACC_DEFAULT,
+    })
+    handle
+}
+
+pub fn Dyna.remove<C: Collision>(mut dyna: Dyna, handle: BodyHandle, mut collision: C) {
+    dyna.pending_removals.push(handle)
+    let slot = dyna.handles.slot(handle)
+    engine.dyna.solver.deactivate(mut dyna.bodies, mut dyna.active, [slot], false)
+    let idx = slot.to_u64()
+    let old_item = dyna.bodies[idx].item
+    dyna.bodies[idx].item = .None
+    let old_owner = dyna.bodies[idx].owner_item
+    dyna.bodies[idx].owner_item = .None
+    if old_item is .Some(item) {
+        collision.set_body(item, BodyHandle.new(engine.dyna.constants.NULL_INDEX))
+    }
+    if old_owner is .Some(item) {
+        collision.set_body(item, BodyHandle.new(engine.dyna.constants.NULL_INDEX))
+    }
+    let parent = dyna.bodies[idx].record.parent
+    dyna.bodies[idx].record.parent = engine.dyna.constants.NULL_INDEX
+    dyna.bodies[idx].flags.set(BODY_OPTIONS_NO_STATIC_COLLISION, true)
+    if parent != engine.dyna.constants.NULL_INDEX {
+        let pslot = dyna.handles.slot(BodyHandle.new(parent))
+        dyna.bodies[pslot.to_u64()].record.parent = engine.dyna.constants.NULL_INDEX
+    }
+}
+
+@overflow(wrap)
+pub fn Dyna.process_removals(mut dyna: Dyna) {
+    let removals = std.mem.replace(mut dyna.pending_removals, [])
+    let i: u64 = 0
+    while i < removals.len() {
+        let handle = removals[i]
+        let slot = dyna.handles.slot(handle).to_u64()
+        let last = dyna.bodies.len() - 1
+        if slot < last {
+            let index = dyna.bodies[last].index.index
+            if index != std.u16.MAX {
+                dyna.active[index.to_u64()] = slot.to_u32()
+            }
+            dyna.bodies[slot] = dyna.bodies[last]
+        }
+        let _ = try dyna.bodies.pop()
+        dyna.handles.free(handle)
+        i = i + 1
+    }
+}
+
+@inline
+pub fn Dyna.body_slot(dyna: Dyna, h: BodyHandle) -> u64 {
+    dyna.handles.slot(h).to_u64()
+}
+
+@inline
+pub fn Dyna.body(dyna: Dyna, h: BodyHandle) -> Body {
+    dyna.bodies[dyna.handles.slot(h).to_u64()]
+}
+
+@inline
+pub fn Dyna.set_body(mut dyna: Dyna, h: BodyHandle, body: Body) {
+    let slot = dyna.handles.slot(h).to_u64()
+    dyna.bodies[slot] = body
+}
+
+@inline
+pub fn Dyna.with_body_mut(mut dyna: Dyna, h: BodyHandle, f: |mut Body| -> ()) {
+    let slot = dyna.handles.slot(h).to_u64()
+    let b = dyna.bodies[slot]
+    f(mut b)
+    dyna.bodies[slot] = b
+}
+
+@inline
+pub fn Dyna.state(dyna: Dyna, h: BodyHandle) -> BodyState {
+    dyna.bodies[dyna.handles.slot(h).to_u64()].state
+}
+
+@inline
+pub fn Dyna.body_center_of_mass(dyna: Dyna, h: BodyHandle) -> engine.math.Vec3 {
+    let slot = dyna.handles.slot(h).to_u64()
+    let rot = dyna.bodies[slot].state.rot
+    let pos = dyna.bodies[slot].state.pos
+    let cx = dyna.bodies[slot].model.center_x
+    let cy = dyna.bodies[slot].model.center_y
+    let cz = dyna.bodies[slot].model.center_z
+    engine.math.Iso.new(rot, pos).transform_y_first(engine.math.Vec3.new(cx, cy, cz))
+}
+
+@inline
+pub fn Dyna.body_velocity_at(dyna: Dyna, h: BodyHandle, point: engine.math.Vec3) -> engine.math.Vec3 {
+    let slot = dyna.handles.slot(h).to_u64()
+    let rot = dyna.bodies[slot].state.rot
+    let pos = dyna.bodies[slot].state.pos
+    let cx = dyna.bodies[slot].model.center_x
+    let cy = dyna.bodies[slot].model.center_y
+    let cz = dyna.bodies[slot].model.center_z
+    let com = engine.math.Iso.new(rot, pos).transform_y_first(engine.math.Vec3.new(cx, cy, cz))
+    let r = point.sub(com)
+    let w = dyna.bodies[slot].state.ang_vel
+    let vel = dyna.bodies[slot].state.vel
+    engine.math.Vec3.new(
+        (r.z * w.y - r.y * w.z) + vel.x,
+        (r.x * w.z - r.z * w.x) + vel.y,
+        (r.y * w.x - r.x * w.y) + vel.z,
+    )
+}
+
+pub fn Dyna.add_force_at(
+    mut dyna: Dyna,
+    h: BodyHandle,
+    f: engine.math.Vec3,
+    point: engine.math.Vec3,
+) {
+    let slot = dyna.handles.slot(h).to_u64()
+    let rot = dyna.bodies[slot].state.rot
+    let pos = dyna.bodies[slot].state.pos
+    let com = engine.math.Iso.new(rot, pos).transform_y_first(engine.math.Vec3.new(
+        dyna.bodies[slot].model.center_x,
+        dyna.bodies[slot].model.center_y,
+        dyna.bodies[slot].model.center_z,
+    ))
+    let r = point.sub(com)
+    let af = dyna.bodies[slot].acc.force
+    dyna.bodies[slot].acc.force = engine.math.Vec3.new(f.x + af.x, f.y + af.y, af.z + f.z)
+    dyna.bodies[slot].acc.torque.x = dyna.bodies[slot].acc.torque.x + (r.y * f.z - r.z * f.y)
+    dyna.bodies[slot].acc.torque.z = dyna.bodies[slot].acc.torque.z + (r.x * f.y - r.y * f.x)
+    dyna.bodies[slot].acc.torque.y = dyna.bodies[slot].acc.torque.y + (r.z * f.x - r.x * f.z)
+    wake_index(dyna.bodies[slot].index)
+}
+
+@inline
+pub fn Dyna.add_force(mut dyna: Dyna, h: BodyHandle, force: engine.math.Vec3) {
+    let slot = dyna.handles.slot(h).to_u64()
+    dyna.bodies[slot].acc.force = dyna.bodies[slot].acc.force.add(force)
+    wake_index(dyna.bodies[slot].index)
+}
+
+@inline
+pub fn Dyna.local_velocity(dyna: Dyna, h: BodyHandle) -> engine.math.Vec3 {
+    let slot = dyna.handles.slot(h).to_u64()
+    local(dyna.bodies[slot].state.rot, dyna.bodies[slot].state.vel)
+}
+
+@inline
+pub fn Dyna.local_angular_velocity(dyna: Dyna, h: BodyHandle) -> engine.math.Vec3 {
+    let slot = dyna.handles.slot(h).to_u64()
+    local(dyna.bodies[slot].state.rot, dyna.bodies[slot].state.ang_vel)
+}
+
+@inline
+pub fn Dyna.local_force(dyna: Dyna, h: BodyHandle) -> engine.math.Vec3 {
+    let slot = dyna.handles.slot(h).to_u64()
+    local(dyna.bodies[slot].state.rot, dyna.bodies[slot].acc.force)
+}
+
+@inline
+pub fn Dyna.add_local_force(mut dyna: Dyna, h: BodyHandle, force: engine.math.Vec3) {
+    let slot = dyna.handles.slot(h).to_u64()
+    let f = dyna.bodies[slot].state.rot.mul_vec(force)
+    dyna.bodies[slot].acc.force = dyna.bodies[slot].acc.force.add(f)
+    wake_index(dyna.bodies[slot].index)
+}
+
+pub fn Dyna.add_local_force_at(
+    mut dyna: Dyna,
+    h: BodyHandle,
+    force: engine.math.Vec3,
+    point: engine.math.Vec3,
+) {
+    let slot = dyna.handles.slot(h).to_u64()
+    let rot = dyna.bodies[slot].state.rot
+    let pos = dyna.bodies[slot].state.pos
+    let f = rot.mul_vec(force)
+    let p = engine.math.Iso.new(rot, pos).transform_point(point)
+    dyna.add_force_at(h, f, p)
+}
+
+@inline
+pub fn Dyna.add_local_torque(mut dyna: Dyna, h: BodyHandle, torque: engine.math.Vec3) {
+    let slot = dyna.handles.slot(h).to_u64()
+    let dt = dyna.bodies[slot].state.rot.transform_y_first(torque)
+    dyna.bodies[slot].acc.torque = dyna.bodies[slot].acc.torque.add(dt)
+}
+
+pub fn Dyna.set_local_torque(mut dyna: Dyna, h: BodyHandle, torque: engine.math.Vec3) {
+    let slot = dyna.handles.slot(h).to_u64()
+    dyna.bodies[slot].acc.torque = dyna.bodies[slot].state.rot.transform_y_first(torque)
+}
+
+pub fn Dyna.set_local_force(mut dyna: Dyna, h: BodyHandle, force: engine.math.Vec3) {
+    let slot = dyna.handles.slot(h).to_u64()
+    dyna.bodies[slot].acc.force = dyna.bodies[slot].state.rot.transform_y_first(force)
+    wake_index(dyna.bodies[slot].index)
+}
+
+pub fn Dyna.set_local_velocity(mut dyna: Dyna, h: BodyHandle, v: engine.math.Vec3) {
+    let slot = dyna.handles.slot(h).to_u64()
+    dyna.bodies[slot].state.vel = dyna.bodies[slot].state.rot.transform_y_first(v)
+    wake_index(dyna.bodies[slot].index)
+}
+
+pub fn Dyna.set_local_angular_velocity(mut dyna: Dyna, h: BodyHandle, w: engine.math.Vec3) {
+    let slot = dyna.handles.slot(h).to_u64()
+    dyna.bodies[slot].state.ang_vel = dyna.bodies[slot].state.rot.transform_y_first(w)
+    wake_index(dyna.bodies[slot].index)
+}
+
+pub fn Dyna.clear_acc(mut dyna: Dyna, h: BodyHandle) {
+    let slot = dyna.handles.slot(h).to_u64()
+    dyna.bodies[slot].acc = FORCE_ACC_DEFAULT
+}
+
+@inline
+pub fn Dyna.is_dynamic_body(dyna: Dyna, h: BodyHandle) -> bool {
+    let slot = dyna.handles.slot(h).to_u64()
+    dyna.bodies[slot].model.externally_simulated != 0u32
+        && !dyna.bodies[slot].flags.contains(BODY_OPTIONS_KINEMATIC)
+}
+
+pub fn Dyna.set_pose(mut dyna: Dyna, h: BodyHandle, pose: engine.math.Iso) {
+    let slot = dyna.handles.slot(h).to_u64()
+    dyna.bodies[slot].state.set_pose(pose)
+    dyna.bodies[slot].inertia.diagonal = dyna.bodies[slot].model.inverse_inertia()
+    wake_index(dyna.bodies[slot].index)
+}
+
+pub fn Dyna.set_state(mut dyna: Dyna, h: BodyHandle, state: BodyState) {
+    let slot = dyna.handles.slot(h).to_u64()
+    dyna.bodies[slot].state = state
+    wake_index(dyna.bodies[slot].index)
+}
+
+pub fn Dyna.set_velocity(mut dyna: Dyna, h: BodyHandle, velocity: engine.math.Vec3) {
+    let slot = dyna.handles.slot(h).to_u64()
+    dyna.bodies[slot].state.vel = velocity
+    wake_index(dyna.bodies[slot].index)
+}
+
+pub fn Dyna.add_velocity(mut dyna: Dyna, h: BodyHandle, velocity: engine.math.Vec3) {
+    let slot = dyna.handles.slot(h).to_u64()
+    dyna.bodies[slot].state.vel = add_velocity(dyna.bodies[slot].state.vel, velocity)
+    wake_index(dyna.bodies[slot].index)
+}
+
+pub fn Dyna.add_angular_velocity_unclamped(
+    mut dyna: Dyna,
+    h: BodyHandle,
+    velocity: engine.math.Vec3,
+) {
+    let slot = dyna.handles.slot(h).to_u64()
+    dyna.bodies[slot].state.ang_vel = add_velocity(dyna.bodies[slot].state.ang_vel, velocity)
+    wake_index(dyna.bodies[slot].index)
+}
+
+pub fn Dyna.add_angular_velocity(mut dyna: Dyna, h: BodyHandle, velocity: engine.math.Vec3) {
+    let slot = dyna.handles.slot(h).to_u64()
+    dyna.bodies[slot].state.ang_vel = add_velocity(dyna.bodies[slot].state.ang_vel, velocity)
+    let max_w = dyna.bodies[slot].model.max_angular_velocity
+    dyna.bodies[slot].state.clamp_angular_velocity(max_w)
+}
+
+pub fn Dyna.add_position(mut dyna: Dyna, h: BodyHandle, offset: engine.math.Vec3) {
+    let slot = dyna.handles.slot(h).to_u64()
+    dyna.bodies[slot].state.pos = add_velocity(dyna.bodies[slot].state.pos, offset)
+    wake_index(dyna.bodies[slot].index)
+}
+
+pub fn Dyna.set_diagonal(mut dyna: Dyna, h: BodyHandle, matrix: engine.math.Mat3) {
+    let slot = dyna.handles.slot(h).to_u64()
+    dyna.bodies[slot].inertia.diagonal = engine.math.Vec3.new(
+        matrix.rows[0].x,
+        matrix.rows[1].y,
+        matrix.rows[2].z,
+    )
+}
+
+pub fn Dyna.add_torque(mut dyna: Dyna, h: BodyHandle, torque: engine.math.Vec3) {
+    let slot = dyna.handles.slot(h).to_u64()
+    dyna.bodies[slot].acc.torque = add_velocity(dyna.bodies[slot].acc.torque, torque)
+    wake_index(dyna.bodies[slot].index)
+}
+
+pub fn Dyna.local_point_velocity(
+    dyna: Dyna,
+    h: BodyHandle,
+    p: engine.math.Vec3,
+) -> engine.math.Vec3 {
+    let slot = dyna.handles.slot(h).to_u64()
+    let rot = dyna.bodies[slot].state.rot
+    let a = rot.rows[0]
+    let c = rot.rows[1]
+    let d = rot.rows[2]
+    let t = dyna.bodies[slot].state.pos
+    let world = engine.math.Vec3.new(
+        p.x * a.x + p.y * a.y + p.z * a.z + t.x,
+        p.y * c.y + p.x * c.x + p.z * c.z + t.y,
+        p.y * d.y + p.x * d.x + p.z * d.z + t.z,
+    )
+    let com = engine.math.Iso.new(rot, t).transform_y_first(engine.math.Vec3.new(
+        dyna.bodies[slot].model.center_x,
+        dyna.bodies[slot].model.center_y,
+        dyna.bodies[slot].model.center_z,
+    ))
+    let r = world.sub(com)
+    let w = dyna.bodies[slot].state.ang_vel
+    let vel = dyna.bodies[slot].state.vel
+    let v = engine.math.Vec3.new(
+        (r.z * w.y - r.y * w.z) + vel.x,
+        (r.x * w.z - r.z * w.x) + vel.y,
+        (r.y * w.x - r.x * w.y) + vel.z,
+    )
+    engine.math.Vec3.new(
+        v.x * a.x + v.y * c.x + v.z * d.x,
+        v.x * a.y + v.y * c.y + v.z * d.y,
+        v.y * c.z + v.x * a.z + v.z * d.z,
+    )
+}
+
+pub fn Dyna.contact_time_ms(
+    dyna: Dyna,
+    h: BodyHandle,
+    now: i64,
+    max: f32,
+    point: engine.math.Vec3,
+    normal: engine.math.Vec3,
+    other: engine.math.Iso,
+) -> i64 {
+    let slot = dyna.handles.slot(h).to_u64()
+    let v = if dyna.centered {
+        dyna.bodies[slot].state.point_velocity(point)
+    } else {
+        dyna.body_velocity_at(h, point)
+    }
+    let local_velocity = other.rot.transpose_mul_vec(v.neg())
+    let local_normal = other.rot.transpose_mul_vec(normal.neg())
+    engine.dyna.solver.closest_time_ms(now, max, local_normal, local_velocity)
+}
+
+pub fn Dyna.apply_impulse(
+    mut dyna: Dyna,
+    h: BodyHandle,
+    impulse: engine.math.Vec3,
+    point: engine.math.Vec3,
+    mass: f32,
+    inverse_inertia: engine.math.Mat3,
+) {
+    let slot = dyna.handles.slot(h).to_u64()
+    let inv = 1.0 / mass
+    let dv = engine.math.Vec3.new(inv * impulse.x, inv * impulse.y, inv * impulse.z)
+    dyna.bodies[slot].state.vel = add_velocity(dyna.bodies[slot].state.vel, dv)
+    wake_index(dyna.bodies[slot].index)
+    let r = point.sub(dyna.body_center_of_mass(h))
+    let t = engine.math.Vec3.new(
+        r.y * impulse.z - r.z * impulse.y,
+        r.z * impulse.x - r.x * impulse.z,
+        r.x * impulse.y - r.y * impulse.x,
+    )
+    let k0 = inverse_inertia.rows[0]
+    let k1 = inverse_inertia.rows[1]
+    let k2 = inverse_inertia.rows[2]
+    let w = engine.math.Vec3.new(t.dot_yxz(k0), t.dot_yxz(k1), t.dot_yxz(k2))
+    dyna.bodies[slot].state.ang_vel = add_velocity(dyna.bodies[slot].state.ang_vel, w)
+    wake_index(dyna.bodies[slot].index)
+}
+
+@overflow(wrap)
+pub fn Dyna.contact_impulses(
+    mut dyna: Dyna,
+    handle: BodyHandle,
+    contacts: [engine.dyna.solver.ImpulseContact],
+    weights: [f32],
+    mass: f32,
+    inverse: engine.math.Vec3,
+) -> f32 {
+    if contacts.len() == 0 {
+        return 0.0
+    }
+    assert weights.len() >= contacts.len()
+    let slot = dyna.handles.slot(handle).to_u64()
+    let saved = dyna.bodies[slot].inertia
+    dyna.bodies[slot].place_at_center(false)
+    let max_w = weights[0]
+    let i: u64 = 1
+    while i < weights.len() {
+        max_w = engine.math.maxss(weights[i], max_w)
+        i = i + 1
+    }
+    let scale = 1.0 / (max_w * 50.0 + 1.0)
+    dyna.bodies[slot].inertia = BodyInertia {
+        diagonal: engine.math.Vec3.new(scale * inverse.x, scale * inverse.y, scale * inverse.z),
+        inverse_mass: mass,
+    }
+    let rows = std.mem.replace(mut dyna.work.contact_rows, [])
+    rows.clear()
+    i = 0
+    while i < contacts.len() {
+        let contact = contacts[i]
+        let weight = weights[i]
+        let state = dyna.bodies[slot].state
+        let velocity = state.point_velocity(contact.point)
+        let other = if contact.other is .Some(oh) {
+            dyna.body_velocity_at(oh, contact.point)
+        } else {
+            engine.math.VEC3_ZERO
+        }
+        let r = velocity.sub(other)
+        let n = contact.normal
+        let vn = r.dot_yxz(n)
+        if vn > 0.0 {
+            i = i + 1
+            continue
+        }
+        let on = other.dot_yxz(n)
+        rows.push(engine.dyna.solver.ContactRow {
+            body: slot.to_u32(),
+            point: contact.point,
+            normal: n,
+            bias: vn * weight - on,
+            mass_factor: 1.0
+                / engine.dyna.solver.contact_inverse_mass(
+                    dyna.bodies[slot].inertia,
+                    state,
+                    contact.point,
+                    n,
+                ),
+            impulse: 0.0,
+        })
+        i = i + 1
+    }
+    let residual: f32 = 0.0
+    let iter: u64 = 0
+    while iter < 4 {
+        residual = engine.dyna.solver.solve_contacts(mut dyna.bodies, mut rows)
+        if engine.dyna.constants.SOLVER_EPSILON > std.f32.abs(residual) {
+            break
+        }
+        iter = iter + 1
+    }
+    dyna.bodies[slot].place_at_center(true)
+    rows.clear()
+    dyna.work.contact_rows = move rows
+    dyna.bodies[slot].inertia = saved
+    residual
+}
+
+struct DummyCollision {
+    refreshed: u32 = 0,
+    detected: u32 = 0,
+    last_body: u32 = 0,
+    last_pose: engine.math.Iso = engine.math.ISO_IDENTITY,
+}
+
+impl Collision for DummyCollision {
+    fn placement(c: DummyCollision, item: engine.ids.DynamicItemId) -> engine.math.Iso {
+        let _ = item
+        c.last_pose
+    }
+    fn set_placement(mut c: DummyCollision, item: engine.ids.DynamicItemId, pose: engine.math.Iso) {
+        let _ = item
+        c.last_pose = pose
+    }
+    fn restore_placement(mut c: DummyCollision, item: engine.ids.DynamicItemId, pose: engine.math.Iso) {
+        let _ = item
+        c.last_pose = pose
+    }
+    fn set_body(mut c: DummyCollision, item: engine.ids.DynamicItemId, handle: BodyHandle) {
+        let _ = item
+        c.last_body = handle.raw
+    }
+    fn is_water(c: DummyCollision, item: engine.ids.DynamicItemId) -> bool {
+        let _ = c
+        let _ = item
+        false
+    }
+    fn refresh_bodies(mut c: DummyCollision, handles: Handles, bodies: [Body]) {
+        let _ = handles
+        let _ = bodies
+        c.refreshed = c.refreshed + 1u32
+    }
+    fn cache_into(
+        mut c: DummyCollision,
+        handles: Handles,
+        bodies: [Body],
+        mut out: Vec<engine.dyna.solver.CollisionRecord>,
+    ) {
+        let _ = c
+        let _ = handles
+        let _ = bodies
+        out.clear()
+    }
+    fn detect(
+        mut c: DummyCollision,
+        records: [engine.dyna.solver.CollisionRecord],
+        skip_flagged: bool,
+        mut work: engine.dyna.solver.SolverWork,
+    ) {
+        let _ = records
+        let _ = skip_flagged
+        let _ = work
+        c.detected = c.detected + 1u32
+    }
+}
+
+test "dyna solver and collision integration" {
+    let dyna = Dyna.default()
+    let col = DummyCollision {}
+    let model = DynaModel {
+        mass: 1000.0,
+        inverse_inertia_matrix: engine.math.Mat3.diagonal(engine.math.Vec3.new(0.001, 0.001, 0.001)),
+        externally_simulated: 1u32,
+        max_angular_velocity: 10.0,
+        ..DYNA_MODEL_DEFAULT
+    }
+    let h = dyna.register(
+        BodyParams {
+            model,
+            item: .Some(engine.ids.DynamicItemId.new(3u32)),
+            ..BodyParams.default()
+        },
+        engine.math.ISO_IDENTITY,
+        mut col,
+    )
+    assert col.last_body == h.raw
+    assert dyna.is_dynamic_body(h)
+    dyna.step(Tick { ms: 10u32, dt: 0.01 }, mut col)
+    assert col.refreshed == 1u32
+    assert dyna.step_count == 1u32
+
+    // Test contact_impulses
+    dyna.set_velocity(h, engine.math.Vec3.new(0.0, -2.0, 0.0))
+    let contacts: Vec<engine.dyna.solver.ImpulseContact> = [
+        engine.dyna.solver.ImpulseContact {
+            point: engine.math.Vec3.new(0.0, 0.0, 0.0),
+            normal: engine.math.Vec3.new(0.0, 1.0, 0.0),
+            other: .None,
+        },
+    ]
+    let weights: Vec<f32> = [0.0]
+    let residual = dyna.contact_impulses(
+        h,
+        contacts.view_of(),
+        weights.view_of(),
+        0.001,
+        engine.math.Vec3.new(0.001, 0.001, 0.001),
+    )
+    assert residual == 0.0
+    assert std.f32.abs(dyna.state(h).vel.y) < 0.0001
+
+    // Test rand_step determinism
+    let seed: u32 = 1u32
+    let r1 = engine.dyna.solver.rand_step(mut seed)
+    assert r1 != 0u32
+
+    // Test clip_sum
+    let clipped = engine.dyna.solver.clip_sum(1.0, [engine.math.Vec3.new(3.0, 0.0, 0.0)])
+    assert std.f32.abs(clipped.x - 2.0) < 0.0001
+
+    // Test remove + process_removals
+    dyna.remove(h, mut col)
+    assert col.last_body == engine.dyna.constants.NULL_INDEX
+    dyna.process_removals()
+    assert dyna.bodies.is_empty()
+}

@@ -1,0 +1,137 @@
+namespace engine.collision
+
+pub struct DynaCollision {
+    pub world: engine.world.World,
+    pub state: engine.world.State,
+    pub manager: u64,
+}
+
+pub fn with_dyna_collision<R>(
+    mut world: engine.world.World,
+    mut state: engine.world.State,
+    manager: u64,
+    f: |mut DynaCollision| -> R,
+) -> R {
+    let dc = DynaCollision {
+        world: move std.mem.replace(mut world, engine.world.World {}),
+        state: move std.mem.replace(mut state, engine.world.State {}),
+        manager,
+    }
+    let res = f(mut dc)
+    world = move dc.world
+    state = move dc.state
+    res
+}
+
+pub fn set_item_placement(
+    world: engine.world.World,
+    mut state: engine.world.State,
+    manager: u64,
+    item: engine.ids.DynamicItemId,
+    pose: engine.math.Iso,
+) {
+    let idx = item.index()
+    state.dynamic_item[idx].iso = pose
+    if state.dynamic_item[idx].entry_count == 0 {
+        return
+    }
+    let first = state.collision_world[manager].shape_entries.start
+    let start = first + state.dynamic_item[idx].entry_start.to_u32()
+    let shape = state.dynamic_item[idx].shape
+    let entries = std.mem.replace(mut state.shape_entry, [])
+    engine.shape.place_shapes(world, state, mut entries, start, shape, pose)
+    state.shape_entry = move entries
+}
+
+impl engine.dyna.Collision for DynaCollision {
+    fn placement(c: DynaCollision, item: engine.ids.DynamicItemId) -> engine.math.Iso {
+        c.state.dynamic_item[item.index()].iso
+    }
+
+    fn set_placement(mut c: DynaCollision, item: engine.ids.DynamicItemId, pose: engine.math.Iso) {
+        set_item_placement(c.world, mut c.state, c.manager, item, pose)
+    }
+
+    fn restore_placement(mut c: DynaCollision, item: engine.ids.DynamicItemId, pose: engine.math.Iso) {
+        c.state.dynamic_item[item.index()].iso = pose
+    }
+
+    fn set_body(mut c: DynaCollision, item: engine.ids.DynamicItemId, handle: engine.dyna.BodyHandle) {
+        c.state.dynamic_item[item.index()].body = handle.raw
+    }
+
+    fn is_water(c: DynaCollision, item: engine.ids.DynamicItemId) -> bool {
+        c.state.dynamic_item[item.index()].layer == 7
+    }
+
+    fn refresh_bodies(mut c: DynaCollision, handles: engine.dyna.Handles, _bodies: [engine.dyna.Body]) {
+        let count = c.state.collision_world[c.manager].discrete_items.len()
+        for i in 0..count {
+            let id = c.state.collision_world[c.manager].discrete_items[i]
+            let idx = id.index()
+            let b = c.state.dynamic_item[idx].body
+            c.state.dynamic_item[idx].cached_body = if b == engine.dyna.constants.NULL_INDEX {
+                engine.dyna.constants.NULL_INDEX
+            } else {
+                handles.slot(engine.dyna.BodyHandle.new(b))
+            }
+        }
+    }
+
+    fn cache_into(
+        mut c: DynaCollision,
+        handles: engine.dyna.Handles,
+        bodies: [engine.dyna.Body],
+        mut out: Vec<engine.dyna.solver.CollisionRecord>,
+    ) {
+        c.refresh_bodies(handles, bodies)
+        let order = c.state.collision_world[c.manager].discrete_items.view_of()
+        let entry_range = c.state.collision_world[c.manager].shape_entries
+        let records = engine.collision.cache.create_dyna_cache(
+            c.state,
+            order,
+            entry_range,
+            engine.collision.layers.MASKS,
+        ) { slot =>
+            let body = bodies[slot.to_u64()]
+            engine.collision.cache.BodyStatus {
+                asleep: body.record.flags.contains(engine.dyna.SOLVER_FLAGS_SPECIAL_STEP),
+                detached: body.index.index == std.u16.MAX,
+                special: body.record.flags.contains(engine.dyna.SOLVER_FLAGS_SPECIAL),
+            }
+        }
+        while out.len() < records.len() {
+            out.push(engine.dyna.solver.CollisionRecord {})
+        }
+        out.truncate(records.len())
+        for i in 0..records.len() {
+            let rec = records[i]
+            out[i].mask = rec.layer_mask
+            out[i].layer_bit = rec.layer_bit
+            out[i].item_id = rec.flags.bits()
+            out[i].body_slot = rec.body_slot
+            out[i].class = rec.layer
+            out[i].flags = rec.body_flags
+            out[i].boxes.clear()
+            let r_start = rec.entries.start.to_u64()
+            let r_end = rec.entries.end.to_u64()
+            for ei in r_start..r_end {
+                out[i].boxes.push(c.state.shape_entry[ei].bounds)
+            }
+        }
+    }
+
+    fn detect(
+        mut _c: DynaCollision,
+        records: [engine.dyna.solver.CollisionRecord],
+        _skip_flagged: bool,
+        mut work: engine.dyna.solver.SolverWork,
+    ) {
+        for pair in work.narrow_pairs {
+            let a = records[pair.0.to_u64()].class.to_u64()
+            let b = records[pair.1.to_u64()].class.to_u64()
+            assert (engine.collision.layers.PAIRS[a][b] & 8) == 0
+        }
+        work.narrow_pairs.clear()
+    }
+}

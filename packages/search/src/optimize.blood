@@ -1,0 +1,900 @@
+namespace search.optimize
+
+pub const EXIT_LOOK: f32 = 15.0
+pub const MAX_THREADS: u64 = 64
+const REPORT_NS: u64 = 50_000_000
+
+pub fn default_threads() -> u64 needs { std.tasks.Tasks } {
+    let w = std.tasks.Tasks.width()
+    let t = if w > 1 { w - 1 } else { 1 }
+    if t > MAX_THREADS { MAX_THREADS } else { t }
+}
+
+pub struct Problem<O: search.session.Origin> {
+    pub origin: O,
+    pub target: search.target.Target = search.target.Target.Route(search.target.Route {}),
+    pub start: run.Run = run.Run {},
+    pub range: TickRange = TickRange {},
+    pub until: u64 = 0,
+    pub constraints: Constraints = Constraints {},
+    pub placement: Option<search.pose.Placement> = .None,
+}
+
+pub fn Problem.span<O: search.session.Origin>(p: Problem<O>) -> search.target.Span {
+    search.target.Span { from: p.range.start, end: p.range.end, until: p.until }
+}
+
+pub fn Problem.allowed<O: search.session.Origin>(p: Problem<O>, m: Move) -> bool {
+    match m {
+        .Rebuild => match p.target {
+            .Route(_) => true,
+            .Moment { .. } => false,
+        },
+        .Car => p.placement.is_some(),
+        _ => true,
+    }
+}
+
+pub fn Problem.native<O: search.session.Origin>(
+    p: Problem<O>,
+    placement: Option<search.pose.Placement>,
+) -> engine.session.Session fails { search.Error } {
+    let n = p.origin.native()?
+    if placement is .Some(pl) {
+        search.pose.place(mut n, pl)?
+    }
+    n.seed = p.start.seed
+    n
+}
+
+fn Problem.reset_on<O: search.session.Origin>(
+    p: Problem<O>,
+    mut n: engine.session.Session,
+    base_saved: engine.session.Savestate,
+    placement: Option<search.pose.Placement>,
+) fails { search.Error } {
+    n.restore(base_saved)
+    if placement is .Some(pl) {
+        search.pose.place(mut n, pl)?
+    }
+    n.seed = p.start.seed
+}
+
+pub fn Problem.judge<O: search.session.Origin>(
+    p: Problem<O>,
+    move controls: Vec<engine.session.Controls>,
+    placement: Option<search.pose.Placement>,
+    move resume: Option<search.target.Resume>,
+) -> search.target.Judged fails { search.Error } {
+    p.span().validate(p.start.t0)?
+    p.target.validate()?
+    let n = p.origin.native()?
+    let base_saved = n.save()
+    p.evaluate_on(mut n, base_saved, move controls, placement, move resume, false, |_, _, _, c| c)?
+}
+
+fn Problem.evaluate_on<O: search.session.Origin>(
+    p: Problem<O>,
+    mut n: engine.session.Session,
+    base_saved: engine.session.Savestate,
+    move controls: Vec<engine.session.Controls>,
+    placement: Option<search.pose.Placement>,
+    move resume: Option<search.target.Resume>,
+    has_drive: bool,
+    drive: |u64, search.Body, u64, engine.session.Controls| -> engine.session.Controls,
+) -> search.target.Judged fails { search.Error } {
+    match resume {
+        .Some(r) => {
+            if !r.marks.is_empty() {
+                n.restore(r.marks[r.marks.len() - 1].state)
+            } else {
+                p.reset_on(mut n, base_saved, placement)?
+            }
+        },
+        .None => {
+            p.reset_on(mut n, base_saved, placement)?
+        },
+    }
+    let line = run.Run {
+        controls: move controls,
+        actions: [],
+        t0: p.start.t0,
+        seed: .None,
+    }
+    let j = search.target.judge_ready_with_drive(
+        mut n,
+        move line,
+        p.target,
+        p.span(),
+        EXIT_LOOK,
+        move resume,
+        has_drive,
+        drive,
+    )?
+    j.score.set_presses(presses(j.controls.view_of()[p.range.start..p.range.end]))
+    j
+}
+
+pub struct Line {
+    pub scored_until: u64 = 0,
+    pub inputs: run.Run = run.Run {},
+    pub score: search.target.Score = search.target.Score.Moment { held: false, value: 0.0, tie: 0.0, presses: 0 },
+    pub trail: Vec<[f32; 3]> = [],
+    pub made_by: Option<Move> = .None,
+    pub id: u64 = 0,
+    pub placement: Option<search.pose.Placement> = .None,
+    pub events: search.tricks.Events = search.tricks.Events {},
+    pub end: search.Body = search.Body {},
+    pub marks: Vec<search.target.Mark> = [],
+}
+
+pub fn Line.rescore<O: search.session.Origin>(
+    l: Line,
+    move controls_in: Vec<engine.session.Controls>,
+    p: Problem<O>,
+) -> search.target.Judged {
+    let controls = move controls_in
+    let score = l.score.clone()
+    score.set_presses(presses(controls.view_of()[p.range.start..p.range.end]))
+    search.target.pad_controls(mut controls, p.until)
+    search.target.Judged {
+        scored_until: l.scored_until,
+        controls,
+        score,
+        trail: l.trail.clone(),
+        events: l.events,
+        end: l.end,
+        marks: l.marks.clone(),
+    }
+}
+
+pub fn Line.resume(l: Line, k: u64) -> Option<search.target.Resume> {
+    let idx: Option<u64> = .None
+    let i = l.marks.len()
+    while i > 0 {
+        i = i - 1
+        if l.marks[i].k <= k {
+            idx = .Some(i)
+            break
+        }
+    }
+    let .Some(pos) = idx else { return .None }
+    let marks: Vec<search.target.Mark> = Vec.with_capacity(pos + 1)
+    for j in 0..(pos + 1) {
+        marks.push(l.marks[j].clone())
+    }
+    .Some(search.target.Resume { marks, trail: l.trail.clone() })
+}
+
+fn default_progress_moves() -> [(Move, MoveStats); 6] {
+    [
+        (Move.Polish, MoveStats {}),
+        (Move.Redrive, MoveStats {}),
+        (Move.Rebuild, MoveStats {}),
+        (Move.Fresh, MoveStats {}),
+        (Move.Clean, MoveStats {}),
+        (Move.Car, MoveStats {}),
+    ]
+}
+
+pub struct Progress {
+    pub initial: search.target.Score = search.target.Score.Moment { held: false, value: 0.0, tie: 0.0, presses: 0 },
+    pub tries: u64 = 0,
+    pub lines: Vec<Line> = [],
+    pub latest: Vec<(Vec<[f32; 3]>, bool)> = [],
+    pub moves: [(Move, MoveStats); 6] = default_progress_moves(),
+}
+
+struct Tried {
+    child: Result<Option<(search.target.Judged, Option<search.pose.Placement>)>, search.Error>,
+    made_by: Move = Move.Polish,
+    secs: f64 = 0.0,
+}
+
+fn make_line<O: search.session.Origin>(
+    p: Problem<O>,
+    move j: search.target.Judged,
+    made_by: Option<Move>,
+    id: u64,
+    placement: Option<search.pose.Placement>,
+) -> Line {
+    let keep_len = if p.start.controls.len() > p.until { p.start.controls.len() } else { p.until }
+    let controls = j.controls
+    while controls.len() > keep_len {
+        let _ = try controls.pop()
+    }
+    Line {
+        scored_until: j.scored_until,
+        inputs: run.Run {
+            controls,
+            actions: p.start.actions.clone(),
+            t0: p.start.t0,
+            seed: p.start.seed,
+        },
+        score: j.score,
+        trail: j.trail,
+        made_by,
+        id,
+        placement,
+        events: j.events,
+        end: j.end,
+        marks: j.marks,
+    }
+}
+
+struct SearchState {
+    pool: Vec<Line> = [],
+    scheduler: Scheduler = Scheduler {},
+    tries: u64 = 0,
+}
+
+fn SearchState.new_on<O: search.session.Origin>(
+    p: Problem<O>,
+    mut n: engine.session.Session,
+    base_saved: engine.session.Savestate,
+) -> SearchState fails { search.Error } {
+    if p.range.is_empty() {
+        fail search.Error.new("the edit range must contain at least one tick")
+    }
+    if p.start.controls.len() < p.range.end {
+        fail search.Error.new("the line must cover the range")
+    }
+    p.constraints.validate()?
+    p.span().validate(p.start.t0)?
+    p.target.validate()?
+    let first = p.evaluate_on(mut n, base_saved, p.start.controls.clone(), p.placement, .None, false, |_, _, _, c| c)?
+    let initial_line = make_line(p, move first, .None, 0, p.placement)
+    SearchState {
+        pool: [move initial_line],
+        scheduler: Scheduler.new(p),
+        tries: 0,
+    }
+}
+
+fn SearchState.new<O: search.session.Origin>(p: Problem<O>) -> SearchState fails { search.Error } {
+    let n = p.origin.native()?
+    let base_saved = n.save()
+    SearchState.new_on(p, mut n, base_saved)?
+}
+
+fn SearchState.record<O: search.session.Origin>(
+    mut s: SearchState,
+    p: Problem<O>,
+    move tried: Tried,
+    record_latest: bool,
+    mut latest: Vec<(Vec<[f32; 3]>, bool)>,
+) -> bool fails { search.Error } {
+    s.tries = s.tries + 1
+    let outcome = Outcome.Rejected
+    let opt = match move tried.child {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+    if opt is .Some((judged, placement)) {
+        let child = make_line(p, move judged, .Some(tried.made_by), s.tries, placement)
+        let trail_copy: Vec<[f32; 3]> = if record_latest { child.trail.clone() } else { [] }
+        outcome = pool_insert(mut s.pool, move child)
+        if record_latest {
+            latest.push((move trail_copy, outcome != Outcome.Rejected))
+        }
+    }
+    s.scheduler.record(tried.made_by, tried.secs, outcome)
+    outcome != Outcome.Rejected
+}
+
+fn redrive<O: search.session.Origin>(
+    p: Problem<O>,
+    mut n: engine.session.Session,
+    base_saved: engine.session.Savestate,
+    parent: Line,
+    move c: Vec<engine.session.Controls>,
+    k: u64,
+    look: f32,
+) -> Option<(search.target.Judged, Option<search.pose.Placement>)> fails { search.Error } {
+    let judged = search.target.Judged {}
+    match p.target {
+        .Route(r) => {
+            if r.exit.is_none() && k >= parent.scored_until {
+                let cc = c
+                let route_goals_len = r.goals.len()
+                for j in k..p.range.end {
+                    let proposed = search.drive.steer_route(r, parent.end, route_goals_len, look)
+                    cc[j] = p.constraints.shape(j, proposed, cc[j])
+                }
+                judged = parent.rescore(move cc, p)
+            } else {
+                judged = p.evaluate_on(
+                    mut n,
+                    base_saved,
+                    move c,
+                    parent.placement,
+                    parent.resume(k),
+                    true,
+                    |j, body, goal, original| {
+                        if j < k {
+                            original
+                        } else {
+                            p.constraints.shape(j, search.drive.steer_route(r, body, goal, look), original)
+                        }
+                    },
+                )?
+            }
+        },
+        .Moment { .. } => {
+            let driver = search.drive.Driver.along(parent.trail.view_of(), look)
+            let off = if k > p.range.start { k - p.range.start } else { 0 }
+            let max_i = if parent.trail.is_empty() { 0 } else { parent.trail.len() - 1 }
+            driver.near = if off < max_i { off } else { max_i }
+            judged = p.evaluate_on(
+                mut n,
+                base_saved,
+                move c,
+                parent.placement,
+                parent.resume(k),
+                true,
+                |j, body, goal, original| {
+                    if j < k {
+                        original
+                    } else {
+                        p.constraints.shape(j, driver.controls(body, goal), original)
+                    }
+                },
+            )?
+        },
+    }
+    let same = true
+    for i in k..p.range.end {
+        if judged.controls[i] != parent.inputs.controls[i] {
+            same = false
+            break
+        }
+    }
+    if same {
+        return .None
+    }
+    .Some((move judged, parent.placement))
+}
+
+fn try_move<O: search.session.Origin>(
+    p: Problem<O>,
+    mut n: engine.session.Session,
+    base_saved: engine.session.Savestate,
+    parent: Line,
+    choice: Choice,
+    has_tried: bool,
+    claim_fn: |u64, u64| -> bool,
+    mut made_by: Move,
+    mut rng: std.rand.Rng,
+    stop: std.sync.Atomic<bool>,
+) -> Option<(search.target.Judged, Option<search.pose.Placement>)> fails { search.Error } {
+    let c = parent.inputs.controls.clone()
+    let range = p.range
+    match choice {
+        .Drive { from_start, look } => {
+            let k = if from_start { range.start } else { range.start + rng.below(range.len()) }
+            if claim_fn(k, look) {
+                return redrive(p, mut n, base_saved, parent, move c, k, LOOKS[look])?
+            }
+            made_by = Move.Polish
+        },
+        .Beam { from_start } => {
+            let k = if from_start { range.start } else { range.start + rng.below(range.len()) }
+            if p.target is .Route(route) {
+                beam_rebuild(route, p, mut n, base_saved, parent, mut c, k, mut rng, stop)?
+            }
+        },
+        .Polish => {},
+        .Scribble => scribble(mut c, range, mut rng),
+        .Clean => {
+            let cleaned = clean(
+                mut c,
+                range,
+                |cnt| rng.below(cnt),
+                |k, brake| claim_fn(k, 5 + if brake { 1 } else { 0 }),
+            )
+            if !cleaned && has_tried {
+                made_by = Move.Polish
+            }
+        },
+        .Turn(original) => {
+            let placement = turn_car(original, mut rng)
+            if placement.pose == original.pose {
+                return .None
+            }
+            let judged = p.evaluate_on(mut n, base_saved, move c, .Some(placement), .None, false, |_, _, _, ctrl| ctrl)?
+            return .Some((move judged, .Some(placement)))
+        },
+    }
+    if made_by == Move.Polish {
+        let k = range.start + rng.below(range.len())
+        polish(mut c, range, k, mut rng)
+    }
+    p.constraints.apply(parent.inputs.controls.view_of(), mut c, range)
+    let first_opt: Option<u64> = .None
+    for k in range.start..range.end {
+        if c[k] != parent.inputs.controls[k] {
+            first_opt = .Some(k)
+            break
+        }
+    }
+    let .Some(first) = first_opt else { return .None }
+    let judged = if first >= parent.scored_until {
+        parent.rescore(move c, p)
+    } else {
+        p.evaluate_on(mut n, base_saved, move c, parent.placement, parent.resume(first), false, |_, _, _, ctrl| ctrl)?
+    }
+    .Some((move judged, parent.placement))
+}
+
+fn attempt_line<O: search.session.Origin>(
+    p: Problem<O>,
+    mut n: engine.session.Session,
+    base_saved: engine.session.Savestate,
+    parent: Line,
+    schedule: Schedule,
+    take_fresh_look: || -> Option<u64>,
+    has_tried: bool,
+    claim_parent: |u64, u64, u64| -> bool,
+    mut rng: std.rand.Rng,
+    stop: std.sync.Atomic<bool>,
+) -> Tried needs { std.sys.Clock } {
+    let is_route = match p.target {
+        .Route(_) => true,
+        .Moment { .. } => false,
+    }
+    let choice = schedule.choose(is_route, parent.placement, take_fresh_look, mut rng)
+    let made_by = choice.kind()
+    let parent_id = parent.id
+    let timer = std.time.Timer.start()
+    let child = try try_move(
+        p,
+        mut n,
+        base_saved,
+        parent,
+        choice,
+        has_tried,
+        |k, bit| claim_parent(parent_id, k - p.range.start, bit),
+        mut made_by,
+        mut rng,
+        stop,
+    )
+    let secs = timer.elapsed_ns().to_f64() * 1.0e-9
+    Tried { child, made_by, secs }
+}
+
+fn attempt_one<O: search.session.Origin>(
+    p: Problem<O>,
+    mut n: engine.session.Session,
+    base_saved: engine.session.Savestate,
+    pool: [Line],
+    schedule: Schedule,
+    take_fresh_look: || -> Option<u64>,
+    has_tried: bool,
+    claim_parent: |u64, u64, u64| -> bool,
+    mut rng: std.rand.Rng,
+    stop: std.sync.Atomic<bool>,
+) -> Tried needs { std.sys.Clock } {
+    let a = rng.below(pool.len())
+    let b = rng.below(pool.len())
+    let index = if a < b { a } else { b }
+    attempt_line(p, mut n, base_saved, pool[index], schedule, take_fresh_look, has_tried, claim_parent, mut rng, stop)
+}
+
+pub fn search_cell_on<O: search.session.Origin>(
+    p: Problem<O>,
+    mut n: engine.session.Session,
+    base_saved: engine.session.Savestate,
+    seed: u64,
+    tries: u64,
+    stop: std.sync.Atomic<bool>,
+) -> Line needs { std.sys.Clock } fails { search.Error } {
+    let search = SearchState.new_on(p, mut n, base_saved)?
+    let rng = std.rand.seeded(seed)
+    let dummy_latest: Vec<(Vec<[f32; 3]>, bool)> = []
+    while search.tries < tries && !stop.load(std.sync.Ordering.Relaxed) {
+        let sched = search.scheduler.schedule(false)
+        let tried = attempt_one(
+            p,
+            mut n,
+            base_saved,
+            search.pool.view_of(),
+            sched,
+            || .None,
+            false,
+            |_, _, _| true,
+            mut rng,
+            stop,
+        )
+        let _ = search.record(p, move tried, false, mut dummy_latest)?
+    }
+    search.pool[0].clone()
+}
+
+pub fn search_cell<O: search.session.Origin>(
+    p: Problem<O>,
+    seed: u64,
+    tries: u64,
+    stop: std.sync.Atomic<bool>,
+) -> Line needs { std.sys.Clock } fails { search.Error } {
+    let n = p.origin.native()?
+    let base_saved = n.save()
+    search_cell_on(p, mut n, base_saved, seed, tries, stop)?
+}
+
+fn claim_tried_vec(
+    tried: view std.sync.Mutex<Vec<(u64, Vec<u8>)>>,
+    parent_id: u64,
+    len: u64,
+    offset: u64,
+    bit: u64,
+) -> bool {
+    let mask = 1u8 << bit.to_u8()
+    tried.with(|mut entries| {
+        for i in 0..entries.len() {
+            if entries[i].0 == parent_id {
+                let fresh = (entries[i].1[offset] & mask) == 0
+                if fresh {
+                    entries[i].1[offset] = entries[i].1[offset] | mask
+                }
+                return fresh
+            }
+        }
+        let bits = Vec.filled(len, 0u8)
+        bits[offset] = mask
+        entries.push((parent_id, move bits))
+        true
+    })
+}
+
+fn prune_tried_vec(tried: view std.sync.Mutex<Vec<(u64, Vec<u8>)>>, pool: [Line]) {
+    tried.with(|mut entries| {
+        let i: u64 = 0
+        while i < entries.len() {
+            let pid = entries[i].0
+            let alive = false
+            for ln in pool {
+                if ln.id == pid {
+                    alive = true
+                    break
+                }
+            }
+            if !alive {
+                let last = entries.len() - 1
+                if i != last {
+                    let tail = entries.pop() ?? (0u64, [])
+                    entries[i] = move tail
+                } else {
+                    let _ = try entries.pop()
+                }
+            } else {
+                i = i + 1
+            }
+        }
+    })
+}
+
+pub fn claim_tried(
+    tried: view std.sync.Mutex<Map<u64, Vec<u8>>>,
+    parent_id: u64,
+    len: u64,
+    offset: u64,
+    bit: u64,
+) -> bool {
+    let mask = 1u8 << bit.to_u8()
+    tried.with(|mut m| {
+        let fresh = false
+        if !m.modify(parent_id, |mut bits| {
+            fresh = (bits[offset] & mask) == 0
+            if fresh {
+                bits[offset] = bits[offset] | mask
+            }
+        }) {
+            let bits = Vec.filled(len, 0u8)
+            bits[offset] = mask
+            m.insert(parent_id, move bits)
+            fresh = true
+        }
+        fresh
+    })
+}
+
+fn prune_tried(tried: view std.sync.Mutex<Map<u64, Vec<u8>>>, pool: [Line]) {
+    tried.with(|mut m| {
+        let keys = m.keys_view().to_vec()
+        for k in keys {
+            let alive = false
+            for ln in pool {
+                if ln.id == k {
+                    alive = true
+                    break
+                }
+            }
+            if !alive {
+                let _ = m.remove(k)
+            }
+        }
+    })
+}
+
+struct Snapshot {
+    pool: Vec<Line> = [],
+    schedule: Schedule = Schedule {},
+}
+
+pub service ProgressCallback {
+    fn on_progress(p: Progress) -> bool
+}
+
+pub fn optimize<O: search.session.Origin + std.Shareable>(
+    p: Problem<O>,
+    threads: u64,
+    seed: u64,
+) -> Vec<Line> needs { std.tasks.Tasks, std.sys.Clock, ProgressCallback } fails { search.Error } {
+    optimize_with_limit(p, threads, seed, .None)?
+}
+
+pub fn optimize_with_limit<O: search.session.Origin + std.Shareable>(
+    p: Problem<O>,
+    threads_in: u64,
+    seed: u64,
+    limit: Option<u64>,
+) -> Vec<Line> needs { std.tasks.Tasks, std.sys.Clock, ProgressCallback } fails { search.Error } {
+    let n0 = p.origin.native()?
+    let base_saved0 = n0.save()
+    let state = SearchState.new_on(p, mut n0, base_saved0)?
+    if limit is .Some(lim) {
+        if lim == 0 {
+            return state.pool
+        }
+    }
+    let initial = state.pool[0].score.clone()
+    let issued = std.sync.Atomic.new(0u64)
+    let looks = std.sync.Atomic.new(0u64)
+    let is_route = match p.target {
+        .Route(_) => true,
+        .Moment { .. } => false,
+    }
+    let use_fresh = is_route && p.placement.is_none() && p.constraints == Constraints {}
+    let init_sched = state.scheduler.schedule(false)
+    let snapshot = std.sync.Mutex.new(Snapshot {
+        pool: state.pool.clone(),
+        schedule: init_sched,
+    })
+    let tried_entries: Vec<(u64, Vec<u8>)> = Vec.with_capacity(8)
+    let tried_store = std.sync.Mutex.new(move tried_entries)
+    let stop = std.sync.Atomic.new(false)
+
+    let threads = if threads_in < 1 { 1 } else if threads_in > MAX_THREADS { MAX_THREADS } else { threads_in }
+    if limit is .Some(lim) {
+        if lim < threads {
+            threads = lim
+        }
+    }
+    let seed_session: std.sync.Mutex<Option<(engine.session.Session, engine.session.Savestate)>> =
+        std.sync.Mutex.new(.Some((move n0, move base_saved0)))
+
+    let ch = std.sync.Channel.new<Tried>(threads * 2)
+    let outcome: Result<Vec<Line>, search.Error> = .Ok([])
+
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for w in 0..threads {
+            let t = fork {
+                let wseed = engine.numeric.wrap_add_u64(
+                    seed,
+                    engine.numeric.wrap_mul_u64(w, 0x9e3779b97f4a7c15u64),
+                )
+                let rng = std.rand.seeded(wseed)
+                let seeded_opt = seed_session.with(|mut opt| std.mem.replace(mut opt, .None))
+                let worker_session_res: Result<(engine.session.Session, engine.session.Savestate), search.Error> = match move seeded_opt {
+                    .Some(pair) => .Ok(move pair),
+                    .None => match try p.origin.native() {
+                        .Ok(ws) => {
+                            let bs = ws.save()
+                            .Ok((move ws, move bs))
+                        },
+                        .Err(e) => .Err(e),
+                    },
+                }
+                match move worker_session_res {
+                    .Ok((worker_session, base_saved)) => {
+                        let n = move worker_session
+                        while !stop.load(std.sync.Ordering.Relaxed) {
+                            if limit is .Some(max) {
+                                if issued.fetch_add(1, std.sync.Ordering.Relaxed) >= max {
+                                    break
+                                }
+                            }
+                            let (parent, sched) = snapshot.with(|s| {
+                                let a = rng.below(s.pool.len())
+                                let b = rng.below(s.pool.len())
+                                let index = if a < b { a } else { b }
+                                (s.pool[index].clone(), s.schedule)
+                            })
+                            let tried = attempt_line(
+                                p,
+                                mut n,
+                                base_saved,
+                                parent,
+                                sched,
+                                || {
+                                    if use_fresh {
+                                        .Some(looks.fetch_add(1, std.sync.Ordering.Relaxed))
+                                    } else {
+                                        .None
+                                    }
+                                },
+                                true,
+                                |pid, off, bit| claim_tried_vec(tried_store, pid, p.range.len(), off, bit),
+                                mut rng,
+                                stop,
+                            )
+                            if ch.send(move tried).is_err() {
+                                break
+                            }
+                        }
+                    },
+                    .Err(e) => {
+                        let _ = ch.send(Tried { child: .Err(e), made_by: Move.Polish, secs: 0.0 })
+                    },
+                }
+            }
+            workers.push(move t)
+        }
+
+        let latest: Vec<(Vec<[f32; 3]>, bool)> = []
+        let reported = std.time.Timer.start()
+        let keep_running = true
+        while keep_running {
+            let changed = false
+            let elapsed = reported.elapsed_ns()
+            let wait_ns = if REPORT_NS > elapsed { REPORT_NS - elapsed } else { 0 }
+            let first: Option<Tried> = match ch.recv_timeout(wait_ns) {
+                .Ok(t) => .Some(move t),
+                .Err(e) => match e {
+                    .Timeout => .None,
+                    .Closed => {
+                        outcome = .Err(search.Error.new("the search workers stopped"))
+                        keep_running = false
+                        .None
+                    },
+                },
+            }
+            if !keep_running {
+                break
+            }
+            if first is .Some(t0) {
+                let rec = try state.record(p, move t0, true, mut latest)
+                match rec {
+                    .Ok(ch_flag) => {
+                        if ch_flag { changed = true }
+                    },
+                    .Err(e) => {
+                        outcome = .Err(e)
+                        keep_running = false
+                    },
+                }
+            }
+            let drained: u64 = 0
+            while keep_running && drained < threads * 2 {
+                match ch.try_recv() {
+                    .Ok(t_next) => {
+                        drained = drained + 1
+                        let rec = try state.record(p, move t_next, true, mut latest)
+                        match rec {
+                            .Ok(ch_flag) => {
+                                if ch_flag { changed = true }
+                            },
+                            .Err(e) => {
+                                outcome = .Err(e)
+                                keep_running = false
+                            },
+                        }
+                    },
+                    .Err(_) => break,
+                }
+            }
+            if !keep_running {
+                break
+            }
+            let done = match limit {
+                .Some(lim) => lim == state.tries,
+                .None => false,
+            }
+            let due = done || reported.elapsed_ns() >= REPORT_NS
+            if changed || due {
+                let fresh_ex = use_fresh && looks.load(std.sync.Ordering.Relaxed) >= 5
+                let sched = state.scheduler.schedule(fresh_ex)
+                let share = sched.share
+                if !done {
+                    let pool_copy = state.pool.clone()
+                    let old_pool = snapshot.with(|mut s| {
+                        s.schedule = sched
+                        std.mem.replace(mut s.pool, move pool_copy)
+                    })
+                    let _ = old_pool
+                    prune_tried_vec(tried_store, state.pool.view_of())
+                }
+                if due {
+                    reported = std.time.Timer.start()
+                    let moves = state.scheduler.report(share)
+                    let init_copy = initial.clone()
+                    let pool_copy2 = Vec.with_capacity<Line>(state.pool.len())
+                    for ln in state.pool {
+                        pool_copy2.push(Line {
+                            scored_until: ln.scored_until,
+                            inputs: ln.inputs.clone(),
+                            score: ln.score.clone(),
+                            trail: ln.trail.clone(),
+                            made_by: ln.made_by,
+                            id: ln.id,
+                            placement: ln.placement,
+                            events: ln.events,
+                            end: ln.end,
+                            marks: [],
+                        })
+                    }
+                    let latest_copy = std.mem.replace(mut latest, [])
+                    let prog = Progress {
+                        initial: move init_copy,
+                        tries: state.tries,
+                        lines: move pool_copy2,
+                        latest: move latest_copy,
+                        moves,
+                    }
+                    let go = ProgressCallback.on_progress(prog)
+                    if done || !go {
+                        outcome = .Ok(std.mem.replace(mut state.pool, []))
+                        keep_running = false
+                    }
+                }
+            }
+        }
+
+        stop.store(true, std.sync.Ordering.Relaxed)
+        std.sync.Channel.close(ch)
+        for w in move workers {
+            let _ = std.tasks.Task.join(move w)
+        }
+    }
+
+    std.sync.Channel.release(move ch)
+    let _ = std.sync.Mutex.into_inner(move seed_session)
+    let _ = std.sync.Mutex.into_inner(move snapshot)
+    let _ = std.sync.Mutex.into_inner(move tried_store)
+    let _ = std.sync.Atomic.into_inner(move issued)
+    let _ = std.sync.Atomic.into_inner(move looks)
+    let _ = std.sync.Atomic.into_inner(move stop)
+    match move outcome {
+        .Ok(lines) => lines,
+        .Err(e) => fail e,
+    }
+}
+
+test "concurrent_workers_claim_each_edit_once" {
+    provide { std.tasks.PoolTasks } {
+        let m: Map<u64, Vec<u8>> = Map.new()
+        let edits = std.sync.Mutex.new(move m)
+        let wins = std.sync.Atomic.new(0u64)
+        scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for _ in 0..8u64 {
+                let t = fork {
+                    if claim_tried(edits, 1, 6, 3, 4) {
+                        let _ = wins.fetch_add(1, std.sync.Ordering.Relaxed)
+                    }
+                }
+                tasks.push(move t)
+            }
+            for t in move tasks {
+                let _ = std.tasks.Task.join(move t)
+            }
+        }
+        assert wins.load(std.sync.Ordering.Relaxed) == 1
+        assert claim_tried(edits, 1, 6, 3, 5)
+        assert claim_tried(edits, 1, 6, 4, 4)
+        assert !claim_tried(edits, 1, 6, 3, 4)
+        let _ = std.sync.Mutex.into_inner(move edits)
+        let _ = std.sync.Atomic.into_inner(move wins)
+    }
+}

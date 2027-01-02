@@ -1,0 +1,176 @@
+namespace engine.vehicle.forces
+
+const TEXTURE_SIDE: f32 = 128.0
+const TEXTURE_AMPLITUDE: f32 = 255.0
+const BUMP_NS_PER_MS: i64 = 1000000
+const TILT_SIN: f32 = 0.99970144
+const TILT_COS: f32 = -0.024432242
+
+pub fn bump_height(
+    position: engine.math.Vec3,
+    orientation: engine.math.Mat3,
+    anchor: engine.math.Vec3,
+    material: engine.vehicle.SurfaceMaterial,
+) -> u8 {
+    let rotation = orientation.to_array()
+    let world_z = ((anchor.x * rotation[6] + anchor.y * rotation[7]) + anchor.z * rotation[8]) + position.z
+    let row_f = std.f32.abs(engine.numeric.fmod(world_z.to_f64(), material.bump_period_z.to_f64()).to_f32())
+        / material.bump_period_z
+        * TEXTURE_SIDE
+    let row = engine.math.cvtt64(row_f).to_u32() << 7
+    let world_x = ((anchor.y * rotation[1] + anchor.x * rotation[0]) + anchor.z * rotation[2]) + position.x
+    let col_f = std.f32.abs(engine.numeric.fmod(world_x.to_f64(), material.bump_period_x.to_f64()).to_f32())
+        / material.bump_period_x
+        * TEXTURE_SIDE
+    let texture_index = engine.numeric.wrap_add_u32(row, engine.math.cvtt64(col_f).to_u32())
+    BUMP[texture_index.to_u64()]
+}
+
+pub fn surface_bumps(
+    mut vehicle: engine.vehicle.Vehicle,
+    mut dyna: engine.dyna.Dyna,
+    step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+) {
+    let speed = body_local_velocity(dyna, step).z
+    let state = body_state(dyna, step)
+    for index in 0..geometry.wheels.len() {
+        let wheel = vehicle.wheels[index]
+        if wheel.contact == 0 {
+            continue
+        }
+        let material = geometry.material(wheel.material)
+        if material.bumps_enabled == 0 {
+            return
+        }
+        let anchor = geometry.wheels[index].anchor
+        let bump = bump_height(state.pos, state.rot, anchor, material)
+        if bump == 0 {
+            continue
+        }
+        let force = engine.math.minss(
+            material.bump_limit,
+            bump.to_i32().to_f32() / TEXTURE_AMPLITUDE * speed * material.bump_scale,
+        )
+        bump_contact(mut vehicle, mut dyna, step, tuning, geometry, index, force)
+    }
+}
+
+fn bump_contact(
+    mut vehicle: engine.vehicle.Vehicle,
+    mut dyna: engine.dyna.Dyna,
+    step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    index: u64,
+    force: f32,
+) {
+    let material = vehicle.wheels[index].material
+    let normal = engine.math.Vec3.new(0.0, 1.0, 0.0)
+    let point = geometry.wheels[index].anchor
+    if material == 0x44 && tuning.pipe_side_contact_enabled != 0 {
+        if pipe_side_contact(vehicle, tuning, geometry, index, point) is .Some(side_normal) {
+            normal = side_normal
+            point = geometry.wheels[index].anchor
+        }
+    }
+    let tick = (step.time_ns / BUMP_NS_PER_MS).to_u32()
+    let wheel = vehicle.wheels[index]
+    wheel.contact = wheel.contact | 1
+    wheel.contact_normal_x = wheel.contact_normal_x + normal.x
+    wheel.contact_normal_y = wheel.contact_normal_y + normal.y
+    wheel.contact_normal_z = wheel.contact_normal_z + normal.z
+    wheel.contact_point_x = point.x
+    wheel.contact_point_y = point.y
+    wheel.contact_point_z = point.z
+    let impact = if wheel.sample_time != 0 {
+        true
+    } else if wheel.previous_contact != 0 {
+        false
+    } else {
+        let previous = (wheel.last_impact_time_ns.to_i64() / BUMP_NS_PER_MS).to_u32()
+        tick > engine.numeric.wrap_add_u32(previous, tuning.contact_rearm_ms)
+    }
+    let velocity = engine.math.Vec3.new(0.0, -force, 0.0)
+    if (vehicle.forced_effect_flags & 0x200) != 0 || vehicle.wheel_meter_enabled != 0 {
+        let sample = direction_drag(tuning, velocity, normal, impact)
+        if sample > 0.0 {
+            wheel.sample_count = engine.numeric.wrap_add_u32(wheel.sample_count, 1)
+            wheel.sample_sum = wheel.sample_sum + sample
+            if wheel.sample_time == 0 {
+                wheel.sample_time = tick
+            }
+        }
+        wheel.last_impact_time_ns = tick.to_u64() * BUMP_NS_PER_MS.to_u64()
+    }
+    vehicle.wheels[index] = wheel
+    if impact && tuning.contact_impact_timer_enabled != 0 {
+        let speed = -((velocity.y * normal.y + normal.x * velocity.x) + velocity.z * normal.z) * KMH
+        impact_timer(
+            tuning.contact_impact_duration_by_speed,
+            tuning.contact_impact_limit_ms,
+            speed,
+            tick.to_i64() * BUMP_NS_PER_MS,
+            mut vehicle.contact_impact_thrust_until,
+        )
+    }
+    if tuning.suspension_kind != 2 {
+        return
+    }
+    let restitution = if material == 4 { tuning.dirt_contact_restitution } else { tuning.contact_restitution }
+    let into_surface = (velocity.x * normal.x + velocity.y * normal.y) + velocity.z * normal.z
+    if !(0.0 > into_surface) {
+        return
+    }
+    let radius = point.sub(geometry.reference_center)
+    let impulse = contact_impulse(
+        geometry.mass,
+        geometry.local_inverse_inertia,
+        -restitution,
+        velocity,
+        normal,
+        radius,
+    )
+    let scale = vehicle.wheel_grip[index]
+    contact_response(mut vehicle, mut dyna, step, tuning, geometry, material, point, impulse, velocity, true, scale)
+}
+
+pub fn pipe_side_contact(
+    vehicle: engine.vehicle.Vehicle,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    index: u64,
+    point: engine.math.Vec3,
+) -> Option<engine.math.Vec3> {
+    let anchor = vehicle.wheel_poses[index].transform.pos
+    let (sine, _) = engine.math.sincos(tuning.pipe_side_angle)
+    let dx = point.x - anchor.x
+    let dy = point.y - anchor.y
+    let dz = point.z - anchor.z
+    if !(geometry.wheels[index].contact_radius * tuning.pipe_side_width_scale > std.f32.abs(dx)) {
+        return .None
+    }
+    let zero: f32 = 0.0
+    let squared = (dy * dy + 0.0) + dz * dz
+    if squared > TINY && std.f32.MAX > squared {
+        let inverse = 1.0 / std.f32.sqrt(squared)
+        dy = dy * inverse
+        zero = inverse * 0.0
+    }
+    let normal_y0 = -dy
+    let normal_x = -zero
+    if !(normal_y0 > sine) {
+        return .None
+    }
+    let normal_z = TILT_COS
+    let normal_y = sign_one(normal_y0) * TILT_SIN
+    let squared2 = (normal_x * normal_x + normal_y * normal_y) + normal_z * normal_z
+    if squared2 > TINY && std.f32.MAX > squared2 {
+        let inverse = 1.0 / std.f32.sqrt(squared2)
+        normal_y = normal_y * inverse
+        normal_x = normal_x * inverse
+        normal_z = normal_z * inverse
+    }
+    .Some(engine.math.Vec3.new(normal_x, normal_y, normal_z))
+}

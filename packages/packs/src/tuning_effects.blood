@@ -1,0 +1,230 @@
+namespace packs.tuning
+
+fn Archive.turbo(mut a: Archive, mut entry: Entry) fails { packs.Error } {
+    try {
+        a.version(5)?
+        entry.tuning.turbo_thrust = a.reader.f32()?
+        a.skip_curves(1)?
+        entry.tuning.turbo_duration_ms = a.reader.u32()?
+        entry.tuning.red_turbo_thrust = a.reader.f32()?
+        a.skip_curves(1)?
+        entry.tuning.red_turbo_duration_ms = a.reader.u32()?
+        entry.tuning.turbo_fade_ms = a.reader.u32()?
+        entry.tuning.red_turbo_fade_ms = a.reader.u32()?
+        entry.tuning.reactor_turbo_thrust = a.reader.f32()?
+        a.skip_curves(1)?
+        entry.tuning.reactor_turbo_duration_ms = a.reader.u32()?
+        entry.tuning.reactor_turbo_fade_ms = a.reader.u32()?
+        entry.tuning.timed_turbo_period_ms = a.reader.u32()?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn Archive.water_reference(mut a: Archive, mut entry: Entry) fails { packs.Error } {
+    try {
+        a.version(21)?
+        a.reader.skip(2 * 4)?
+        a.skip_curves(4)?
+        a.reader.skip(3 * 4)?
+        a.skip_curves(4)?
+        a.reader.skip(4)?
+        a.skip_curves(1)?
+        a.reader.skip(3 * 4)?
+        a.skip_curves(1)?
+        a.reader.skip(4)?
+        a.skip_curves(3)?
+        a.reader.skip(4 * 4)?
+        a.skip_curves(1)?
+        a.reader.skip(4)?
+        a.node(mut entry, Target.Water)?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn Archive.water_model(mut a: Archive, mut entry: Entry) fails { packs.Error } {
+    try {
+        a.version(3)?
+        entry.models.fluid.scale = a.reader.f32()?
+        entry.models.fluid.reference_speed = a.reader.f32()?
+        entry.models.fluid.reference_length = a.reader.f32()?
+        entry.models.fluid.tangential = a.curve()?
+        a.skip_curves(1)?
+        entry.models.fluid.facing = a.curve()?
+        entry.models.fluid.facing_exponent = a.reader.f32()?
+        entry.models.fluid.trailing = a.curve()?
+        entry.models.fluid.trailing_exponent = a.reader.f32()?
+        a.node(mut entry, Target.Other)?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn Archive.bumper(mut a: Archive, mut entry: Entry) fails { packs.Error } {
+    try {
+        a.version(2)?
+        entry.tuning.bumper_offset = a.reader.f32()?
+        entry.tuning.bumper_forward = a.reader.f32()?
+        entry.tuning.bumper_normal = a.reader.f32()?
+        entry.tuning.bumper_alt_forward = a.reader.f32()?
+        entry.tuning.bumper_alt_normal = a.reader.f32()?
+        a.reader.skip(5 * 4)?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn Archive.power(mut a: Archive, mut entry: Entry) fails { packs.Error } {
+    try {
+        a.version(18)?
+        entry.tuning.level_power_base = a.reader.f32()?
+        entry.tuning.level_power_minimum = a.reader.f32()?
+        entry.tuning.slow_motion_duration_ms = a.reader.u32()?
+        entry.tuning.adhesion_angle_enabled = a.reader.u32()?
+        entry.tuning.adhesion_by_angle = a.curve()?
+        a.reader.skip(4)?
+        entry.tuning.adhesion_angle_degrees = a.reader.f32()?
+        a.reader.skip(4)?
+        entry.tuning.fragility_delay_ms = a.reader.u32()?
+        a.reader.skip(4)?
+        entry.tuning.boost_thrust_by_speed = a.curve()?
+        entry.tuning.adhesion_by_forward_speed = a.curve()?
+        entry.tuning.boost_thrust_by_time = a.curve()?
+        entry.tuning.special_material_enabled = a.reader.u32()?
+        entry.tuning.boost_drag_by_speed = a.curve()?
+        entry.tuning.boost_drag_by_time = a.curve()?
+        entry.tuning.action_key_steer_limits = a.reader.u32()?
+        entry.tuning.material_visual_steering = a.reader.u32()?
+        entry.tuning.air_angular_drag = a.curve()?
+        a.reader.skip(4)?
+        entry.tuning.collision_scale = a.reader.f32()?
+        entry.tuning.steer_limit_clamps = a.reader.u32()?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn Archive.hover(mut a: Archive, mut entry: Entry) fails { packs.Error } {
+    try {
+        a.version(2)?
+        a.reader.skip(4)?
+        entry.tuning.hover_side_enabled = a.reader.u32()?
+        entry.tuning.hover_spring_strength = a.reader.f32()?
+        entry.tuning.hover_spring_damping = a.reader.f32()?
+        entry.tuning.hover_rest_distance = a.reader.f32()?
+        entry.tuning.hover_down_reach = a.reader.f32()?
+        entry.tuning.hover_side_reach = a.reader.f32()?
+        entry.tuning.hover_side_speed_reach = a.reader.f32()?
+        entry.tuning.hover_side_velocity = a.curve()?
+        entry.tuning.hover_side_distance = a.curve()?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn Archive.boost(mut a: Archive, mut entry: Entry) fails { packs.Error } {
+    try {
+        a.version(19)?
+        entry.tuning.turbo_boost_enabled = a.reader.u32()?
+        a.reader.skip(4)?
+        entry.tuning.turbo_boost_duration_ms = a.reader.u32()?
+        entry.tuning.level_two_ground_force = a.reader.f32()?
+        entry.tuning.ground_pull_strength = a.reader.f32()?
+        entry.tuning.ground_pull_downforce = a.reader.f32()?
+        entry.tuning.ground_pull_reach = a.reader.f32()?
+        entry.tuning.ground_pull_by_distance = a.curve()?
+        entry.tuning.ground_pull_by_speed = a.curve()?
+        entry.tuning.effect_duration_ms = a.reader.u32()?
+        entry.tuning.level_air_control_delay_ms = a.reader.u32()?
+        entry.tuning.level_thrust = a.curve()?
+        a.reader.skip(4)?
+        entry.tuning.level_start_push = a.reader.f32()?
+        entry.tuning.level_two_model_scale = a.reader.f32()?
+        a.reader.skip(2 * 4)?
+        entry.tuning.level_start_push_ms = a.reader.u32()?
+        a.reader.skip(4)?
+        a.node(mut entry, Target.Other)?
+        a.reader.skip(4)?
+        entry.tuning.level_brake = a.curve()?
+        entry.tuning.ground_push_by_distance = a.curve()?
+        a.skip_curves(1)?
+        a.reader.skip(4)?
+        entry.tuning.level_two_air_force = a.reader.f32()?
+        entry.tuning.ground_push_by_vertical_speed = a.curve()?
+        entry.tuning.ground_push_by_forward_speed = a.curve()?
+        entry.tuning.level_two_down_reach = a.reader.f32()?
+        entry.tuning.level_two_inverted_force_scale = a.reader.f32()?
+        entry.tuning.ground_push_by_time = a.curve()?
+        entry.tuning.level_side_slip = a.curve()?
+        entry.tuning.level_lateral_damping = a.curve()?
+        entry.tuning.boost_visual_fade_ms = a.reader.u32()?
+        entry.tuning.ground_roll_by_speed = a.curve()?
+        entry.tuning.ground_roll_by_time = a.curve()?
+        entry.tuning.hover_water_fraction = a.reader.f32()?
+        entry.tuning.ground_pull_water_scale = a.reader.f32()?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn Archive.contact_impact(mut a: Archive, mut entry: Entry) fails { packs.Error } {
+    try {
+        a.version(4)?
+        entry.tuning.contact_impact_timer_enabled = a.reader.u32()?
+        entry.tuning.contact_impact_limit_ms = a.reader.u32()?
+        entry.tuning.contact_impact_duration_by_speed = a.curve()?
+        entry.tuning.contact_impact_thrust_by_speed = a.curve()?
+        entry.tuning.hover_forces_enabled = a.reader.u32()?
+        a.reader.skip(2 * 4)?
+        a.skip_curves(3)?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn Archive.water(mut a: Archive, mut entry: Entry) fails { packs.Error } {
+    try {
+        a.version(11)?
+        entry.tuning.water_angular_drag = a.curve()?
+        a.reader.skip(3 * 4)?
+        a.node(mut entry, Target.Other)?
+        a.reader.skip(3 * 4)?
+        entry.tuning.water_enabled = a.reader.u32()?
+        a.node(mut entry, Target.Other)?
+        entry.tuning.water_yaw_by_steering = a.curve()?
+        a.reader.skip(2 * 4)?
+        a.node(mut entry, Target.Other)?
+        entry.tuning.water_lift_by_heading = a.curve()?
+        a.node(mut entry, Target.Other)?
+        entry.tuning.water_lift_by_speed = a.curve()?
+        entry.tuning.water_lift_by_vertical_speed = a.curve()?
+        entry.tuning.water_wheel_drag = a.curve()?
+        entry.tuning.water_lateral_force = a.curve()?
+        entry.tuning.water_righting_enabled = a.reader.u32()?
+        entry.tuning.immersion_rise_ms = a.reader.u32()?
+        entry.tuning.water_transition_ms = a.reader.u32()?
+        entry.tuning.water_righting_by_tilt = a.curve()?
+        entry.tuning.water_exit_righting_by_rate = a.curve()?
+        entry.tuning.wet_grip = a.curve()?
+        entry.tuning.immersion_rise_rate = a.reader.f32()?
+        entry.tuning.water_drag_immersion_power = a.reader.f32()?
+        entry.tuning.wet_brake = a.curve()?
+        a.node(mut entry, Target.Other)?
+        a.node(mut entry, Target.Other)?
+        entry.tuning.immersion_drain_by_speed = a.curve()?
+        entry.tuning.buoyancy_fraction_power = a.reader.f32()?
+        entry.tuning.water_exit_righting_ms = a.reader.u32()?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}

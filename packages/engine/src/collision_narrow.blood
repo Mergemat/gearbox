@@ -1,0 +1,63 @@
+namespace engine.collision.narrow
+
+fn contacts_sphere_geom(
+    s: engine.collision.SphereShape,
+    a_ref: engine.ids.EntryId,
+    a: engine.collision.Surface,
+    b_geom: engine.static_world.Geometry,
+    b_ref: engine.ids.EntryId,
+    b: engine.collision.Surface,
+    mut out: engine.collision.ContactList,
+) {
+    match b_geom {
+        .Mesh(m) => engine.collision.narrow.sphere.mesh(s, a_ref, a, m, b_ref, b, mut out),
+        .Convex(h) => engine.collision.narrow.sphere_convex.contacts(s, a_ref, a, h, b_ref, b, mut out),
+        _ => { assert false },
+    }
+}
+
+fn contacts_ellipsoid_geom(
+    s: engine.collision.EllipsoidShape,
+    a_ref: engine.ids.EntryId,
+    a: engine.collision.Surface,
+    b_geom: engine.static_world.Geometry,
+    b_ref: engine.ids.EntryId,
+    b: engine.collision.Surface,
+    mut out: engine.collision.ContactList,
+) {
+    match b_geom {
+        .Mesh(m) => engine.collision.narrow.ellipsoid.mesh(s, a_ref, a, m, b_ref, b, mut out),
+        .Convex(h) => engine.collision.narrow.convex.contacts(s, a_ref, a, h, b_ref, b, mut out),
+        _ => { assert false },
+    }
+}
+
+pub fn contacts(
+    world: engine.world.World,
+    state: engine.world.State,
+    a_ref: engine.ids.EntryId,
+    a: engine.collision.Surface,
+    b_ref: engine.ids.EntryId,
+    b: engine.collision.Surface,
+    mut out: engine.collision.ContactList,
+) {
+    match a.shape {
+        .Sphere(sa) => {
+            let s = state.sphere_shape[sa.index()]
+            match b.shape {
+                .Shared(sb) => contacts_sphere_geom(s, a_ref, a, world.statics.shapes[sb.index()].geometry, b_ref, b, mut out),
+                .Owned(ob) => contacts_sphere_geom(s, a_ref, a, state.owned_shape[ob.index()].geometry, b_ref, b, mut out),
+                _ => { assert false },
+            }
+        },
+        .Ellipsoid(ea) => {
+            let s = state.ellipsoid_shape[ea.index()]
+            match b.shape {
+                .Shared(sb) => contacts_ellipsoid_geom(s, a_ref, a, world.statics.shapes[sb.index()].geometry, b_ref, b, mut out),
+                .Owned(ob) => contacts_ellipsoid_geom(s, a_ref, a, state.owned_shape[ob.index()].geometry, b_ref, b, mut out),
+                _ => { assert false },
+            }
+        },
+        _ => { assert false },
+    }
+}

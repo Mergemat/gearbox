@@ -1,0 +1,400 @@
+namespace engine.vehicle.forces
+
+pub fn model1_forces(
+    world: engine.world.World,
+    state: engine.world.State,
+    mut vehicle: engine.vehicle.Vehicle,
+    mut dyna: engine.dyna.Dyna,
+    mut wheel_transforms: Vec<engine.math.Iso>,
+    mut step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    fluid_tuning: engine.water.drag.FluidTuning,
+) {
+    let fraction = clamp01((1.0 - vehicle.grip) / (1.0 - tuning.effect_minimum_grip))
+    let all_boost = wheel_has_boost_material(vehicle.wheels[0])
+        && wheel_has_boost_material(vehicle.wheels[1])
+        && wheel_has_boost_material(vehicle.wheels[2])
+        && wheel_has_boost_material(vehicle.wheels[3])
+    let drive_blend: f32 = if all_boost { 0.0 } else { tuning.material_slip.eval(fraction) }
+    input_overrides(mut vehicle, step)
+    if tuning.water_enabled != 0 {
+        simple_water(mut vehicle, mut dyna, step, tuning, geometry, world, fluid_tuning)
+    }
+    vehicle.force_velocity_lateral = step.local_velocity.x
+    vehicle.force_velocity_vertical = step.local_velocity.y
+    vehicle.force_velocity_forward = step.local_velocity.z
+    if !vehicle_level_consistent(vehicle) {
+        for i in 0..4u64 {
+            vehicle.wheels[i].contact = vehicle.wheels[i].boost_contact
+        }
+    }
+    fold_wheel_samples(mut vehicle, step, tuning)
+    if tuning.car_model_kind().updates_wheel_visuals() {
+        surface_bumps(mut vehicle, mut dyna, step, tuning, geometry)
+        wheels_engine_step(mut vehicle, dyna, mut wheel_transforms, step, tuning, geometry)
+    }
+    let (grip_slope, thrust_slope) = tuning_slope_factors(tuning, step.local_force)
+    let grip = clamp01(geometry.grip_scale * vehicle.grip_scale)
+    let remaining = 1.0 - drive_blend
+    grip_slope = grip_slope * (remaining * grip)
+    thrust_slope = thrust_slope * remaining
+    let steer = vehicle_steer_angle(vehicle, tuning, step.local_velocity)
+    let (surface, factors, any) = surface_adhesion(
+        mut vehicle,
+        mut dyna,
+        step,
+        tuning,
+        geometry,
+        mut grip_slope,
+        mut thrust_slope,
+    )
+    drain_meter(mut vehicle, step, tuning, surface)
+    brake_and_drag(mut vehicle, mut dyna, step, tuning, geometry, drive_blend)
+    let any_slip = false
+    for index in 0..geometry.wheels.len() {
+        if model1_grip_force(mut vehicle, mut dyna, step, tuning, geometry, index, grip_slope, factors, steer) {
+            any_slip = true
+        }
+    }
+    if !any || !tuning.car_model_kind().uses_legacy_drive_thrust() {
+        model1_finish(world, state, mut vehicle, mut dyna, mut step, tuning, geometry)
+        return
+    }
+    let velocity = step.local_velocity
+    let speed = std.f32.sqrt((velocity.x * velocity.x + velocity.y * velocity.y) + velocity.z * velocity.z)
+    model1_select_direction(mut vehicle, step, tuning, speed)
+    let capacity = surface.grip * factors.grip
+    for index in 0..geometry.wheels.len() {
+        model1_steering_force(vehicle, mut dyna, step, tuning, geometry, index, speed, capacity)
+    }
+    let thrust = model1_engine_thrust(vehicle, mut dyna, step, tuning, surface, factors, capacity)
+    model1_braking_thrust(mut vehicle, mut dyna, step, tuning, geometry, surface, thrust, any_slip, thrust_slope)
+    model1_finish(world, state, mut vehicle, mut dyna, mut step, tuning, geometry)
+}
+
+fn model1_select_direction(
+    mut vehicle: engine.vehicle.Vehicle,
+    step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+    speed: f32,
+) {
+    let velocity = step.local_velocity
+    if !vehicle_effect_mode_is_free(vehicle) {
+        let reverse = !(velocity.z >= 0.0)
+            && !(DIRECTION_DEAD_ZONE > std.f32.abs(velocity.z))
+            && !(std.f32.abs(velocity.x) > DIRECTION_DEAD_ZONE)
+        vehicle.reversing = if reverse { 1 } else { 0 }
+    } else if tuning.reverse_selection_speed > speed {
+        vehicle.reversing = if vehicle.controls.brake > PEDAL_THRESHOLD { 1 } else { 0 }
+    } else if vehicle.controls.gas > PEDAL_THRESHOLD {
+        vehicle.reversing = 0
+    }
+}
+
+fn model1_set_slip_flags(mut vehicle: engine.vehicle.Vehicle) {
+    for i in 0..4u64 {
+        vehicle.wheels[i].slipping = 1
+    }
+}
+
+fn model1_finish(
+    world: engine.world.World,
+    state: engine.world.State,
+    mut vehicle: engine.vehicle.Vehicle,
+    mut dyna: engine.dyna.Dyna,
+    mut step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+) {
+    for i in 0..4u64 {
+        vehicle.wheels[i].slip = if vehicle.wheels[i].slipping != 0 { 1.0 } else { 0.0 }
+    }
+    let flagged = false
+    for i in 0..geometry.wheels.len() {
+        if vehicle.wheels[i].contact != 0 && geometry.wheels[i].contact_flag {
+            flagged = true
+            break
+        }
+    }
+    if 0.0 > tuning.lateral_stiffness && flagged {
+        step.local_velocity.x = 0.0
+        body_set_local_velocity(mut dyna, step, step.local_velocity)
+    }
+    let contact = vehicle_any_wheel_contact(vehicle)
+    angular_control(mut vehicle, mut dyna, step, tuning, contact, flagged)
+    level_models(world, state, mut vehicle, mut dyna, step, tuning, geometry)
+}
+
+fn model1_grip_force(
+    mut vehicle: engine.vehicle.Vehicle,
+    mut dyna: engine.dyna.Dyna,
+    step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    index: u64,
+    grip_slope: f32,
+    factors: SurfaceFactors,
+    steer: f32,
+) -> bool {
+    let slope_grip = grip_slope
+    let slipping = false
+    if vehicle_level_consistent(vehicle) {
+        suspension_force(vehicle, mut dyna, step, tuning, geometry, index)
+    }
+    let mat_id: u8 = if (vehicle.effect_flags & 0x10) != 0 { 0x4a } else { vehicle.wheels[index].material }
+    let material = geometry.material(mat_id)
+    if vehicle.wheels[index].contact == 0 {
+        return false
+    }
+    let lateral_stiffness = tuning.lateral_stiffness
+    if !(lateral_stiffness >= 0.0) || !tuning.car_model_kind().uses_legacy_drive_thrust() {
+        return false
+    }
+    let slip_scale: f32 = if vehicle.wheels[index].slipping != 0 { tuning.slipping_grip_scale } else { 1.0 }
+    let forward_speed = step.local_velocity.z
+    let speed_grip = tuning.grip_by_speed.eval(forward_speed * KMH)
+    let immersion = vehicle.immersion
+    let wet_grip = tuning.wet_grip.eval(immersion)
+    let cap = wet_grip * ((((slope_grip * material.grip_scale) * factors.grip) * speed_grip) * slip_scale)
+    let (axis_x, axis_y, axis_z) = model1_grip_axis(vehicle, geometry, index, steer)
+    let velocity = [step.local_velocity.x, step.local_velocity.y, step.local_velocity.z]
+    let side_force = ((axis_y * velocity[1] + axis_x * velocity[0]) + axis_z * velocity[2]) * (-lateral_stiffness * 0.5)
+    if std.f32.abs(side_force) > cap {
+        let k = tuning.grip_excess_blend
+        let signed_cap = if side_force > 0.0 { cap } else { -cap }
+        vehicle.wheels[index].slipping = 1
+        slipping = true
+        side_force = (1.0 - k) * signed_cap + k * side_force
+    } else {
+        vehicle.wheels[index].slipping = 0
+    }
+    let f0 = axis_x * side_force
+    let f1 = axis_y * side_force
+    let f2 = axis_z * side_force
+    body_add_local_force(mut dyna, step, engine.math.Vec3.new(f0, f1, f2))
+    let torque_by_speed = tuning.grip_torque_by_speed.eval(forward_speed * KMH)
+    let torque_by_normal = tuning.grip_torque_by_normal.eval(std.f32.abs(axis_y))
+    let torque_scale = -(torque_by_normal * (torque_by_speed * slope_grip))
+    let f00 = f0 * 0.0
+    let f10 = f1 * 0.0
+    let f20 = f2 * 0.0
+    let torque = engine.math.Vec3.new(torque_scale * f2 - f10, f00 - f20, f10 - torque_scale * f0)
+    if vehicle_level_consistent(vehicle) {
+        body_add_local_torque(mut dyna, step, torque)
+    }
+    slipping
+}
+
+fn model1_steering_force(
+    vehicle: engine.vehicle.Vehicle,
+    mut dyna: engine.dyna.Dyna,
+    step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    index: u64,
+    speed: f32,
+    grip_capacity: f32,
+) {
+    let axle_span = geometry.axle_span
+    let steers = geometry.wheels[index].steers
+    let l1 = step.local_velocity.y + 0.0
+    let l2 = step.local_velocity.z + 0.0
+    let axle_offset = (if !steers { -axle_span } else { axle_span }) * 0.5
+    let lateral_speed = axle_offset * step.local_angular_velocity.y + step.local_velocity.x
+    let top = tuning.steering_full_response_speed
+    let steering_response: f32 = if speed > top { 1.0 } else { engine.math.sincos(speed / top * PI * 0.5).0 }
+    let speed_kmh = step.local_velocity.z * KMH
+    let speed_grip = tuning.grip_by_speed.eval(speed_kmh)
+    let cap = speed_grip * grip_capacity
+    let stiffness = -tuning.lateral_stiffness * 0.5
+    let side = ((l1 * 0.0 + lateral_speed) + l2 * 0.0) * stiffness
+    let side_force = side
+    if std.f32.abs(side) > cap {
+        let k = tuning.lateral_excess_blend
+        let r = (1.0 - k) * cap + std.f32.abs(side) * k
+        side_force = if side > 0.0 { r } else { -r }
+    }
+    side_force = side_force * tuning.lateral_torque_scale
+    if steers {
+        let sg: f32 = if vehicle.reversing != 0 { -1.0 } else { 1.0 }
+        let slip_scale: f32 = if vehicle.wheels[index].slipping != 0 { tuning.slipping_steering_scale } else { 1.0 }
+        let speed_steering = tuning.steering_by_speed.eval(speed_kmh)
+        let steering_scale = clamp01(geometry.steering_scale * vehicle.steering_scale)
+        side_force = side_force
+            - ((((steering_scale * sg) * steering_response) * vehicle.steering) * speed_steering) * slip_scale
+    }
+    if tuning.direction_drag_enabled != 0 {
+        let x = vehicle.wheel_meter
+        side_force = side_force * tuning.meter_steering.eval(x)
+    }
+    let fs0 = side_force * 0.0
+    let torque = engine.math.Vec3.new(
+        fs0 * 0.0 - fs0 * axle_offset,
+        side_force * axle_offset - fs0 * 0.0,
+        fs0 * 0.0 - fs0,
+    )
+    body_add_local_torque(mut dyna, step, torque)
+}
+
+fn model1_engine_thrust(
+    vehicle: engine.vehicle.Vehicle,
+    mut dyna: engine.dyna.Dyna,
+    step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+    surface: SurfaceResponse,
+    factors: SurfaceFactors,
+    capk: f32,
+) -> f32 {
+    let full_pedal = vehicle_effect_mode_is(vehicle, PedalMode.Full)
+    let cut_pedal = vehicle_effect_mode_is(vehicle, PedalMode.Cut)
+    let tick = step.tick
+    let forward_speed = step.local_velocity.z
+    let speed_kmh = forward_speed * KMH
+    let base_thrust = tuning.engine_thrust.eval_step(speed_kmh)
+    let speed_grip = tuning.grip_by_speed.eval(speed_kmh)
+    let lateral_demand = std.f32.abs(tuning.lateral_stiffness * 0.5 * step.local_velocity.x)
+    let available_grip = engine.math.minss(speed_grip * capk, lateral_demand)
+    let steering_loss = tuning.steering_thrust_loss.eval_step(speed_kmh)
+    let scaled_grip = available_grip * tuning.steering_thrust_loss_scale
+    let lost_thrust = steering_loss * (std.f32.abs(vehicle.steering) * scaled_grip)
+    let pedal: f32 = if full_pedal {
+        1.0
+    } else if cut_pedal {
+        0.0
+    } else {
+        let sg: f32 = if vehicle.reversing != 0 { -1.0 } else { 0.0 }
+        let s4 = surface.thrust
+        s4 * vehicle.controls.brake * sg + s4 * vehicle.controls.gas
+    }
+    let turbo_active = vehicle.turbo_active != 0
+    let turbo_scale: f32 = if turbo_active { vehicle.turbo_thrust_scale } else { 0.0 }
+    let thrust = (base_thrust - lost_thrust) * (turbo_scale + pedal) * factors.thrust
+    if cut_pedal {
+        thrust = turbo_scale * base_thrust
+    }
+    let boost_until = vehicle.thrust_boost_until
+    if !(tick > boost_until) || boost_until == std.u32.MAX {
+        let boost_elapsed = vehicle.thrust_boost_elapsed.to_f32()
+        let boost_time_response = tuning.boost_thrust_by_time.eval(boost_elapsed)
+        let absolute_speed_kmh = std.f32.abs(forward_speed) * KMH
+        let boost_speed_response = tuning.boost_thrust_by_speed.eval(absolute_speed_kmh)
+        thrust = thrust * (boost_speed_response * boost_time_response)
+        let drag_time_response = tuning.boost_drag_by_time.eval(boost_elapsed)
+        let velocity = [step.local_velocity.x, step.local_velocity.y, step.local_velocity.z]
+        let drag_speed_response = tuning.boost_drag_by_speed.eval(absolute_speed_kmh)
+        let k = -(drag_speed_response * drag_time_response)
+        body_add_local_force(mut dyna, step, engine.math.Vec3.new(velocity[0] * k, velocity[1] * k, velocity[2] * k))
+    }
+    if tuning.direction_drag_enabled != 0 {
+        let x = vehicle.wheel_meter
+        thrust = thrust * tuning.meter_thrust.eval(x)
+        if vehicle_any_wheel_contact(vehicle) {
+            let blend = tuning.meter_ground_drag.eval(forward_speed * KMH)
+            body_add_local_force(mut dyna, step, engine.math.Vec3.new(0.0, 0.0, -(blend * x)))
+        }
+    }
+    if vehicle.in_water != 0 && tuning.water_thrust_reduction != 0 {
+        thrust = thrust * 0.5
+    }
+    thrust
+}
+
+fn model1_braking_thrust(
+    mut vehicle: engine.vehicle.Vehicle,
+    mut dyna: engine.dyna.Dyna,
+    step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    surface: SurfaceResponse,
+    thrust: f32,
+    any_slip: bool,
+    thrust_slope: f32,
+) {
+    let cut_pedal = vehicle_effect_mode_is(vehicle, PedalMode.Cut)
+    let forward_speed = step.local_velocity.z
+    let surface_brake = surface.brake
+    let brake: f32 = 0.0
+    if forward_speed > 0.0 {
+        brake = (forward_speed * tuning.brake_speed_scale + tuning.brake_constant) * vehicle.controls.brake
+        let pitch_offset = if any_slip { tuning.brake_slipping_cap } else { tuning.brake_gripping_cap }
+        let immersion = vehicle.immersion
+        let cap = tuning.wet_brake.eval(immersion) * (surface_brake * pitch_offset)
+        if brake > cap {
+            brake = cap
+            model1_set_slip_flags(mut vehicle)
+        }
+    }
+    if 0.0 > forward_speed {
+        if cut_pedal {
+            brake = (tuning.brake_constant - forward_speed * tuning.brake_speed_scale) * vehicle.controls.gas
+            let cap = surface_brake * (if any_slip { tuning.brake_slipping_cap } else { tuning.brake_gripping_cap })
+            if brake > cap {
+                brake = cap
+                model1_set_slip_flags(mut vehicle)
+            }
+            brake = -brake
+            if 1.0 > std.f32.abs(forward_speed) {
+                brake = brake * std.f32.abs(forward_speed)
+            }
+        }
+    } else if cut_pedal && 1.0 > std.f32.abs(forward_speed) {
+        brake = brake * std.f32.abs(forward_speed)
+    }
+    if vehicle_has_effect_flag(vehicle, 4) {
+        brake = 0.0
+    }
+    let force = thrust - brake
+    let surface_limit = surface.speed_limit
+    let forward_limit = surface_limit * tuning.forward_speed_limit
+    let reverse_limit = surface_limit * tuning.reverse_speed_limit
+    if forward_speed > forward_limit {
+        force = -tuning.speed_limit_force
+    }
+    if -reverse_limit > forward_speed {
+        force = tuning.speed_limit_force
+    }
+    let force_scale = clamp01(geometry.thrust_scale * vehicle.thrust_scale)
+    let scaled_force = force * (force_scale * thrust_slope)
+    body_add_local_force(mut dyna, step, engine.math.Vec3.new(0.0, 0.0, scaled_force))
+    let pitch_offset = tuning.thrust_pitch_offset
+    body_add_local_torque(mut dyna, step, engine.math.Vec3.new(-scaled_force * pitch_offset, 0.0, 0.0))
+    let grav_scale = clamp01(geometry.gravity_scale * vehicle.gravity_scale)
+    let feedback = (-tuning.longitudinal_force_feedback * step.local_force.z) / (grav_scale * tuning.ground_gravity)
+    body_add_local_force(mut dyna, step, engine.math.Vec3.new(0.0, 0.0, feedback))
+}
+
+fn model1_grip_axis(
+    vehicle: engine.vehicle.Vehicle,
+    geometry: engine.vehicle.ForceGeometry,
+    index: u64,
+    steer: f32,
+) -> (f32, f32, f32) {
+    let w = vehicle.wheels[index]
+    let nx = w.contact_normal_x
+    let ny = w.contact_normal_y
+    let nz = w.contact_normal_z
+    let nz0 = nz * 0.0
+    let c0 = ny - nz0
+    let c1 = nz0 - nx
+    let c2 = nx * 0.0 - ny * 0.0
+    let l2 = (c1 * c1 + c0 * c0) + c2 * c2
+    let axis_x: f32 = 1.0
+    let axis_y: f32 = 0.0
+    let axis_z: f32 = 0.0
+    if l2 > TINY && std.f32.MAX > l2 {
+        let inv = 1.0 / std.f32.sqrt(l2)
+        axis_x = c0 * inv
+        axis_y = c1 * inv
+        axis_z = c2 * inv
+    }
+    if geometry.wheels[index].steers {
+        let (sn, cs) = engine.math.sincos(steer)
+        let ns = -sn
+        let ns0 = ns * 0.0
+        axis_x = cs * axis_x + ns0
+        axis_y = cs * axis_y + ns0
+        axis_z = cs * axis_z + ns
+    }
+    (axis_x, axis_y, axis_z)
+}

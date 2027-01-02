@@ -1,0 +1,466 @@
+namespace engine.collision
+
+const COS10: f32 = 0.9848077
+const COS30: f32 = 0.8660254
+const MAX_ISLANDS: u64 = 32
+const MAX_REMOVALS: u64 = 1024
+const TINY: f32 = 1.0e-10
+
+@inline
+fn dot_yxz(a: engine.math.Vec3, b: engine.math.Vec3) -> f32 {
+    a.y * b.y + a.x * b.x + a.z * b.z
+}
+
+@overflow(wrap)
+pub fn ContactList.merge_prefix(mut list: ContactList, mut src: Vec<Contact>, src_len: u64, single_pass: u32) {
+    let before = list.len()
+    let count = before
+    let full = false
+    let i: u64 = 0
+    while i < src_len {
+        let contact = src[i]
+        if contact.flags.contains(CONTACT_FLAGS_FACE) {
+            count = list.len()
+            if !list.push(contact) {
+                full = true
+                break
+            }
+        }
+        i = i + 1
+    }
+    if !full && src_len > 0 {
+        count = list.len()
+    }
+    if single_pass == 0 && before == count && count > 1 && src_len > 0 {
+        let j: u64 = 0
+        while j < src_len {
+            let contact = src[j]
+            if COS10 < dot_yxz(contact.normal, contact.face_normal) {
+                contact.normal = contact.face_normal
+                contact.flags.set(CONTACT_FLAGS_FACE, true)
+                src[j] = contact
+                let _ = list.push(contact)
+                break
+            }
+            j = j + 1
+        }
+        count = list.len()
+    } else {
+        count = list.len()
+    }
+    let k: u64 = 0
+    while k < src_len {
+        let contact = src[k]
+        if !contact.flags.contains(CONTACT_FLAGS_FACE) {
+            let skip = false
+            let m = before
+            while m < count {
+                let d = list.records[m]
+                if (COS10 < dot_yxz(contact.face_normal, d.face_normal)
+                    || COS30 < dot_yxz(contact.normal, d.normal))
+                    && (d.material_b & 0xFF) != 13
+                {
+                    skip = true
+                    break
+                }
+                m = m + 1
+            }
+            if !skip {
+                if !list.push(contact) {
+                    return
+                }
+            }
+        }
+        k = k + 1
+    }
+}
+
+pub fn ContactList.merge_list(mut list: ContactList, mut src: ContactList, single_pass: u32) {
+    list.merge_prefix(mut src.records, src.used, single_pass)
+}
+
+pub fn ContactList.merge(mut list: ContactList, mut src: Vec<Contact>, single_pass: u32) {
+    let n = src.len()
+    list.merge_prefix(mut src, n, single_pass)
+}
+
+@inline
+fn entry_layer_direct(world: engine.world.World, state: engine.world.State, id: engine.ids.EntryId) -> u8 {
+    match id {
+        .Surface(sid) => {
+            let item_idx = world.statics.surfaces[sid.index()].item
+            world.statics.items[item_idx.to_u64()].layer
+        },
+        .Discrete(did) => match state.shape_entry[did.index()].item {
+            .Some(item_id) => match item_id {
+                .Static(sid) => world.statics.items[sid.index()].layer,
+                .Dynamic(d) => state.dynamic_item[d.index()].layer,
+            },
+            .None => {
+                assert false
+                0u8
+            },
+        },
+        .Continuous(cid) => match state.continuous_entry[cid.index()].item {
+            .Some(item_id) => match item_id {
+                .Static(sid) => world.statics.items[sid.index()].layer,
+                .Dynamic(d) => state.dynamic_item[d.index()].layer,
+            },
+            .None => {
+                assert false
+                0u8
+            },
+        },
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+pub fn ContactList.merge_close_world(
+    mut list: ContactList,
+    world: engine.world.World,
+    state: engine.world.State,
+    min_dot: f32,
+    distance: f32,
+) {
+    let n = list.len()
+    if n > 40 {
+        list.merge_close(
+            |id: engine.ids.EntryId| -> u8 { entry_layer_direct(world, state, id) },
+            min_dot,
+            distance,
+        )
+        return
+    }
+    let d2 = distance * distance
+    let island_data: [[u32; 40]; 20] = [[0u32; 40]; 20]
+    let island_lens: [u64; 20] = [0u64; 20]
+    let member_of: [u8; 40] = [0xffu8; 40]
+    let island_count: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let a = list.records[i]
+        let pa = a.selected_point()
+        let a_layer_checked = false
+        let a_is_layer1 = false
+        let j = i + 1
+        while j < n {
+            let b = list.records[j]
+            let d = b.selected_point().sub(pa)
+            if d.y * d.y + d.x * d.x + d.z * d.z > d2 {
+                j = j + 1
+                continue
+            }
+            let dot = a.normal.y * b.normal.y + a.normal.x * b.normal.x + b.normal.z * a.normal.z
+            if min_dot > dot {
+                j = j + 1
+                continue
+            }
+            if !a_layer_checked {
+                a_is_layer1 = entry_layer_direct(world, state, a.other_entry()) == 1
+                a_layer_checked = true
+            }
+            if a_is_layer1 || entry_layer_direct(world, state, b.other_entry()) == 1 {
+                j = j + 1
+                continue
+            }
+            let ga = member_of[i]
+            let gb = member_of[j]
+            if ga == 0xffu8 && gb == 0xffu8 {
+                let g = island_count
+                assert g < MAX_ISLANDS
+                island_data[g][0] = i.to_u32()
+                island_data[g][1] = j.to_u32()
+                island_lens[g] = 2
+                member_of[i] = g.to_u8()
+                member_of[j] = g.to_u8()
+                island_count = g + 1
+            } else if ga == 0xffu8 {
+                let g = gb.to_u64()
+                let len = island_lens[g]
+                island_data[g][len] = i.to_u32()
+                island_lens[g] = len + 1
+                member_of[i] = gb
+            } else if gb == 0xffu8 {
+                let g = ga.to_u64()
+                let len = island_lens[g]
+                island_data[g][len] = j.to_u32()
+                island_lens[g] = len + 1
+                member_of[j] = ga
+            } else if ga != gb {
+                let ia = ga.to_u64()
+                let ib = gb.to_u64()
+                let dst = island_lens[ia]
+                let blen = island_lens[ib]
+                let k: u64 = 0
+                while k < blen {
+                    let val = island_data[ib][k]
+                    island_data[ia][dst + k] = val
+                    member_of[val.to_u64()] = ga
+                    k = k + 1
+                }
+                island_lens[ia] = dst + blen
+                let last_idx = island_count - 1
+                if ib != last_idx {
+                    let llen = island_lens[last_idx]
+                    k = 0
+                    while k < llen {
+                        let val = island_data[last_idx][k]
+                        island_data[ib][k] = val
+                        member_of[val.to_u64()] = gb
+                        k = k + 1
+                    }
+                    island_lens[ib] = llen
+                }
+                island_count = last_idx
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    if island_count == 0 {
+        return
+    }
+    let removals: [u32; 40] = [0u32; 40]
+    let rem_len: u64 = 0
+    let island_idx: u64 = 0
+    while island_idx < island_count {
+        let island_len = island_lens[island_idx]
+        assert island_len >= 1
+        let last = island_data[island_idx][island_len - 1]
+        let rest_len = island_len - 1
+        let tag = list.records[last.to_u64()].material_b
+        let normal = engine.math.VEC3_ZERO
+        let point = engine.math.VEC3_ZERO
+        let penetration = engine.math.VEC3_ZERO
+        let count: u32 = 0
+        let k: u64 = 0
+        while k < island_len {
+            let id = island_data[island_idx][k]
+            let contact = list.records[id.to_u64()]
+            if (contact.material_b & 0xFF) == 13 {
+                k = k + 1
+                continue
+            }
+            count = count + 1
+            point = point.add(contact.selected_point())
+            if (tag & 0xFF) == 13 {
+                tag = contact.material_b
+            }
+            let n_add = if contact.normal.dot(contact.face_normal) > min_dot {
+                contact.face_normal
+            } else {
+                contact.normal
+            }
+            normal = normal.add(n_add)
+            penetration = penetration.add(contact.penetration)
+            k = k + 1
+        }
+        if count != 0 {
+            let l2 = normal.y * normal.y + normal.x * normal.x + normal.z * normal.z
+            if l2 > TINY && std.f32.MAX > l2 {
+                normal = normal.scale(1.0 / std.f32.sqrt(l2))
+            }
+            let target = list.records[last.to_u64()]
+            target.normal = normal
+            target.flags.set(CONTACT_FLAGS_OTHER_POINT, false)
+            let cf = count.to_f32()
+            target.point = engine.math.Vec3.new(point.x / cf, point.y / cf, point.z / cf)
+            target.material_b = tag
+            target.penetration = engine.math.Vec3.new(
+                penetration.x / cf,
+                penetration.y / cf,
+                penetration.z / cf,
+            )
+            list.records[last.to_u64()] = target
+        }
+        assert rem_len + rest_len <= MAX_REMOVALS
+        let r: u64 = 0
+        while r < rest_len {
+            removals[rem_len] = island_data[island_idx][r]
+            rem_len = rem_len + 1
+            r = r + 1
+        }
+        island_idx = island_idx + 1
+    }
+    // Sort removals strictly descending (insertion sort on <= 40 distinct u32s)
+    let si: u64 = 1
+    while si < rem_len {
+        let key = removals[si]
+        let sj = si
+        while sj > 0 && removals[sj - 1] < key {
+            removals[sj] = removals[sj - 1]
+            sj = sj - 1
+        }
+        removals[sj] = key
+        si = si + 1
+    }
+    let rem_idx: u64 = 0
+    while rem_idx < rem_len {
+        list.remove_swap(removals[rem_idx].to_u64())
+        rem_idx = rem_idx + 1
+    }
+}
+
+@inline(never)
+pub fn ContactList.merge_close(
+    mut list: ContactList,
+    entry_layer: |engine.ids.EntryId| -> u8,
+    min_dot: f32,
+    distance: f32,
+) {
+    let d2 = distance * distance
+    let islands: Vec<Vec<u32>> = []
+    let n = list.len()
+    let i: u64 = 0
+    while i < n {
+        let a = list.records[i]
+        let pa = a.selected_point()
+        let j = i + 1
+        while j < n {
+            let b = list.records[j]
+            let d = b.selected_point().sub(pa)
+            if d.y * d.y + d.x * d.x + d.z * d.z > d2 {
+                j = j + 1
+                continue
+            }
+            let dot = a.normal.y * b.normal.y + a.normal.x * b.normal.x + b.normal.z * a.normal.z
+            if min_dot > dot {
+                j = j + 1
+                continue
+            }
+            if entry_layer(a.other_entry()) == 1 || entry_layer(b.other_entry()) == 1 {
+                j = j + 1
+                continue
+            }
+            add_pair(mut islands, i.to_u32(), j.to_u32())
+            j = j + 1
+        }
+        i = i + 1
+    }
+    let removals: Vec<u32> = []
+    let island_idx: u64 = 0
+    while island_idx < islands.len() {
+        let island_len = islands[island_idx].len()
+        assert island_len >= 1
+        let last = islands[island_idx][island_len - 1]
+        let rest_len = island_len - 1
+        let tag = list.records[last.to_u64()].material_b
+        let normal = engine.math.VEC3_ZERO
+        let point = engine.math.VEC3_ZERO
+        let penetration = engine.math.VEC3_ZERO
+        let count: u32 = 0
+        let k: u64 = 0
+        while k < island_len {
+            let id = islands[island_idx][k]
+            let contact = list.records[id.to_u64()]
+            if (contact.material_b & 0xFF) == 13 {
+                k = k + 1
+                continue
+            }
+            count = count + 1
+            point = point.add(contact.selected_point())
+            if (tag & 0xFF) == 13 {
+                tag = contact.material_b
+            }
+            let n_add = if contact.normal.dot(contact.face_normal) > min_dot {
+                contact.face_normal
+            } else {
+                contact.normal
+            }
+            normal = normal.add(n_add)
+            penetration = penetration.add(contact.penetration)
+            k = k + 1
+        }
+        if count != 0 {
+            let l2 = normal.y * normal.y + normal.x * normal.x + normal.z * normal.z
+            if l2 > TINY && std.f32.MAX > l2 {
+                normal = normal.scale(1.0 / std.f32.sqrt(l2))
+            }
+            let target = list.records[last.to_u64()]
+            target.normal = normal
+            target.flags.set(CONTACT_FLAGS_OTHER_POINT, false)
+            let cf = count.to_f32()
+            target.point = engine.math.Vec3.new(point.x / cf, point.y / cf, point.z / cf)
+            target.material_b = tag
+            target.penetration = engine.math.Vec3.new(
+                penetration.x / cf,
+                penetration.y / cf,
+                penetration.z / cf,
+            )
+            list.records[last.to_u64()] = target
+        }
+        assert removals.len() + rest_len <= MAX_REMOVALS
+        let r: u64 = 0
+        while r < rest_len {
+            removals.push(islands[island_idx][r])
+            r = r + 1
+        }
+        island_idx = island_idx + 1
+    }
+    engine.numeric.quicksort(mut removals, |a, b| -> i32 {
+        if a < b {
+            1
+        } else if a > b {
+            -1
+        } else {
+            0
+        }
+    })
+    let rem_idx: u64 = 0
+    while rem_idx < removals.len() {
+        list.remove_swap(removals[rem_idx].to_u64())
+        rem_idx = rem_idx + 1
+    }
+}
+
+fn find_island(islands: Vec<Vec<u32>>, id: u32) -> Option<u64> {
+    let i: u64 = 0
+    while i < islands.len() {
+        let j: u64 = 0
+        while j < islands[i].len() {
+            if islands[i][j] == id {
+                return .Some(i)
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    .None
+}
+
+fn add_pair(mut islands: Vec<Vec<u32>>, a: u32, b: u32) {
+    let ga = find_island(islands, a)
+    let gb = find_island(islands, b)
+    match (ga, gb) {
+        (.None, .None) => {
+            assert islands.len() < MAX_ISLANDS
+            let pair: Vec<u32> = [a, b]
+            islands.push(pair)
+        },
+        (.None, .Some(g)) => {
+            assert islands[g].len() < MAX_REMOVALS
+            islands[g].push(a)
+        },
+        (.Some(g), .None) => {
+            assert islands[g].len() < MAX_REMOVALS
+            islands[g].push(b)
+        },
+        (.Some(ia), .Some(ib)) => {
+            if ia != ib {
+                assert islands[ia].len() + islands[ib].len() <= MAX_REMOVALS
+                let k: u64 = 0
+                while k < islands[ib].len() {
+                    let val = islands[ib][k]
+                    islands[ia].push(val)
+                    k = k + 1
+                }
+                let last_idx = islands.len() - 1
+                if ib != last_idx {
+                    islands.swap(ib, last_idx)
+                }
+                let _ = islands.pop() ?? []
+            }
+        },
+    }
+}

@@ -1,0 +1,263 @@
+namespace gbx.map
+
+pub const CLASS_MAP: u32 = 0x03043000
+const CLASS_COLLECTOR_LIST: u32 = 0x0301B000
+const CLASS_PARAMETERS: u32 = 0x0305B000
+pub const CLASS_WAYPOINT: u32 = 0x2E009000
+
+@derive(Copy, Eq, Show)
+pub struct AuthorClone {
+    pub offset_ms: i32,
+    pub speed: f32,
+}
+
+@derive(Eq, Show)
+pub struct Waypoint {
+    pub tag: Option<str>,
+    pub order: i32,
+}
+
+pub struct Map {
+    pub uid: Option<str> = .None,
+    pub name: Option<str> = .None,
+    pub author: Option<str> = .None,
+    pub decoration: Option<str> = .None,
+    pub collection: Option<str> = .None,
+    pub decoration_collection: Option<str> = .None,
+    pub player_model: Option<str> = .None,
+    pub build_version: Option<str> = .None,
+    pub flags: Option<u32> = .None,
+    pub size: [i32; 3] = [0, 0, 0],
+    pub author_time_ms: Option<i32> = .None,
+    pub author_ghost: Option<gbx.replay.Ghost> = .None,
+    pub author_clones: Vec<AuthorClone> = [],
+    pub clones_enabled: bool = false,
+    pub lap_race: bool = false,
+    pub laps: u32 = 0,
+    pub blocks: Vec<Block> = [],
+    pub baked_blocks: Vec<Block> = [],
+    pub items: Vec<Item> = [],
+    pub embedded: EmbeddedData = EmbeddedData.default(),
+}
+
+pub fn Map.default() -> Map {
+    Map {}
+}
+
+pub fn Map.read_parameters_node(mut map: Map, mut r: gbx.reader.Reader) fails { gbx.Error } {
+    match r.node_ref()? {
+        .Null | .Shared(_) => {},
+        .New(got) => {
+            if got != CLASS_PARAMETERS {
+                fail gbx.err("expected node $CLASS_PARAMETERS, got $got")
+            }
+            read_parameters(mut r, mut map)?
+        },
+    }
+}
+
+pub fn Map.parse(file: [u8]) -> Map fails { gbx.Error } {
+    let c = gbx.container.Container.parse(file)?
+    if c.class_id != CLASS_MAP {
+        fail gbx.err("not a map (class ${c.class_id})")
+    }
+    let header = MapHeader.identity(c.header_chunk(0x03043003))?
+    let map = Map {
+        uid: header.uid,
+        author: header.author_login,
+        name: header.name,
+        ..Map.default()
+    }
+    let r = gbx.reader.Reader.from_vec(move c.body)
+    r.chunks("CGameCtnChallenge") { mut r, id, _ =>
+        match id {
+            0x0304300D => {
+                let ident = r.ident()?
+                map.player_model = ident[0].clone()
+            },
+            0x03043011 => {
+                match r.node_ref()? {
+                    .Null | .Shared(_) => {},
+                    .New(got) => {
+                        if got != CLASS_COLLECTOR_LIST {
+                            fail gbx.err("expected node $CLASS_COLLECTOR_LIST, got $got")
+                        }
+                        r.chunks("CGameCtnCollectorList") { mut r, cid, _ =>
+                            if cid != 0x0301B000 {
+                                fail gbx.err("unexpected chunk")
+                            }
+                            let n = r.len()?
+                            for _ in 0..n {
+                                let _ = r.ident()?
+                                let _ = r.i32()?
+                            }
+                            true
+                        }?
+                    },
+                }
+                map.read_parameters_node(mut r)?
+                let _ = r.i32()?
+            },
+            0x03043018 => {
+                map.lap_race = r.bool32()?
+                map.laps = r.u32()?
+            },
+            0x0304301F => {
+                let ident1 = r.ident()?
+                let name = r.string()?
+                if map.uid is .None { map.uid = ident1[0].clone() }
+                map.collection = ident1[1].clone()
+                if map.author is .None { map.author = ident1[2].clone() }
+                if map.name is .None { map.name = .Some(name) }
+                let ident2 = r.ident()?
+                map.decoration = ident2[0].clone()
+                map.decoration_collection = ident2[1].clone()
+                let sx = r.i32()?
+                let sy = r.i32()?
+                let sz = r.i32()?
+                map.size = [sx, sy, sz]
+                let _ = r.bool32()?
+                let version = r.u32()?
+                if version != 6 {
+                    fail gbx.err("block data version $version")
+                }
+                map.blocks = read_blocks(mut r)?
+            },
+            0x03043022 => {
+                map.flags = .Some(r.u32()?)
+            },
+            0x03043024 => {
+                let _ = r.pack_desc()?
+            },
+            0x03043025 => { r.skip(16)? },
+            0x03043026 => { media_node(mut r)? },
+            0x03043028 => {
+                if r.bool32()? {
+                    r.skip(1 + 36 + 12 + 12)?
+                }
+                let _ = r.string()?
+            },
+            0x0304302A => { let _ = r.bool32()? },
+            0x03043040 => { map.items = read_items(mut r, map.blocks.len())? },
+            0x03043044 => {
+                let (en, clones) = read_metadata(mut r)?
+                map.clones_enabled = en
+                map.author_clones = move clones
+            },
+            0x03043048 => {
+                if r.u32()? != 0 { fail gbx.err("baked blocks version") }
+                if r.u32()? != 6 { fail gbx.err("baked blocks block version") }
+                map.baked_blocks = read_blocks(mut r)?
+            },
+            0x03043049 => {
+                let version = r.u32()?
+                for _ in 0..4 { media_node(mut r)? }
+                if version >= 2 { media_node(mut r)? }
+                if version >= 1 { r.skip(12)? }
+            },
+            0x03043051 => {
+                if r.u32()? != 0 { fail gbx.err("map build-version chunk version") }
+                let _ = r.id()?
+                map.build_version = .Some(r.string()?)
+            },
+            0x03043054 => { map.embedded = read_embedded(mut r)? },
+            0x0304305F => {
+                if r.u32()? != 0 { fail gbx.err("free blocks version") }
+                for i in 0..map.blocks.len() {
+                    if map.blocks[i].is_free() {
+                        let pos = r.vec3()?
+                        let rot = r.vec3()?
+                        map.blocks[i].free = .Some(FreeTransform { position: pos, rotation: rot })
+                    }
+                }
+                for i in 0..map.baked_blocks.len() {
+                    if map.baked_blocks[i].is_free() {
+                        let pos = r.vec3()?
+                        let rot = r.vec3()?
+                        map.baked_blocks[i].free = .Some(FreeTransform { position: pos, rotation: rot })
+                    }
+                }
+            },
+            0x03043063 => {
+                if r.u32()? != 0 { fail gbx.err("item animation phase version") }
+                for i in 0..map.items.len() {
+                    map.items[i].anim_phase = r.u8()?
+                }
+            },
+            _ => return false,
+        }
+        true
+    }?
+    map
+}
+
+fn read_author_ghost(mut r: gbx.reader.Reader, mut ghost_out: Option<gbx.replay.Ghost>) fails { gbx.Error } {
+    if r.node_ref()? is .New(cls) {
+        if cls != gbx.replay.CLASS_GHOST {
+            fail gbx.err("unexpected author ghost class $cls")
+        }
+        ghost_out = .Some(gbx.replay.parse_ghost(mut r)?)
+    }
+}
+
+fn read_parameters(mut r: gbx.reader.Reader, mut map: Map) fails { gbx.Error } {
+    r.chunks("CGameCtnChallengeParameters") { mut r, id, _ =>
+        match id {
+            0x0305B000 => { r.skip(32)? },
+            0x0305B001 => {
+                for _ in 0..4 { let _ = r.string()? }
+            },
+            0x0305B002 => { r.skip(64)? },
+            0x0305B003 => { r.skip(24)? },
+            0x0305B004 => {
+                r.skip(12)?
+                map.author_time_ms = r.opt_i32()?
+                let _ = r.u32()?
+            },
+            0x0305B005 => { r.skip(12)? },
+            0x0305B006 => {
+                let n = r.len()?
+                r.skip(n * 4)?
+            },
+            0x0305B007 => { r.skip(4)? },
+            0x0305B008 => { r.skip(8)? },
+            0x0305B00A => {
+                let _ = r.string()?
+                r.skip(12)?
+                map.author_time_ms = r.opt_i32()?
+                r.skip(8)?
+            },
+            0x0305B00D => { read_author_ghost(mut r, mut map.author_ghost)? },
+            0x0305B00F => {
+                let e = r.encapsulated()?
+                read_author_ghost(mut e, mut map.author_ghost)?
+            },
+            _ => return false,
+        }
+        true
+    }?
+}
+
+pub fn waypoint_property(mut r: gbx.reader.Reader) -> Waypoint fails { gbx.Error } {
+    let w = Waypoint { tag: .None, order: 0 }
+    r.chunks("CGameWaypointSpecialProperty") { mut r, id, _ =>
+        if id != 0x2E009000 {
+            return false
+        }
+        let v = r.u32()?
+        match v {
+            1 => {
+                let spawn = r.i32()?
+                w.tag = .Some(if spawn != 0 { "Spawn" } else { "Checkpoint" })
+                w.order = r.i32()?
+            },
+            2 => {
+                w.tag = .Some(r.string()?)
+                w.order = r.i32()?
+            },
+            _ => fail gbx.err("waypoint version $v"),
+        }
+        true
+    }?
+    w
+}

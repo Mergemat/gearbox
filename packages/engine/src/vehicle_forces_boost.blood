@@ -1,0 +1,153 @@
+namespace engine.vehicle.forces
+
+const DRIVE_ANCHOR_RISE: f32 = 0.085
+
+fn reset_start_boost(mut vehicle: engine.vehicle.Vehicle) -> f32 {
+    vehicle.slow_start_flags = 0
+    vehicle.slow_start_begin = std.u32.MAX
+    vehicle.slow_start_end = std.u32.MAX
+    1.0
+}
+
+pub fn start_boost(
+    mut vehicle: engine.vehicle.Vehicle,
+    step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+) -> f32 {
+    if tuning.slow_start_enabled == 0 {
+        return 1.0
+    }
+    let forward = step.local_velocity.z
+    let gas = vehicle.controls.gas > PEDAL_THRESHOLD || vehicle_effect_mode_is(vehicle, PedalMode.Full)
+    let brake = vehicle.controls.brake > PEDAL_THRESHOLD
+    let previous_gas = vehicle.previous_controls.gas > PEDAL_THRESHOLD
+    let previous_brake = vehicle.previous_controls.brake > PEDAL_THRESHOLD
+    let flags = vehicle.slow_start_flags
+    let braking_armed = (flags & 1) != 0
+    let accelerating_armed = (flags & 2) != 0
+    vehicle.slow_start_flags = flags & 0xfc
+    if !vehicle_any_wheel_contact(vehicle) || vehicle.turbo_active != 0 || vehicle_level(vehicle) != 0 {
+        return reset_start_boost(mut vehicle)
+    }
+    let cancel = (!gas && previous_gas) || (!brake && previous_brake) || brake == gas
+    let v = step.local_velocity
+    let speed = std.f32.sqrt(v.x * v.x + v.y * v.y + v.z * v.z) * KMH
+    let limit = tuning.slow_start_speed_limit
+    let start = limit > speed
+        && (if !gas {
+            brake && forward > vehicle.slow_start_forward_threshold && braking_armed
+        } else {
+            !brake && accelerating_armed
+        })
+    if start {
+        if vehicle.slow_start_begin == std.u32.MAX {
+            vehicle.slow_start_begin = step.tick
+            if step.tick == std.u32.MAX {
+                return 1.0
+            }
+        }
+    } else if vehicle.slow_start_begin != std.u32.MAX {
+        if (gas && forward * KMH > limit) || (brake && -limit > forward * KMH) || cancel {
+            return reset_start_boost(mut vehicle)
+        }
+        if vehicle.slow_start_end == std.u32.MAX {
+            if (brake && !braking_armed) || (gas && !accelerating_armed) {
+                vehicle.slow_start_end = engine.numeric.wrap_add_u32(tuning.slow_start_release_ms, step.tick)
+            }
+        } else if step.tick > vehicle.slow_start_end {
+            return reset_start_boost(mut vehicle)
+        }
+    }
+    if vehicle.slow_start_begin == std.u32.MAX {
+        return 1.0
+    }
+    tuning.slow_start_boost.eval(engine.numeric.wrap_sub_u32(step.tick, vehicle.slow_start_begin).to_f32()) + 1.0
+}
+
+pub fn level_drive(
+    vehicle: engine.vehicle.Vehicle,
+    mut dyna: engine.dyna.Dyna,
+    step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    scale: f32,
+) {
+    let until = engine.numeric.wrap_add_u32(tuning.level_start_push_ms, vehicle.boost_begin)
+    let speed = step.local_velocity.z * KMH
+    let thrust0 = tuning.level_thrust.eval(speed) * vehicle.controls.gas
+    let thrust = thrust0 - tuning.level_brake.eval(speed) * vehicle.controls.brake
+    let multiplier: f32 = 1.0
+    if !vehicle_any_wheel_contact(vehicle) {
+        let lateral = step.local_velocity.x
+        let damping = tuning.level_lateral_damping.eval(std.f32.abs(lateral * KMH))
+        body_add_local_force(mut dyna, step, engine.math.Vec3.new(-damping * lateral, 0.0, 0.0))
+        let forward = step.local_velocity.z
+        multiplier = tuning.level_side_slip.eval((std.f32.abs(forward) - std.f32.abs(lateral)) / forward)
+    }
+    let push = multiplier * thrust * scale
+    for definition in geometry.wheels {
+        let point = engine.math.Vec3.new(definition.anchor.x, definition.anchor.y + DRIVE_ANCHOR_RISE, definition.anchor.z)
+        body_add_local_force_at(mut dyna, step, engine.math.Vec3.new(0.0, 0.0, push), point)
+        if step.tick < until {
+            let extra = thrust * tuning.level_start_push * scale
+            body_add_local_force_at(mut dyna, step, engine.math.Vec3.new(0.0, 0.0, extra), point)
+        }
+    }
+}
+
+pub fn level_models(
+    world: engine.world.World,
+    state: engine.world.State,
+    mut vehicle: engine.vehicle.Vehicle,
+    mut dyna: engine.dyna.Dyna,
+    step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+) {
+    let level = vehicle_level(vehicle)
+    let maximum = vehicle_maximum_level(vehicle)
+    if level == 0 || maximum == 0 {
+        return
+    }
+    let scale: f32 = if maximum == 2 { tuning.level_two_model_scale } else { 1.0 }
+    level_drive(vehicle, mut dyna, step, tuning, geometry, scale)
+    match level {
+        1 => {
+            if maximum == 2 {
+                hover_springs(world, state, mut vehicle, mut dyna, step, tuning, geometry)
+            }
+            ground_pull(world, state, mut vehicle, mut dyna, step, tuning, geometry, scale)
+        },
+        2 => { level2_model(world, state, vehicle, mut dyna, step, tuning, geometry, scale) },
+        3 => { assert false },
+        _ => {},
+    }
+}
+
+pub fn level2_model(
+    world: engine.world.World,
+    state: engine.world.State,
+    vehicle: engine.vehicle.Vehicle,
+    mut dyna: engine.dyna.Dyna,
+    step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    scale: f32,
+) {
+    for definition in geometry.wheels {
+        let contact = vehicle_any_wheel_contact(vehicle)
+        let coefficient = if contact { tuning.level_two_ground_force } else { tuning.level_two_air_force }
+        let force = -scale * coefficient
+        let rotation = vehicle.quat
+        let inverse = engine.math.Quat.new(rotation.w, -rotation.x, -rotation.y, -rotation.z)
+        let up = inverse.rotate(engine.math.Vec3.new(0.0, 1.0, 0.0))
+        if !contact && -0.5 > up.x * 0.0 + up.y + up.z * 0.0 {
+            let origin = rotation.rotate(definition.anchor).add(vehicle.pos)
+            let direction = rotation.rotate(engine.math.Vec3.new(0.0, -tuning.level_two_down_reach, 0.0))
+            if force_raycast(world, state, step.manager, step.vehicle_item, origin, direction).is_some() {
+                force = force * tuning.level_two_inverted_force_scale
+            }
+        }
+        body_add_local_force_at(mut dyna, step, engine.math.Vec3.new(0.0, force, 0.0), definition.anchor)
+    }
+}

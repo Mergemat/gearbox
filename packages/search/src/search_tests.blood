@@ -1,0 +1,125 @@
+namespace search.tests
+
+fn test_pose_goal() -> search.pose.PoseGoal {
+    search.pose.PoseGoal {
+        pose: search.pose.Pose {
+            position: [0.0, 0.0, 0.0],
+            rotation: [1.0, 0.0, 0.0, 0.0],
+            velocity: [0.0, 0.0, 0.0],
+        },
+        position_tolerance: [1.0, 2.0, 3.0],
+        angle_tolerance: 0.1,
+        velocity_tolerance: .Some([0.5f32, 0.5, 0.5]),
+        position_weights: [1.0, 2.0, 3.0],
+        angle_weight: 4.0,
+        velocity_weights: [5.0, 5.0, 5.0],
+    }
+}
+
+test "rotation_uses_shortest_so3_distance_including_quaternion_double_cover" {
+    let identity: [f32; 4] = [1.0, 0.0, 0.0, 0.0]
+    let s2 = std.f32.sqrt(0.5)
+    let ninety: [f32; 4] = [s2, 0.0, s2, 0.0]
+    assert std.f64.abs(search.pose.rotation_distance(identity, ninety) - std.f64.PI / 2.0) < 1.0e-6
+    assert std.f64.abs(search.pose.rotation_distance(identity, [0.0, 1.0, 0.0, 0.0]) - std.f64.PI) < 1.0e-9
+    assert search.pose.rotation_distance(ninety, [-s2, 0.0, -s2, 0.0]) < 1.0e-7
+    let h: f32 = 175.0 * (std.f32.PI / 180.0)
+    assert std.f64.abs(
+        search.pose.rotation_distance(identity, [std.f32.cos(h), 0.0, std.f32.sin(h), 0.0])
+            - 10.0 * (std.f64.PI / 180.0),
+    ) < 1.0e-6
+    assert std.f64.is_infinite(search.pose.rotation_distance(identity, [0.0, 0.0, 0.0, 0.0]))
+}
+
+test "pose_tolerances_do_not_disappear_when_their_weights_are_zero" {
+    let g = test_pose_goal()
+    g.position_weights = [0.0, 0.0, 0.0]
+    g.velocity_weights = [0.0, 0.0, 0.0]
+    let p = g.pose
+    p.position = [1.01, 0.0, 0.0]
+    assert !g.contains(p)
+    p.position = [0.0, 0.0, 0.0]
+    p.velocity = [0.6, 0.0, 0.0]
+    assert !g.contains(p)
+    g.velocity_tolerance = .None
+    assert g.contains(p)
+    p.rotation = [0.0, 0.0, 1.0, 0.0]
+    assert !g.contains(p)
+}
+
+test "weighted_metric_matches_independently_computed_axis_and_angle_errors" {
+    let g = test_pose_goal()
+    let p = search.pose.Pose {
+        position: [2.0, 3.0, 4.0],
+        rotation: [0.0, 0.0, 1.0, 0.0],
+        velocity: [1.0, 2.0, 0.0],
+    }
+    let expected = 4.0 + 18.0 + 48.0 + 4.0 * std.f64.PI * std.f64.PI + 25.0
+    assert std.f64.abs(g.error(p) - expected) < 1.0e-9
+    let invalid = g
+    invalid.pose.rotation = [0.0, 0.0, 0.0, 0.0]
+    assert (try invalid.validate()).is_err()
+}
+
+test "malformed_inputs_and_uncovered_times_are_errors" {
+    let bad: [str; 6] = [
+        "",
+        "T0 0 1 extra\n1 0 0\n",
+        "T0 0\n1 0\n",
+        "T0 0\n1 0 NaN\n",
+        "T0 0\n1 0 inf\n",
+        "T0 0\n1 0 1.1\n",
+    ]
+    for i in 0..6u64 {
+        assert (try run.Run.parse(bad[i])).is_err()
+    }
+    let input_res = try run.Run.parse("T0 -1450 4294967295\n1 0 -0.5\n0 1 0.25\n")
+    assert input_res.is_ok()
+    if input_res is .Ok(input) {
+        assert input.t0 == -1450
+        assert input.seed == .Some(std.u32.MAX)
+        assert (try input.tick(-1440)).ok() == .Some(1u64)
+        assert input.end_ms() == -1430
+        let bad_ms: [i32; 3] = [-1460, -1449, -1420]
+        for j in 0..3u64 {
+            assert (try input.tick(bad_ms[j])).is_err()
+        }
+    }
+}
+
+test "padding_a_late_timeline_keeps_every_tick_on_its_race_time" {
+    let late_res = try run.Run.parse("T0 30 5\n1 0 0.5\n0 1 -0.5\n")
+    assert late_res.is_ok()
+    if late_res is .Ok(late) {
+        let padded_res = try late.starting_at(-20)
+        assert padded_res.is_ok()
+        if padded_res is .Ok(padded) {
+            assert padded.t0 == -20
+            assert padded.seed == .Some(5u32)
+            assert padded.end_ms() == 50
+            let ms = -20i32
+            while ms < 30 {
+                if (try padded.tick(ms)) is .Ok(k) {
+                    assert padded.controls[k] == engine.session.Controls {}
+                } else {
+                    assert false
+                }
+                ms = ms + 10
+            }
+            let tail: [i32; 2] = [30, 40]
+            for j in 0..2u64 {
+                let m = tail[j]
+                let kp = try padded.tick(m)
+                let kl = try late.tick(m)
+                assert kp.is_ok() && kl.is_ok()
+                if kp is .Ok(a) {
+                    if kl is .Ok(b) {
+                        assert padded.controls[a] == late.controls[b]
+                    }
+                }
+            }
+        }
+        assert (try late.starting_at(40)).is_err()
+        assert (try late.starting_at(-25)).is_err()
+    }
+}

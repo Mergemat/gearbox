@@ -1,0 +1,274 @@
+namespace engine.race
+
+pub const ENTRIES_PER_CHUNK: u64 = 32
+const RECORD_ID_NAMESPACE: u32 = 0x01000000
+
+@derive(Copy, Eq, Show)
+pub struct Entry {
+    pub time: u32 = std.u32.MAX,
+    pub waypoint: u16 = std.u16.MAX,
+}
+
+pub const ENTRY_DEFAULT: Entry = Entry { time: std.u32.MAX, waypoint: std.u16.MAX }
+
+pub fn Entry.default() -> Entry {
+    ENTRY_DEFAULT
+}
+
+@derive(Copy, Eq, Show)
+pub struct Chunk {
+    pub id: u32 = 0,
+    pub run: u32 = 0,
+    pub sequence: u32 = 0,
+    pub count: u32 = 0,
+    pub entries: [Entry; 32] = [
+        ENTRY_DEFAULT, ENTRY_DEFAULT, ENTRY_DEFAULT, ENTRY_DEFAULT,
+        ENTRY_DEFAULT, ENTRY_DEFAULT, ENTRY_DEFAULT, ENTRY_DEFAULT,
+        ENTRY_DEFAULT, ENTRY_DEFAULT, ENTRY_DEFAULT, ENTRY_DEFAULT,
+        ENTRY_DEFAULT, ENTRY_DEFAULT, ENTRY_DEFAULT, ENTRY_DEFAULT,
+        ENTRY_DEFAULT, ENTRY_DEFAULT, ENTRY_DEFAULT, ENTRY_DEFAULT,
+        ENTRY_DEFAULT, ENTRY_DEFAULT, ENTRY_DEFAULT, ENTRY_DEFAULT,
+        ENTRY_DEFAULT, ENTRY_DEFAULT, ENTRY_DEFAULT, ENTRY_DEFAULT,
+        ENTRY_DEFAULT, ENTRY_DEFAULT, ENTRY_DEFAULT, ENTRY_DEFAULT,
+    ],
+}
+
+@derive(Copy, Eq, Show)
+pub struct IdSequence {
+    pub owner: u8 = 0,
+    pub first: u32 = 0,
+    pub second: u32 = 0,
+    pub first_limit: u16 = 0,
+    pub second_limit: u16 = 0,
+    pub used: u16 = 0,
+}
+
+@overflow(wrap)
+pub fn IdSequence.take(mut seq: IdSequence) -> u32 {
+    let min_val = if seq.first < seq.second { seq.first } else { seq.second }
+    let id = (min_val + seq.used.to_u32()) | RECORD_ID_NAMESPACE
+    seq.used = seq.used + 1u16
+    let limit = if seq.first < seq.second { seq.first_limit } else { seq.second_limit }
+    if seq.used >= limit {
+        assert false
+    }
+    id
+}
+
+@derive(Eq, Show)
+pub struct Store {
+    pub runs: Vec<RaceRun> = [],
+    pub chunks: Vec<Chunk> = [],
+    pub ids: Vec<IdSequence> = [],
+}
+
+pub fn Store.run(s: Store, id: u32) -> Option<RaceRun> {
+    if id == NO_RUN {
+        return .None
+    }
+    let i: u64 = 0
+    while i < s.runs.len() {
+        if s.runs[i].id == id {
+            return .Some(s.runs[i])
+        }
+        i = i + 1
+    }
+    .None
+}
+
+pub fn Store.chunk_indices(s: Store, run: u32) -> Vec<u64> {
+    let indices: Vec<u64> = []
+    if run != NO_RUN {
+        let i: u64 = 0
+        while i < s.chunks.len() {
+            if s.chunks[i].run == run {
+                indices.push(i)
+            }
+            i = i + 1
+        }
+    }
+    engine.numeric.quicksort(mut indices) { left, right =>
+        let ls = s.chunks[left].sequence
+        let rs = s.chunks[right].sequence
+        if ls < rs {
+            -1
+        } else if ls > rs {
+            1
+        } else if left < right {
+            -1
+        } else if left > right {
+            1
+        } else {
+            0
+        }
+    }
+    indices
+}
+
+pub fn Store.entries(s: Store, run: u32) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    let indices = s.chunk_indices(run)
+    let i: u64 = 0
+    while i < indices.len() {
+        let chunk = s.chunks[indices[i]]
+        let j: u64 = 0
+        while j < ENTRIES_PER_CHUNK {
+            let entry = chunk.entries[j]
+            if entry.time == NO_RUN {
+                break
+            }
+            out.push(entry)
+            j = j + 1
+        }
+        i = i + 1
+    }
+    out
+}
+
+@overflow(wrap)
+pub fn Store.entry_count(s: Store, run: u32) -> u32 {
+    if run == NO_RUN {
+        return 0
+    }
+    let chunk_count: u32 = 0
+    let last_idx: u64 = 0
+    let last_seq: u32 = 0
+    let i: u64 = 0
+    while i < s.chunks.len() {
+        if s.chunks[i].run == run {
+            let seq = s.chunks[i].sequence
+            if chunk_count == 0u32 || seq >= last_seq {
+                last_seq = seq
+                last_idx = i
+            }
+            chunk_count = chunk_count + 1u32
+        }
+        i = i + 1
+    }
+    if chunk_count == 0u32 {
+        return 0
+    }
+    let last_count: u32 = 0
+    let j: u64 = 0
+    while j < ENTRIES_PER_CHUNK {
+        if s.chunks[last_idx].entries[j].time == NO_RUN {
+            break
+        }
+        last_count = last_count + 1u32
+        j = j + 1
+    }
+    (chunk_count - 1u32) * ENTRIES_PER_CHUNK.to_u32() + last_count
+}
+
+pub fn Store.next_id(mut s: Store, owner: u8) -> u32 {
+    let i: u64 = 0
+    while i < s.ids.len() {
+        if s.ids[i].owner == owner {
+            let seq = s.ids[i]
+            let id = seq.take()
+            s.ids[i] = seq
+            return id
+        }
+        i = i + 1
+    }
+    assert false
+    0
+}
+
+@overflow(wrap)
+pub fn Store.record(mut s: Store, owner: u8, runs: [u32; 2], entry: Entry, finish: bool) {
+    if finish {
+        let k: u64 = 0
+        while k < 2 {
+            let key = runs[k]
+            if key != NO_RUN {
+                let i: u64 = 0
+                while i < s.runs.len() {
+                    if s.runs[i].id == key {
+                        s.runs[i].finish = entry.time
+                        break
+                    }
+                    i = i + 1
+                }
+            }
+            k = k + 1
+        }
+    }
+    let idx0 = s.chunk_indices(runs[0])
+    let last0: Option<u64> = if idx0.is_empty() { .None } else { .Some(idx0[idx0.len() - 1]) }
+    let idx1 = s.chunk_indices(runs[1])
+    let last1: Option<u64> = if idx1.is_empty() { .None } else { .Some(idx1[idx1.len() - 1]) }
+    let dest0 = s.destination(owner, runs[0], last0)
+    let dest1 = s.destination(owner, runs[1], last1)
+    let chunk0 = s.chunks[dest0.0]
+    chunk0.entries[dest0.1] = entry
+    chunk0.count = chunk0.count + 1u32
+    s.chunks[dest0.0] = chunk0
+    let chunk1 = s.chunks[dest1.0]
+    chunk1.entries[dest1.1] = entry
+    chunk1.count = chunk1.count + 1u32
+    s.chunks[dest1.0] = chunk1
+}
+
+@overflow(wrap)
+fn Store.destination(mut s: Store, owner: u8, run: u32, last: Option<u64>) -> (u64, u64) {
+    if last is .Some(index) {
+        let slot: u64 = 0
+        while slot < ENTRIES_PER_CHUNK {
+            if s.chunks[index].entries[slot].time == NO_RUN {
+                return (index, slot)
+            }
+            slot = slot + 1
+        }
+    }
+    let sequence = match last {
+        .Some(index) => s.chunks[index].sequence + 1u32,
+        .None => 0u32,
+    }
+    let id = s.next_id(owner)
+    let index = s.chunks.len()
+    s.chunks.push(Chunk {
+        id,
+        run,
+        sequence,
+        count: 0,
+        entries: [
+            ENTRY_DEFAULT, ENTRY_DEFAULT, ENTRY_DEFAULT, ENTRY_DEFAULT,
+            ENTRY_DEFAULT, ENTRY_DEFAULT, ENTRY_DEFAULT, ENTRY_DEFAULT,
+            ENTRY_DEFAULT, ENTRY_DEFAULT, ENTRY_DEFAULT, ENTRY_DEFAULT,
+            ENTRY_DEFAULT, ENTRY_DEFAULT, ENTRY_DEFAULT, ENTRY_DEFAULT,
+            ENTRY_DEFAULT, ENTRY_DEFAULT, ENTRY_DEFAULT, ENTRY_DEFAULT,
+            ENTRY_DEFAULT, ENTRY_DEFAULT, ENTRY_DEFAULT, ENTRY_DEFAULT,
+            ENTRY_DEFAULT, ENTRY_DEFAULT, ENTRY_DEFAULT, ENTRY_DEFAULT,
+            ENTRY_DEFAULT, ENTRY_DEFAULT, ENTRY_DEFAULT, ENTRY_DEFAULT,
+        ],
+    })
+    (index, 0)
+}
+
+pub fn Racer.close_lap(mut r: Racer, store: Store) {
+    let index: Option<u64> = if r.player.lap_run == NO_RUN {
+        .None
+    } else {
+        let found: Option<u64> = .None
+        let i: u64 = 0
+        while i < store.runs.len() {
+            if store.runs[i].id == r.player.lap_run {
+                found = .Some(i)
+                break
+            }
+            i = i + 1
+        }
+        found
+    }
+    r.closed_lap = index
+    r.player.lap_run = NO_RUN
+    r.open_lap = .None
+}
+
+pub fn Racer.open_lap(mut r: Racer, mut store: Store, time: u32) {
+    let id = store.next_id(r.player.tag)
+    r.open_lap = .Some(store.runs.len())
+    store.runs.push(RaceRun { id, finish: NO_RUN, start: time })
+    r.player.lap_run = id
+}

@@ -1,0 +1,791 @@
+namespace packs.crystal_modifiers
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Point {
+    pub trigger: bool,
+    pub geometry: u64,
+    pub vertex: u64,
+}
+
+@derive(Eq)
+pub struct Layer {
+    pub id: Option<str>,
+    pub groups: Vec<u32>,
+    pub trigger: bool,
+    pub index: u64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct GroupRef {
+    pub trigger: bool,
+    pub index: u64,
+    pub group: u64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+struct EdgeKey {
+    a: u32,
+    b: u32,
+}
+
+@derive(Copy, Eq, Hash, Show)
+struct VertexKey {
+    index: u64,
+    vertex: u64,
+}
+
+pub fn in_group(parents: [u32], group: u64, root: u64) -> bool {
+    let g = group
+    for _ in 0..(parents.len() + 1) {
+        if g == root {
+            return true
+        }
+        if g >= parents.len() {
+            break
+        }
+        g = parents[g].to_u64()
+    }
+    false
+}
+
+pub fn creatable(face: [u32]) -> bool {
+    face.len() >= 3 && face.len() <= 4
+}
+
+pub fn selected_groups(layers: [Layer], refs: [(u32, Option<str>)]) -> Vec<GroupRef> {
+    let out: Vec<GroupRef> = []
+    for ri in 0..refs.len() {
+        let group = refs[ri].0
+        let id = refs[ri].1
+        for li in 0..layers.len() {
+            if layers[li].id == id {
+                let found: Option<u64> = .None
+                for gi in 0..layers[li].groups.len() {
+                    if layers[li].groups[gi] == group {
+                        found = .Some(gi)
+                        break
+                    }
+                }
+                if found is .Some(pos) {
+                    out.push(GroupRef {
+                        trigger: layers[li].trigger,
+                        index: layers[li].index,
+                        group: pos,
+                    })
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn select(c: packs.crystal.Crystal, layers: [Layer], refs: [(u32, Option<str>)]) -> Vec<Vec<Point>> {
+    let groups = selected_groups(layers, refs)
+    select_points(c, groups.view_of(), true)
+}
+
+fn select_points(c: packs.crystal.Crystal, groups: [GroupRef], nested: bool) -> Vec<Vec<Point>> {
+    let out = Vec.with_capacity<Vec<Point>>(groups.len())
+    for gi in 0..groups.len() {
+        let gr = groups[gi]
+        let g = if gr.trigger { c.triggers[gr.index] } else { c.geometry[gr.index] }
+        let points: Vec<Point> = []
+        let seen = Set.new<u32>()
+        let empty_parents: [u32; 0] = []
+        let fi = g.faces.len()
+        while fi > 0 {
+            fi = fi - 1
+            let fg = g.face_groups[fi]
+            let in_g = if nested {
+                in_group(g.group_parents.view_of(), fg, gr.group)
+            } else {
+                in_group(empty_parents, fg, gr.group)
+            }
+            if !in_g || !creatable(g.faces[fi].0.view_of()) {
+                continue
+            }
+            let face = g.faces[fi].0
+            for vi in 0..face.len() {
+                let v = face[vi]
+                if seen.insert(v) {
+                    points.push(Point {
+                        trigger: gr.trigger,
+                        geometry: gr.index,
+                        vertex: v.to_u64(),
+                    })
+                }
+            }
+        }
+        out.push(move points)
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub struct Mirror {
+    pub axis: u64,
+    pub distance: f32,
+    pub independently: bool,
+}
+
+fn bounds_from_points(geometry: [packs.crystal.Geometry], points: [(u64, u64)]) -> Option<([f32; 3], [f32; 3])> {
+    if points.is_empty() {
+        return .None
+    }
+    let low: [f32; 3] = [std.f32.MAX, std.f32.MAX, std.f32.MAX]
+    let high: [f32; 3] = [-std.f32.MAX, -std.f32.MAX, -std.f32.MAX]
+    for pi in 0..points.len() {
+        let p = geometry[points[pi].0].positions[points[pi].1]
+        for i in 0..3u64 {
+            low[i] = packs.reader_math.minss(p[i], low[i])
+            high[i] = packs.reader_math.maxss(p[i], high[i])
+        }
+    }
+    .Some((low, high))
+}
+
+fn pair_gt(a: (u64, u64), b: (u64, u64)) -> bool {
+    a.0 > b.0 || (a.0 == b.0 && a.1 > b.1)
+}
+
+fn sort_pairs_desc(mut v: Vec<(u64, u64)>) {
+    let n = v.len()
+    if n <= 1 {
+        return
+    }
+    // Heapsort (descending: build min-heap so smallest goes to end)
+    let start = n / 2
+    while start > 0 {
+        start = start - 1
+        let root = start
+        while root * 2 + 1 < n {
+            let child = root * 2 + 1
+            let swap_idx = root
+            if pair_gt(v[swap_idx], v[child]) {
+                swap_idx = child
+            }
+            if child + 1 < n && pair_gt(v[swap_idx], v[child + 1]) {
+                swap_idx = child + 1
+            }
+            if swap_idx == root {
+                break
+            }
+            v.swap(root, swap_idx)
+            root = swap_idx
+        }
+    }
+    let end = n
+    while end > 1 {
+        end = end - 1
+        v.swap(0, end)
+        let root: u64 = 0
+        while root * 2 + 1 < end {
+            let child = root * 2 + 1
+            let swap_idx = root
+            if pair_gt(v[swap_idx], v[child]) {
+                swap_idx = child
+            }
+            if child + 1 < end && pair_gt(v[swap_idx], v[child + 1]) {
+                swap_idx = child + 1
+            }
+            if swap_idx == root {
+                break
+            }
+            v.swap(root, swap_idx)
+            root = swap_idx
+        }
+    }
+}
+
+fn mirror_geometry(
+    mut geometry: Vec<packs.crystal.Geometry>,
+    mut layers: Vec<Layer>,
+    layer_id: Option<str>,
+    batches: [Vec<(u32, Option<str>)>],
+    m: Mirror,
+    trigger: bool,
+) fails { packs.Error } {
+    for bi in 0..batches.len() {
+        let all_groups = selected_groups(layers.view_of(), batches[bi].view_of())
+        let groups: Vec<GroupRef> = []
+        for gi in 0..all_groups.len() {
+            if all_groups[gi].trigger == trigger {
+                groups.push(all_groups[gi])
+            }
+        }
+        if groups.is_empty() {
+            continue
+        }
+        let faces: Vec<(u64, u64)> = []
+        let points: Vec<(u64, u64)> = []
+        for gi in 0..groups.len() {
+            let index = groups[gi].index
+            let group = groups[gi].group
+            let g = geometry[index]
+            if g.group_parents[group] != std.u32.MAX {
+                fail packs.err("mirror of nested crystal groups")
+            }
+            let f = g.faces.len()
+            while f > 0 {
+                f = f - 1
+                let fg = g.face_groups[f]
+                if fg != group || !creatable(g.faces[f].0.view_of()) {
+                    continue
+                }
+                faces.push((index, f))
+                let face = g.faces[f].0
+                for vi in 0..face.len() {
+                    let pt = (index, face[vi].to_u64())
+                    let has = false
+                    for pi in 0..points.len() {
+                        if points[pi] == pt {
+                            has = true
+                            break
+                        }
+                    }
+                    if !has {
+                        points.push(pt)
+                    }
+                }
+            }
+        }
+        let (low, high) = match bounds_from_points(geometry.view_of(), points.view_of()) {
+            .Some(lh) => lh,
+            .None => ([1.0f32, 1.0, 1.0], [-1.0f32, -1.0, -1.0]),
+        }
+        let center: [f32; 3] = [
+            (low[0] + high[0]) * 0.5,
+            (low[1] + high[1]) * 0.5,
+            (low[2] + high[2]) * 0.5,
+        ]
+        let half: [f32; 3] = [
+            (high[0] - low[0]) * 0.5,
+            (high[1] - low[1]) * 0.5,
+            (high[2] - low[2]) * 0.5,
+        ]
+        let a = m.axis
+        let edge = if 0.0 <= m.distance { center[a] + half[a] } else { center[a] - half[a] }
+        let offset = -(edge + m.distance)
+        let normal: [f32; 3] = [
+            if a == 0 { 1.0 } else { 0.0 },
+            if a == 1 { 1.0 } else { 0.0 },
+            if a == 2 { 1.0 } else { 0.0 },
+        ]
+
+        let clip = points.clone()
+        sort_pairs_desc(mut clip)
+        let (clow, chigh) = match bounds_from_points(geometry.view_of(), clip.view_of()) {
+            .Some(lh) => lh,
+            .None => ([0.0f32, 0.0, 0.0], [0.0f32, 0.0, 0.0]),
+        }
+        let middle: [f32; 3] = [
+            (chigh[0] - clow[0]) * 0.5 + clow[0],
+            (chigh[1] - clow[1]) * 0.5 + clow[1],
+            (chigh[2] - clow[2]) * 0.5 + clow[2],
+        ]
+        let base: [f32; 3] = [middle[0] + 0.0, middle[1] + 0.0, middle[2] + 0.0]
+        let positions = Vec.with_capacity<[f32; 3]>(clip.len())
+        for ci in 0..clip.len() {
+            let q = geometry[clip[ci].0].positions[clip[ci].1]
+            let p: [f32; 3] = [
+                (q[0] - middle[0]) + base[0],
+                (q[1] - middle[1]) + base[1],
+                (q[2] - middle[2]) + base[2],
+            ]
+            let d0 = ((p[0] * normal[0] + p[1] * normal[1]) + p[2] * normal[2]) + offset
+            let d = d0 + d0
+            p[0] = p[0] - normal[0] * d
+            p[1] = p[1] - normal[1] * d
+            p[2] = p[2] - normal[2] * d
+            positions.push(p)
+        }
+
+        let sources: Vec<(u64, u64)> = []
+        let new_faces: Vec<(Vec<u32>, i32)> = []
+        let new_uvs: Vec<Vec<[f32; 2]>> = []
+        let new_groups: Vec<u64> = []
+        for fi in 0..faces.len() {
+            let (index, f) = faces[fi]
+            let g = geometry[index]
+            let source = (index, g.face_groups[f])
+            let group_opt: Option<u64> = .None
+            for si in 0..sources.len() {
+                if sources[si] == source {
+                    group_opt = .Some(si)
+                    break
+                }
+            }
+            let group: u64 = match group_opt {
+                .Some(i) => i,
+                .None => {
+                    sources.push(source)
+                    sources.len() - 1
+                },
+            }
+            let face = g.faces[f].0
+            let material = g.faces[f].1
+            let vertices = Vec.with_capacity<u32>(face.len())
+            for vi in 0..face.len() {
+                let target = (index, face[vi].to_u64())
+                let pos_idx: u32 = 0
+                for ci in 0..clip.len() {
+                    if clip[ci] == target {
+                        pos_idx = ci.to_u32()
+                        break
+                    }
+                }
+                vertices.push(pos_idx)
+            }
+            let uvs = g.face_uvs[f].clone()
+            let last = vertices.len() - 1
+            vertices.swap(1, last)
+            if uvs.len() > last {
+                uvs.swap(1, last)
+            }
+            new_faces.push((move vertices, material))
+            new_uvs.push(move uvs)
+            new_groups.push(group)
+        }
+        let normals = Vec.with_capacity<[f32; 3]>(new_faces.len())
+        for fi in 0..new_faces.len() {
+            normals.push(packs.crystal_deformation.face_normal(positions.view_of(), new_faces[fi].0.view_of()))
+        }
+        let group_parents = Vec.with_capacity<u32>(sources.len())
+        for _ in 0..sources.len() {
+            group_parents.push(std.u32.MAX)
+        }
+        let mirrored = packs.crystal.Geometry {
+            positions,
+            faces: new_faces,
+            face_uvs: new_uvs,
+            face_groups: new_groups,
+            normals,
+            group_parents,
+            edges: [],
+            ages: [],
+        }
+        packs.crystal.push_geometry(mut geometry, move mirrored)
+        let new_index = geometry.len() - 1
+        let first: u32 = 0
+        for gi in 0..new_index {
+            first = first + geometry[gi].group_parents.len().to_u32()
+        }
+        let new_layer_groups = Vec.with_capacity<u32>(sources.len())
+        for k in 0..sources.len().to_u32() {
+            new_layer_groups.push(first + k)
+        }
+        layers.push(Layer {
+            id: layer_id.clone(),
+            groups: move new_layer_groups,
+            trigger,
+            index: new_index,
+        })
+    }
+}
+
+pub fn mirror(
+    mut c: packs.crystal.Crystal,
+    mut layers: Vec<Layer>,
+    layer_id: Option<str>,
+    refs: [(u32, Option<str>)],
+    m: Mirror,
+) fails { packs.Error } {
+    let batches: Vec<Vec<(u32, Option<str>)>> = []
+    if m.independently {
+        for i in 0..refs.len() {
+            batches.push([(refs[i].0, refs[i].1.clone())])
+        }
+    } else {
+        let all: Vec<(u32, Option<str>)> = []
+        for i in 0..refs.len() {
+            all.push((refs[i].0, refs[i].1.clone()))
+        }
+        batches.push(move all)
+    }
+    mirror_geometry(mut c.geometry, mut layers, layer_id.clone(), batches.view_of(), m, false)?
+    mirror_geometry(mut c.triggers, mut layers, layer_id, batches.view_of(), m, true)?
+}
+
+@derive(Copy, Eq, Show)
+pub struct Chaos {
+    pub from: f32,
+    pub to: f32,
+    pub seed: u32,
+}
+
+// The archive stores the upper distance first.
+pub fn Chaos.read(mut r: gbx.reader.Reader) -> Chaos fails { packs.Error } {
+    try {
+        let version = r.u32()?
+        if version != 1 {
+            fail packs.err("crystal chaos version $version")
+        }
+        let to = r.f32()?
+        let seed = r.u32()?
+        let from = r.f32()?
+        Chaos { from, to, seed }
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+@overflow(wrap)
+fn lcg_next(state: u32) -> u32 {
+    (0x3039u32 - state * 0x3e39_b193u32) & 0x7fff_ffffu32
+}
+
+fn lcg_between(mut state: u32, from: f32, to: f32) -> f32 {
+    state = lcg_next(state)
+    (state >> 16).to_f32() / 32767.0 * (to - from) + from
+}
+
+fn has_group_ref(groups: [GroupRef], trigger: bool, index: u64, group: u64) -> bool {
+    for i in 0..groups.len() {
+        let gr = groups[i]
+        if gr.trigger == trigger && gr.index == index && gr.group == group {
+            return true
+        }
+    }
+    false
+}
+
+fn edge_key(a: u32, b: u32) -> EdgeKey {
+    if a < b { EdgeKey { a, b } } else { EdgeKey { a: b, b: a } }
+}
+
+fn chaos_geometry(
+    mut geometry: Vec<packs.crystal.Geometry>,
+    groups: [GroupRef],
+    points: [Point],
+    ch: Chaos,
+    trigger: bool,
+) {
+    let random = ch.seed
+    let fixed = Set.new<VertexKey>()
+    let adjacent = Map.new<u64, Vec<Vec<u64>>>()
+    for index in 0..geometry.len() {
+        let g = geometry[index]
+        let sides = Map.new<EdgeKey, u32>()
+        let faces_of = Vec.with_capacity<Vec<u64>>(g.positions.len())
+        for _ in 0..g.positions.len() {
+            faces_of.push([])
+        }
+        for f in 0..g.faces.len() {
+            let face = g.faces[f].0
+            if !creatable(face.view_of()) {
+                continue
+            }
+            let flen = face.len()
+            for i in 0..flen {
+                let v = face[i]
+                let w = face[(i + 1) % flen]
+                let ek = edge_key(v, w)
+                let cur = match sides.lookup(ek) {
+                    .Some(n) => n,
+                    .None => 0u32,
+                }
+                sides.insert(ek, cur + 1)
+                faces_of[v.to_u64()].push(f)
+            }
+        }
+        for f in 0..g.faces.len() {
+            let face = g.faces[f].0
+            let group = g.face_groups[f]
+            if !creatable(face.view_of()) || !has_group_ref(groups, trigger, index, group) {
+                continue
+            }
+            let flen = face.len()
+            for i in 0..flen {
+                let v = face[i]
+                let w = face[(i + 1) % flen]
+                let ek = edge_key(v, w)
+                if sides.lookup(ek) == .Some(1u32) {
+                    let _ = fixed.insert(VertexKey { index, vertex: v.to_u64() })
+                    let _ = fixed.insert(VertexKey { index, vertex: w.to_u64() })
+                }
+            }
+        }
+        adjacent.insert(index, move faces_of)
+    }
+    for pi in 0..points.len() {
+        let pt = points[pi]
+        if pt.trigger != trigger || fixed.contains(VertexKey { index: pt.geometry, vertex: pt.vertex }) {
+            continue
+        }
+        let index = pt.geometry
+        let vertex = pt.vertex
+        let sum: [f32; 3] = [0.0, 0.0, 0.0]
+        let inside = true
+        if adjacent.lookup(index) is .Some(adj_list) {
+            let adj_faces = adj_list[vertex]
+            for ai in 0..adj_faces.len() {
+                let f = adj_faces[ai]
+                for i in 0..3u64 {
+                    sum[i] = sum[i] + geometry[index].normals[f][i]
+                }
+                if !has_group_ref(groups, trigger, index, geometry[index].face_groups[f]) {
+                    inside = false
+                    break
+                }
+            }
+        }
+        if !inside {
+            continue
+        }
+        let n = sum[1] * sum[1] + sum[0] * sum[0] + sum[2] * sum[2]
+        if n > 1e-10 && n < std.f32.MAX {
+            let inv = 1.0 / std.f32.sqrt(n)
+            sum[0] = sum[0] * inv
+            sum[1] = sum[1] * inv
+            sum[2] = sum[2] * inv
+        }
+        let distance = lcg_between(mut random, ch.from, ch.to)
+        for i in 0..3u64 {
+            geometry[index].positions[vertex][i] = geometry[index].positions[vertex][i] + sum[i] * distance
+        }
+    }
+    for index in 0..geometry.len() {
+        for f in 0..geometry[index].faces.len() {
+            if creatable(geometry[index].faces[f].0.view_of())
+                && has_group_ref(groups, trigger, index, geometry[index].face_groups[f])
+            {
+                geometry[index].normals[f] = packs.crystal_deformation.face_normal(
+                    geometry[index].positions.view_of(),
+                    geometry[index].faces[f].0.view_of(),
+                )
+            }
+        }
+    }
+}
+
+pub fn chaos(
+    mut c: packs.crystal.Crystal,
+    layers: [Layer],
+    refs: [(u32, Option<str>)],
+    ch: Chaos,
+) {
+    let groups = selected_groups(layers, refs)
+    let selections = select_points(c, groups.view_of(), false)
+    let points = unique_points(selections.view_of())
+    chaos_geometry(mut c.geometry, groups.view_of(), points.view_of(), ch, false)
+    chaos_geometry(mut c.triggers, groups.view_of(), points.view_of(), ch, true)
+}
+
+pub fn centroid(positions: [[f32; 3]]) -> [f32; 3] {
+    let sum: [f32; 3] = [0.0, 0.0, 0.0]
+    let count: f32 = 0.0
+    for pi in 0..positions.len() {
+        count = count + 1.0
+        for i in 0..3u64 {
+            sum[i] = sum[i] + positions[pi][i]
+        }
+    }
+    if count != 0.0 {
+        let reciprocal = 1.0 / count
+        for i in 0..3u64 {
+            sum[i] = reciprocal * sum[i]
+        }
+    }
+    for i in 0..3u64 {
+        let v = sum[i]
+        let sc = packs.reader_math.maxss(1.0, packs.reader_math.maxss(std.f32.abs(v), 0.0))
+        if sc * 0.00001 >= std.f32.abs(v - 0.0) {
+            sum[i] = 0.0
+        }
+    }
+    sum
+}
+
+pub fn scale(mut positions: Vec<[f32; 3]>, value: [f32; 3]) {
+    let center = centroid(positions.view_of())
+    for pi in 0..positions.len() {
+        for i in 0..3u64 {
+            positions[pi][i] = (positions[pi][i] - center[i]) * value[i] + center[i]
+        }
+    }
+}
+
+pub fn translate_layers(
+    mut c: packs.crystal.Crystal,
+    layers: [Layer],
+    visual_layers: [Layer],
+    refs: [(u32, Option<str>)],
+    value: [f32; 3],
+) {
+    // A layer can be visible, collidable, or both. Resolve each copy by its
+    // own layer indices so subsequent deformations start in the same frame.
+    let vis_geom = std.mem.replace(mut c.visual_geometry, [])
+    let visual = packs.crystal.Crystal {
+        materials: [],
+        geometry: move vis_geom,
+        triggers: [],
+        visual_geometry: [],
+    }
+    let sels_c = select(c, layers, refs)
+    apply(mut c, sels_c.view_of()) { mut positions =>
+        translate(mut positions, value)
+    }
+    let sels_v = select(visual, visual_layers, refs)
+    apply(mut visual, sels_v.view_of()) { mut positions =>
+        translate(mut positions, value)
+    }
+    c.visual_geometry = move visual.geometry
+}
+
+pub fn translate(mut positions: Vec<[f32; 3]>, value: [f32; 3]) {
+    for pi in 0..positions.len() {
+        positions[pi][0] = positions[pi][0] + value[0]
+        positions[pi][1] = positions[pi][1] + value[1]
+        positions[pi][2] = positions[pi][2] + value[2]
+    }
+}
+
+pub fn rotate(mut positions: Vec<[f32; 3]>, angle: f32, axis: u64) {
+    let center = centroid(positions.view_of())
+    let (s, c) = packs.reader_math.sincos_precise(angle)
+    let rows: [[f32; 3]; 3] = match axis {
+        0 => [[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]],
+        1 => [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]],
+        2 => [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]],
+        _ => {
+            assert false
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+        },
+    }
+    for pi in 0..positions.len() {
+        let x = positions[pi][0] - center[0]
+        let y = positions[pi][1] - center[1]
+        let z = positions[pi][2] - center[2]
+        positions[pi][0] = y * rows[0][1] + x * rows[0][0] + z * rows[0][2] + center[0]
+        positions[pi][1] = center[1] + y * rows[1][1] + x * rows[1][0] + z * rows[1][2]
+        positions[pi][2] = center[2] + y * rows[2][1] + x * rows[2][0] + z * rows[2][2]
+    }
+}
+
+fn unique_points(selections: [Vec<Point>]) -> Vec<Point> {
+    let seen = Set.new<Point>()
+    let out: Vec<Point> = []
+    for si in 0..selections.len() {
+        for pi in 0..selections[si].len() {
+            let p = selections[si][pi]
+            if seen.insert(p) {
+                out.push(p)
+            }
+        }
+    }
+    out
+}
+
+fn apply_to(
+    mut geometry: Vec<packs.crystal.Geometry>,
+    points: [Point],
+    trigger: bool,
+    transform: |mut Vec<[f32; 3]>|,
+) {
+    let selected: Vec<Point> = []
+    let positions: Vec<[f32; 3]> = []
+    for i in 0..points.len() {
+        if points[i].trigger == trigger {
+            let p = points[i]
+            selected.push(p)
+            positions.push(geometry[p.geometry].positions[p.vertex])
+        }
+    }
+    transform(mut positions)
+    for i in 0..selected.len() {
+        let p = selected[i]
+        geometry[p.geometry].positions[p.vertex] = positions[i]
+    }
+}
+
+pub fn apply(
+    mut c: packs.crystal.Crystal,
+    selections: [Vec<Point>],
+    transform: |mut Vec<[f32; 3]>|,
+) {
+    let points = unique_points(selections)
+    apply_to(mut c.geometry, points.view_of(), false, transform)
+    apply_to(mut c.triggers, points.view_of(), true, transform)
+}
+
+// =========================================================================
+// Unit tests (ported from crystal_modifiers.rs)
+// =========================================================================
+
+fn push_u32_le_test(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+    out.push(((v >> 16) & 0xFF).to_u8())
+    out.push(((v >> 24) & 0xFF).to_u8())
+}
+
+test "parent_transform_preserves_reverse_face_order_across_descendants" {
+    let positions: Vec<[f32; 3]> = []
+    for i in 0..7u64 {
+        positions.push([i.to_f32(), 0.0, 0.0])
+    }
+    let g = packs.crystal.Geometry {
+        positions,
+        faces: [([0u32, 1, 2], 0i32), ([2u32, 3, 4], 0i32), ([4u32, 5, 0], 0i32), ([5u32, 6, 0], 0i32)],
+        face_groups: [1u64, 3, 1, 4],
+        group_parents: [std.u32.MAX, 0, 0, 2, std.u32.MAX],
+        face_uvs: [],
+        normals: [],
+        edges: [],
+        ages: [],
+    }
+    let c = packs.crystal.Crystal {
+        materials: [],
+        geometry: [g],
+        triggers: [],
+        visual_geometry: [],
+    }
+    let layers: Vec<Layer> = [Layer { id: .None, groups: [10u32, 11, 12, 13, 14], trigger: false, index: 0 }]
+    let refs: Vec<(u32, Option<str>)> = [(10u32, .None), (11u32, .None)]
+    let selections = select(c, layers.view_of(), refs.view_of())
+    let v0: Vec<u64> = []
+    for i in 0..selections[0].len() {
+        v0.push(selections[0][i].vertex)
+    }
+    let v1: Vec<u64> = []
+    for i in 0..selections[1].len() {
+        v1.push(selections[1][i].vertex)
+    }
+    assert v0 == [4u64, 5, 0, 2, 3, 1]
+    assert v1 == [4u64, 5, 0, 1, 2]
+    let non_nested = select_points(c, [GroupRef { trigger: false, index: 0, group: 0 }], false)
+    assert non_nested[0].is_empty()
+    apply(mut c, selections.view_of()) { mut p =>
+        scale(mut p, [2.0, 1.0, 1.0])
+    }
+    let xs: Vec<f32> = []
+    for i in 0..c.geometry[0].positions.len() {
+        xs.push(c.geometry[0].positions[i][0])
+    }
+    assert xs == [-2.5f32, -0.5, 1.5, 3.5, 5.5, 7.5, 6.0]
+}
+
+test "group_lookup_stops_at_cycles_and_invalid_parents" {
+    assert in_group([1u32, 0, std.u32.MAX], 0, 1)
+    assert !in_group([1u32, 0, std.u32.MAX], 0, 2)
+    assert !in_group([3u32, std.u32.MAX], 0, 1)
+}
+
+test "chaos_archive_stores_the_upper_distance_before_the_seed" {
+    let bytes: Vec<u8> = []
+    push_u32_le_test(mut bytes, 1u32)
+    push_u32_le_test(mut bytes, std.f32.to_bits(0.2f32))
+    push_u32_le_test(mut bytes, 3041934647u32)
+    push_u32_le_test(mut bytes, std.f32.to_bits(-0.05f32))
+    let r = gbx.reader.Reader.new(bytes.view_of())
+    let ch = Chaos.read(mut r)?
+    assert r.pos() == bytes.len()
+    assert ch.from == -0.05f32
+    assert ch.to == 0.2f32
+    assert ch.seed == 3041934647u32
+    let seed = ch.seed
+    let drawn = lcg_between(mut seed, ch.from, ch.to)
+    assert std.f32.to_bits(drawn) == 0x3e37_84a2u32
+}

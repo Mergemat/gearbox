@@ -1,0 +1,127 @@
+namespace engine.vehicle.forces
+
+const SAMPLE_SCALE: f32 = 100.0
+
+fn forced_value(v: engine.vehicle.Vehicle) -> f32 {
+    let a = v.forced_speed_integer.to_i16().to_i32().to_f32()
+    if a == 0.0 { v.forced_speed } else { a }
+}
+
+fn forced_gas(v: engine.vehicle.Vehicle) -> f32 {
+    let q = engine.math.Quat.new(v.quat.w, -v.quat.x, -v.quat.y, -v.quat.z)
+    let z = q.rotate(v.vel).z
+    if z >= forced_value(v) { 0.0 } else { 1.0 }
+}
+
+@overflow(wrap)
+fn abs_i16_to_f32(raw: u16) -> f32 {
+    let x = raw.to_i16().to_i32()
+    let a = if x < 0 { 0i32 - x } else { x }
+    a.to_u32().to_f32()
+}
+
+pub fn input_overrides(mut v: engine.vehicle.Vehicle, step: ForceStep) {
+    if v.forced_speed_integer.to_i16() != 0 || v.forced_speed != 0.0 {
+        v.controls.gas = forced_gas(v)
+    }
+    if vehicle_has_effect_flag(v, 4) && !vehicle_effect_mode_is(v, PedalMode.Full) {
+        v.controls.brake = 0.0
+    }
+    if (v.forced_effect_flags & 0x400) != 0 {
+        let a = abs_i16_to_f32(v.pedal_speed_limit)
+        if step.local_velocity.z > a {
+            v.controls.gas = 0.0
+        }
+        if -a > step.local_velocity.z {
+            v.controls.brake = 0.0
+        }
+    }
+}
+
+pub fn fold_wheel_samples(
+    mut v: engine.vehicle.Vehicle,
+    step: ForceStep,
+    model: engine.vehicle.Tuning,
+) {
+    let now = step.tick
+    if (v.forced_effect_flags & 0x200) == 0 && v.wheel_meter_enabled == 0 {
+        v.wheel_meter = 0.0
+        return
+    }
+    let count = v.wheel_meter_count
+    if count != 0 {
+        let value = v.wheel_meter_sum / (count.to_f32() * SAMPLE_SCALE) + v.wheel_meter
+        v.wheel_meter = clamp01(value)
+    }
+    v.wheel_meter_sum = 0.0
+    v.wheel_meter_count = 0
+    let first = now
+    for i in 0..4u64 {
+        let st = v.wheels[i].sample_time
+        if st < first && st != 0 {
+            first = st
+        }
+    }
+    let expired: Option<u64> = .None
+    for i in 0..4u64 {
+        let st = v.wheels[i].sample_time
+        if st != 0 && now > engine.numeric.wrap_add_u32(model.sample_window_ms, st) {
+            expired = .Some(i)
+            break
+        }
+    }
+    let .Some(exp_idx) = expired else {
+        return
+    }
+    let sum: f32 = 0.0
+    let samples: u32 = 0
+    for index in 0..4u64 {
+        let w = v.wheels[index]
+        if (index == exp_idx || w.sample_time != 0) && w.sample_count != 0 {
+            let average = w.sample_sum / w.sample_count.to_f32()
+            let elapsed = engine.numeric.wrap_sub_u32(w.sample_time, first).to_f32() / model.sample_window_ms.to_f32()
+            let expected = model.wheel_sample_expected.eval(elapsed) * model.sample_expected_scale
+            samples = samples + 1
+            w.sample_count = 0
+            w.sample_sum = 0.0
+            w.sample_time = 0
+            v.wheels[index] = w
+            sum = sum + (average - expected)
+        }
+    }
+    if samples != 0 {
+        let value = engine.math.maxss(sum, 0.0) / SAMPLE_SCALE + v.wheel_meter
+        v.wheel_meter = clamp01(value)
+    }
+}
+
+pub fn input_torque(
+    v: engine.vehicle.Vehicle,
+    mut dyna: engine.dyna.Dyna,
+    step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+) {
+    let k = tuning.input_torque_scale
+    let mass = geometry.mass
+    body_add_local_torque(
+        mut dyna,
+        step,
+        engine.math.Vec3.new(k * v.controls.pitch * mass, k * v.controls.yaw * mass, k * v.controls.roll * mass),
+    )
+}
+
+pub fn post_forces(
+    vehicle: engine.vehicle.Vehicle,
+    mut dyna: engine.dyna.Dyna,
+    step: ForceStep,
+    geometry: engine.vehicle.ForceGeometry,
+) {
+    if vehicle.post_force_effect_active == 0 {
+        return
+    }
+    let velocity = body_state(dyna, step).vel
+    let boost = clamp01(vehicle.post_force_effect_boost) * PEDAL_THRESHOLD
+    let scale = geometry.mass * vehicle.post_force_speed_scale + boost
+    body_add_force(mut dyna, step, engine.math.Vec3.new(scale * velocity.x, scale * velocity.y, scale * velocity.z))
+}

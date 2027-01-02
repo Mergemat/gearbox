@@ -1,0 +1,10 @@
+namespace packs
+
+@derive(Eq, Show)
+pub struct Error {
+    pub msg: str,
+}
+
+pub fn err(msg: str) -> Error {
+    Error { msg: msg.clone() }
+}

@@ -1,0 +1,53 @@
+namespace engine.race
+
+@derive(Copy, Eq, Show)
+pub struct GateRecord {
+    pub id: u32 = 0,
+    pub effect: u8 = 0,
+    pub dir: engine.math.Vec3 = engine.math.VEC3_ZERO,
+}
+
+@derive(Copy, Eq, Show)
+pub struct RaceRules {
+    pub flags: u32 = 0,
+    pub mode_bits: u8 = 0,
+    pub start: u32 = 0,
+    pub checkpoints: u32 = 0,
+}
+
+@derive(Copy, Eq, Show)
+pub struct RaceRun {
+    pub id: u32 = 0,
+    pub finish: u32 = 0,
+    pub start: u32 = 0,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Player {
+    pub previous_input: InputState,
+    pub current_input: InputState,
+    pub handled_events: [u32; 8] = [0, 0, 0, 0, 0, 0, 0, 0],
+    pub keyed: u32 = 0,
+    pub ghost_active: u32 = 0,
+    pub tag: u8 = 0,
+    pub landmark: u32 = 0,
+    pub race_start: u32 = 0,
+    pub spawned_at: u32 = 0,
+    pub window_end: u32 = 0,
+    pub replay_seed: u32 = 0,
+    pub entity: u32 = 0,
+    pub seat_entity: u32 = 0,
+    pub override_entity: u32 = 0,
+    pub seats: [u32; 6] = [0, 0, 0, 0, 0, 0],
+    pub start_order: u8 = 0,
+    pub race_run: u32 = 0,
+    pub lap_run: u32 = 0,
+    pub ghost_start: u32 = 0,
+}
+
+@derive(Copy, Eq, Show)
+pub struct PlayerController {
+    pub seat: u8 = 0,
+    pub trigger: u32 = 0,
+    pub start_adjustments: u8 = 0,
+}

@@ -1,0 +1,496 @@
+namespace packs.nodes
+
+@derive(Copy, Eq, Show)
+pub struct NodeSpan {
+    pub index: u32,
+    pub class_id: u32,
+    pub start: u64,
+    pub end: Option<u64>,
+}
+
+pub struct Layout {
+    pub head: packs.unpack.GbxHead,
+    pub nodes: Vec<NodeSpan>,
+    pub by_start: Map<u64, u64>,
+}
+
+// Without a chunk header, only a known model archive can establish an out-of-order node.
+pub fn is_model_header(class: u32, version: u32) -> bool {
+    (class == 0x09144000 && version == 13)
+        || (class == 0x09145000 && version >= 9 && version <= 11)
+        || (class == 0x09159000 && version <= 3)
+        || (class == 0x09179000 && version <= 2)
+}
+
+fn word_at(buf: [u8], p: u64) -> Option<u32> {
+    if p > buf.len() || buf.len() - p < 4 {
+        return .None
+    }
+    let v = buf[p].to_u32()
+        | (buf[p + 1].to_u32() << 8)
+        | (buf[p + 2].to_u32() << 16)
+        | (buf[p + 3].to_u32() << 24)
+    .Some(v)
+}
+
+fn matches_u32_le(buf: [u8], p: u64, val: u32) -> bool {
+    match word_at(buf, p) {
+        .Some(v) => v == val,
+        .None => false,
+    }
+}
+
+// Packed vertex attributes can contain the bytes of a VisualIndexed chunk.
+// Only accept the direct index buffer recorded inside this visual by layout().
+pub fn visual_indices(buf: [u8], nodes: [NodeSpan], start: u64) -> [u8] from { buf } fails { packs.Error } {
+    let lo: u64 = 0
+    let hi: u64 = nodes.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if nodes[mid].start < start {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo >= nodes.len() || nodes[lo].start != start {
+        fail packs.err("visual without end")
+    }
+    let .Some(end) = nodes[lo].end else {
+        fail packs.err("visual without end")
+    }
+    let found: Option<u64> = .None
+    let j = lo + 1
+    while j < nodes.len() && nodes[j].start < end {
+        if nodes[j].class_id == 0x09057000 && nodes[j].index == std.u32.MAX {
+            found = .Some(j)
+            break
+        }
+        j = j + 1
+    }
+    let .Some(buf_idx) = found else {
+        fail packs.err("visual without direct index buffer")
+    }
+    let buffer = nodes[buf_idx]
+    if buffer.start < 8 || buffer.start - 8 < start {
+        fail packs.err("invalid index buffer start")
+    }
+    let header = buffer.start - 8
+    let .Some(stop) = buffer.end else {
+        fail packs.err("invalid index buffer end")
+    }
+    if stop > end {
+        fail packs.err("invalid index buffer end")
+    }
+    if header > stop || stop > buf.len() {
+        fail packs.err("index buffer bounds")
+    }
+    let chunk = buf[header..stop]
+    if !matches_u32_le(chunk, 0, 0x0906a001u32) {
+        fail packs.err("invalid index buffer header")
+    }
+    chunk[4..chunk.len()]
+}
+
+const SPRITE_PARAMS_U32: u32 = 0x0901_0008
+
+// A shared reference can introduce an inline child. Only skip unshared
+// attributes that end exactly at the stream's closing marker.
+fn vertex_stream_end(data: [u8]) -> Option<u64> {
+    let r = gbx.reader.Reader.new(data)
+    let .Ok(count) = try packs.vertex.header(mut r) else {
+        return .None
+    }
+    let .Ok(shared) = try r.u32() else {
+        return .None
+    }
+    if shared != std.u32.MAX {
+        return .None
+    }
+    let .Ok(decls) = try packs.vertex.declarations(mut r, count) else {
+        return .None
+    }
+    for i in 0..decls.len() {
+        let (_, _, bytes) = decls[i]
+        let .Ok(_) = try r.skip(bytes) else {
+            return .None
+        }
+    }
+    let pos = r.pos()
+    if matches_u32_le(data, pos, gbx.reader.FACADE) {
+        .Some(pos)
+    } else {
+        .None
+    }
+}
+
+pub fn layout(buf: [u8]) -> Layout fails { packs.Error } {
+    let head = match packs.unpack.parse_head(buf) {
+        .Some(.Ok(h)) => h,
+        .Some(.Err(e)) => fail e,
+        .None => fail packs.err("truncated GBX header"),
+    }
+    if head.body_compressed {
+        fail packs.err("LZO-compressed body")
+    }
+    let nodes = scan(buf, head)?
+    let by_start = Map.new<u64, u64>()
+    for i in 0..nodes.len() {
+        by_start.insert(nodes[i].start, i)
+    }
+    Layout { head, nodes, by_start }
+}
+
+struct InlineNode {
+    index: u32,
+    class_id: u32,
+    chunked: bool,
+    model: bool,
+}
+
+fn inline_node(buf: [u8], head: packs.unpack.GbxHead, p: u64) -> Option<InlineNode> {
+    let .Some(index) = word_at(buf, p) else { return .None }
+    if index == 0 || index >= head.num_nodes {
+        return .None
+    }
+    let .Some(class_id) = word_at(buf, p + 4) else { return .None }
+    if (class_id & 0xfff) != 0
+        || (class_id & 0x00ff_f000) == 0
+        || head.refs.contains(index)
+        || !packs.unpack.is_node_class(class_id)
+    {
+        return .None
+    }
+    let start = word_at(buf, p + 8)
+    let chunked = match start {
+        .Some(chunk) => packs.unpack.is_class(chunk & 0xffff_f000),
+        .None => false,
+    }
+    let model = match start {
+        .Some(version) => is_model_header(class_id, version),
+        .None => false,
+    }
+    .Some(InlineNode { index, class_id, chunked, model })
+}
+
+fn is_out_of_order(n: InlineNode, seen: Set<u32>) -> bool {
+    (n.chunked || n.model) && !seen.contains(n.index)
+}
+
+fn is_overlapped(buf: [u8], head: packs.unpack.GbxHead, seen: Set<u32>, next: u32, p: u64) -> bool {
+    for q in (p + 1)..(p + 4) {
+        if inline_node(buf, head, q) is .Some(n) {
+            if n.index == next || is_out_of_order(n, seen) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn scan(buf: [u8], head: packs.unpack.GbxHead) -> Vec<NodeSpan> fails { packs.Error } {
+    let nodes: Vec<NodeSpan> = []
+    let seen = Set.new<u32>()
+    let next: u32 = 1
+    while head.refs.contains(next) {
+        next = next + 1
+    }
+    let main_chunked = match word_at(buf, head.body_start) {
+        .Some(w) => packs.unpack.is_class(w & 0xffff_f000),
+        .None => false,
+    }
+    let stack: Vec<u64> = []
+    nodes.push(NodeSpan {
+        index: 0,
+        class_id: head.class_id,
+        start: head.body_start,
+        end: .None,
+    })
+    if main_chunked {
+        stack.push(0)
+    }
+    let p = head.body_start
+    while p + 4 <= buf.len() {
+        if stack.len() > 0 {
+            let top = stack[stack.len() - 1]
+            if nodes[top].start == p && nodes[top].class_id == packs.vertex.CLASS {
+                if vertex_stream_end(buf[p..buf.len()]) is .Some(size) {
+                    p = p + size
+                }
+            }
+        }
+        // Crystal editor cache: [4, 0x30, 0, 9, 'P', 'I', 'K', 'S'] = (0x09003004, 0x534B4950)
+        if matches_u32_le(buf, p, 0x09003004u32) && matches_u32_le(buf, p + 4, gbx.reader.SKIP) {
+            let end_opt: Option<u64> = match word_at(buf, p + 8) {
+                .Some(n_u32) => {
+                    let res: Option<u64> = try std.u64.checked_add(p + 12, n_u32.to_u64())
+                    match res {
+                        .Some(e) => if e <= buf.len() { .Some(e) } else { .None },
+                        .None => .None,
+                    }
+                },
+                .None => .None,
+            }
+            let .Some(end_pos) = end_opt else {
+                fail packs.err("truncated crystal editor cache at $p")
+            }
+            p = end_pos
+            continue
+        }
+        if matches_u32_le(buf, p, gbx.reader.FACADE) && stack.len() > 0 {
+            let .Ok(i) = try stack.pop() else { break }
+            nodes[i].end = .Some(p + 4)
+            p = p + 4
+            continue
+        }
+        // Direct index buffer: [1, 0xa0, 6, 9, 1, 0, 0, 0] = (0x0906a001, 1)
+        if matches_u32_le(buf, p, 0x0906a001u32) && matches_u32_le(buf, p + 4, 1u32) {
+            let chunk = word_at(buf, p + 8)
+            let ok = match chunk {
+                .Some(c) => c == 0x0905_7000 || c == 0x0905_7001,
+                .None => false,
+            }
+            if !ok {
+                fail packs.err("invalid direct index buffer at $p")
+            }
+            nodes.push(NodeSpan {
+                index: std.u32.MAX,
+                class_id: 0x09057000,
+                start: p + 8,
+                end: .None,
+            })
+            stack.push(nodes.len() - 1)
+            p = p + 8
+            continue
+        }
+        // Packed crystal indices can mimic a sprite parameters chunk and its child header.
+        let not_in_crystal = if stack.len() == 0 {
+            true
+        } else {
+            nodes[stack[stack.len() - 1]].class_id != 0x09003000
+        }
+        if matches_u32_le(buf, p, SPRITE_PARAMS_U32) && not_in_crystal {
+            if word_at(buf, p + 4) is .Some(chunk) {
+                if packs.unpack.is_class(chunk & 0xffff_f000) {
+                    nodes.push(NodeSpan {
+                        index: std.u32.MAX,
+                        class_id: chunk & 0xffff_f000,
+                        start: p + 4,
+                        end: .None,
+                    })
+                    stack.push(nodes.len() - 1)
+                    p = p + 4
+                    continue
+                }
+            }
+        }
+        if inline_node(buf, head, p) is .Some(node) {
+            if node.index == next || (is_out_of_order(node, seen) && !is_overlapped(buf, head, seen, next, p)) {
+                nodes.push(NodeSpan {
+                    index: node.index,
+                    class_id: node.class_id,
+                    start: p + 8,
+                    end: .None,
+                })
+                if node.chunked {
+                    stack.push(nodes.len() - 1)
+                }
+                let _ = seen.insert(node.index)
+                while head.refs.contains(next) || seen.contains(next) {
+                    next = next + 1
+                }
+                p = p + 8
+                continue
+            }
+        }
+        p = p + 1
+    }
+    nodes
+}
+
+// =========================================================================
+// Unit tests (ported from nodes.rs)
+// =========================================================================
+
+fn test_push_words(mut buf: Vec<u8>, words: [u32]) {
+    for i in 0..words.len() {
+        let w = words[i]
+        buf.push((w & 0xFF).to_u8())
+        buf.push(((w >> 8) & 0xFF).to_u8())
+        buf.push(((w >> 16) & 0xFF).to_u8())
+        buf.push(((w >> 24) & 0xFF).to_u8())
+    }
+}
+
+fn test_gbx_prefix() -> Vec<u8> {
+    // b"GBX\x06\0BUUR"
+    [0x47u8, 0x42, 0x58, 0x06, 0x00, 0x42, 0x55, 0x55, 0x52]
+}
+
+test "sprite_like_indices_do_not_consume_the_crystal_end" {
+    let f = gbx.reader.FACADE
+    let buf = test_gbx_prefix()
+    test_push_words(mut buf, [0x09010000u32, 0, 2, 0])
+    test_push_words(mut buf, [
+        0x09010008u32, 0x03020000, f, 1, 0x09003000, 0x09003005, 0x09010008, 0x03020000, f, f,
+    ])
+    let lay = layout(buf.view_of())?
+    assert lay.nodes.len() == 3
+    assert lay.nodes[0].index == 0
+    assert lay.nodes[1].index == std.u32.MAX
+    assert lay.nodes[2].index == 1
+    assert lay.nodes[0].end == .Some(buf.len())
+    assert lay.nodes[1].end == .Some(buf.len() - 28)
+    assert lay.nodes[2].end == .Some(buf.len() - 4)
+}
+
+test "inline_parent_can_have_a_higher_index_than_its_children" {
+    let f = gbx.reader.FACADE
+    let buf = test_gbx_prefix()
+    test_push_words(mut buf, [0x090bb000u32, 0, 4, 1, 0, 0, 4, 0, 2, 0])
+    test_push_words(mut buf, [
+        0x090bb000u32, 3, 0x0901d000, 0x0901d003, 1, 0x0400b000, 0x0400100a, f, f, 2, 0x0901d000,
+        3, 0x0901d000, f,
+    ])
+    let lay = layout(buf.view_of())?
+    assert lay.nodes.len() == 3
+    assert lay.nodes[0].index == 0
+    assert lay.nodes[1].index == 3
+    assert lay.nodes[2].index == 1
+    assert lay.nodes[0].end == .Some(buf.len())
+    assert lay.nodes[1].end == .Some(buf.len() - 20)
+    assert lay.nodes[2].end == .Some(buf.len() - 24)
+}
+
+test "misaligned_bytes_do_not_replace_the_next_node" {
+    let f = gbx.reader.FACADE
+    let flags: [bool; 2] = [false, true]
+    for fi in 0..2u64 {
+        let out_of_order = flags[fi]
+        let buf = test_gbx_prefix()
+        let count: u32 = if out_of_order { 260 } else { 257 }
+        test_push_words(mut buf, [0x03051000u32, 0, count, 256 - 2])
+        test_push_words(mut buf, [0u32, 0])
+        for index in 2u32..256u32 {
+            test_push_words(mut buf, [4u32, 0, index, 0])
+        }
+        test_push_words(mut buf, [0x0304e000u32])
+        buf.push(0u8)
+        test_push_words(mut buf, [1u32, 0x03122000, 0x03122002, f])
+        if out_of_order {
+            test_push_words(mut buf, [
+                259u32, 0x0901d000, 0x0901d003, 257, 0x0400b000, 0x0400100a, f, f,
+            ])
+            test_push_words(mut buf, [258u32, 0x0901d000, 0x0901d003, f])
+        }
+        test_push_words(mut buf, [256u32, 0x03036000, 0x03036000, f, f])
+        let lay = layout(buf.view_of())?
+        let expected: Vec<(u32, u32)> = [(0u32, 0x03051000u32), (1u32, 0x03122000u32)]
+        if out_of_order {
+            expected.push((259u32, 0x0901d000u32))
+            expected.push((257u32, 0x0400b000u32))
+            expected.push((258u32, 0x0901d000u32))
+        }
+        expected.push((256u32, 0x03036000u32))
+        assert lay.nodes.len() == expected.len()
+        for i in 0..lay.nodes.len() {
+            assert lay.nodes[i].index == expected[i].0
+            assert lay.nodes[i].class_id == expected[i].1
+            assert lay.nodes[i].end.is_some()
+        }
+        assert lay.nodes[0].end == .Some(buf.len())
+    }
+}
+
+test "versioned_model_can_precede_its_lower_index_child" {
+    let f = gbx.reader.FACADE
+    let buf = test_gbx_prefix()
+    test_push_words(mut buf, [
+        0x090bb000u32, 0, 3, 0, 0x090bb000, 2, 0x09159000, 3, 1, 0x090bb000, 0x090bb000, f, f,
+    ])
+    let lay = layout(buf.view_of())?
+    assert lay.nodes.len() == 3
+    assert lay.nodes[0].index == 0
+    assert lay.nodes[1].index == 2
+    assert lay.nodes[2].index == 1
+}
+
+test "unrelated_data_does_not_replace_a_later_node" {
+    let f = gbx.reader.FACADE
+    let words_to_try: [u32; 3] = [0u32, 1, 0x00302060]
+    for wi in 0..3u64 {
+        let word = words_to_try[wi]
+        let buf = test_gbx_prefix()
+        test_push_words(mut buf, [
+            0x090bb000u32, 0, 3, 0,
+            0x090bb000, 2, 0x0a040000, word,
+            1, 0x0901e000, 0x09006001, f, 2, 0x09079000, 0x09079001, f, f,
+        ])
+        let lay = layout(buf.view_of())?
+        assert lay.nodes.len() == 3
+        assert lay.nodes[0].index == 0 && lay.nodes[0].class_id == 0x090bb000
+        assert lay.nodes[1].index == 1 && lay.nodes[1].class_id == 0x0901e000
+        assert lay.nodes[2].index == 2 && lay.nodes[2].class_id == 0x09079000
+        assert lay.nodes[0].end == .Some(buf.len())
+    }
+}
+
+test "packed_attributes_do_not_introduce_nodes_or_end_the_stream" {
+    let f = gbx.reader.FACADE
+    let buf = test_gbx_prefix()
+    test_push_words(mut buf, [0x0901e000u32, 0, 4, 0, 0x0900600f, 1, 0x09056000])
+    test_push_words(mut buf, [0x09056000u32, 1, 4, 1, std.u32.MAX, 1, 0x10a01c12, 0x80, 0x240000, 1])
+    test_push_words(mut buf, [3u32, 0x08010000, 0x08010008, f])
+    test_push_words(mut buf, [f, 2, 0x090fd000, 0x090fd000, f, f])
+    let lay = layout(buf.view_of())?
+    assert lay.nodes.len() == 3
+    assert lay.nodes[0].index == 0
+    assert lay.nodes[1].index == 1
+    assert lay.nodes[2].index == 2
+    assert lay.nodes[1].end == .Some(buf.len() - 20)
+    assert lay.nodes[0].end == .Some(buf.len())
+}
+
+test "shared_vertex_stream_keeps_its_inline_child" {
+    let f = gbx.reader.FACADE
+    let buf = test_gbx_prefix()
+    test_push_words(mut buf, [0x09056000u32, 0, 2, 0, 0x09056000, 2, 1, 1])
+    test_push_words(mut buf, [1u32, 0x09056000, 0x09056000, 2, 1, 1, std.u32.MAX, 1, 0x400, 0, 1])
+    test_push_words(mut buf, [0u32, 0, 0, f, f])
+    let lay = layout(buf.view_of())?
+    assert lay.nodes.len() == 2
+    assert lay.nodes[1].end == .Some(buf.len() - 4)
+    assert lay.nodes[0].end == .Some(buf.len())
+}
+
+test "visual_index_buffer_ignores_a_chunk_id_in_vertex_data" {
+    let f = gbx.reader.FACADE
+    let buf = test_gbx_prefix()
+    test_push_words(mut buf, [
+        0x0901e000u32, 0, 2, 0,
+        0x0900600f, 1, 0x09056000, 0x09056000,
+        0x0906a001, 154824706, f,
+        0x0906a001, 1, 0x09057001, 0, 0, f, f,
+    ])
+    let lay = layout(buf.view_of())?
+    let nodes = lay.nodes
+    let start = nodes[0].start
+    assert nodes.len() == 3
+    let got = visual_indices(buf.view_of(), nodes.view_of(), start)?.to_vec()
+    let want = buf.view_of()[buf.len() - 24..buf.len() - 4].to_vec()
+    assert got == want
+    let r1: Result<Vec<u8>, packs.Error> = try {
+        visual_indices(buf.view_of(), nodes.view_of(), nodes[1].start)?.to_vec()
+    }
+    assert r1.is_err()
+    nodes[2].end = .Some(buf.len() + 1)
+    let r2: Result<Vec<u8>, packs.Error> = try {
+        visual_indices(buf.view_of(), nodes.view_of(), start)?.to_vec()
+    }
+    assert r2.is_err()
+    nodes[2].end = .None
+    let r3: Result<Vec<u8>, packs.Error> = try {
+        visual_indices(buf.view_of(), nodes.view_of(), start)?.to_vec()
+    }
+    assert r3.is_err()
+}

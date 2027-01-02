@@ -1,0 +1,13 @@
+namespace engine.arena
+
+@derive(Copy, Eq, Show)
+pub struct Scene {
+    pub updates_collision: bool = false,
+    pub time: u32 = 0,
+    pub callbacks_len: u32 = 0,
+    pub pending_events: u32 = 0,
+}
+
+pub fn Scene.default() -> Scene {
+    Scene {}
+}

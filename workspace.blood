@@ -1,0 +1,13 @@
+Workspace {
+    members: [
+        "packages/gbx"
+        "packages/engine"
+        "packages/packs"
+        "packages/world"
+        "packages/run"
+        "packages/trace"
+        "packages/search"
+        "packages/ffi"
+        "apps/cli"
+    ]
+}

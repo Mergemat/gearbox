@@ -1,0 +1,374 @@
+namespace gbx.reader
+
+pub const FACADE: u32 = 0xFACADE01
+pub const SKIP: u32 = 0x534B4950
+
+const MAX_LEN: u64 = 0x10000000
+
+@inline
+@overflow(wrap)
+pub fn u16_le_at(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1].to_u16() << 8)
+}
+
+@inline
+@overflow(wrap)
+pub fn i16_le_at(b: [u8], off: u64) -> i16 {
+    u16_le_at(b, off).to_i16()
+}
+
+@inline
+@overflow(wrap)
+pub fn u32_le_at(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1].to_u32() << 8)
+        | (b[off + 2].to_u32() << 16)
+        | (b[off + 3].to_u32() << 24)
+}
+
+@inline
+@overflow(wrap)
+pub fn i32_le_at(b: [u8], off: u64) -> i32 {
+    u32_le_at(b, off).to_i32()
+}
+
+@inline
+@overflow(wrap)
+pub fn f32_le_at(b: [u8], off: u64) -> f32 {
+    std.f32.from_bits(u32_le_at(b, off))
+}
+
+@derive(Copy, Eq, Show)
+pub enum NodeRef {
+    Null,
+    Shared(i32),
+    New(u32),
+}
+
+pub struct Reader {
+    priv buf: Vec<u8>,
+    priv pos: u64,
+    priv end: u64,
+    priv id_version: Option<u32>,
+    priv ids: Vec<str>,
+    priv nodes: Set<i32>,
+    priv encapsulated: bool,
+}
+
+pub fn Reader.new(buf: [u8]) -> Reader {
+    let owned = buf.to_vec()
+    let end = owned.len()
+    Reader {
+        buf: move owned,
+        pos: 0,
+        end,
+        id_version: .None,
+        ids: [],
+        nodes: Set.new<i32>(),
+        encapsulated: false,
+    }
+}
+
+pub fn Reader.from_vec(move buf: Vec<u8>) -> Reader {
+    let end = buf.len()
+    Reader {
+        buf: move buf,
+        pos: 0,
+        end,
+        id_version: .None,
+        ids: [],
+        nodes: Set.new<i32>(),
+        encapsulated: false,
+    }
+}
+
+pub fn Reader.buf_len(r: Reader) -> u64 {
+    r.end
+}
+
+@inline
+pub fn Reader.pos(r: Reader) -> u64 {
+    r.pos
+}
+
+@inline
+pub fn Reader.remaining(r: Reader) -> u64 {
+    r.end - r.pos
+}
+
+@inline
+pub fn Reader.bytes(mut r: Reader, n: u64) -> [u8] from { r } fails { gbx.Error } {
+    if n > r.remaining() {
+        fail gbx.err("read of $n bytes at offset ${r.pos} overruns buffer of ${r.end} bytes")
+    }
+    let start = r.pos
+    r.pos = start + n
+    r.buf.view_of()[start..r.pos]
+}
+
+pub fn Reader.bytes_vec(mut r: Reader, n: u64) -> Vec<u8> fails { gbx.Error } {
+    r.bytes(n)?.to_vec()
+}
+
+@inline
+pub fn Reader.skip(mut r: Reader, n: u64) fails { gbx.Error } {
+    if n > r.remaining() {
+        fail gbx.err("read of $n bytes at offset ${r.pos} overruns buffer of ${r.end} bytes")
+    }
+    r.pos = r.pos + n
+}
+
+@inline
+pub fn Reader.u8(mut r: Reader) -> u8 fails { gbx.Error } {
+    if r.pos >= r.end {
+        fail gbx.err("read of 1 bytes at offset ${r.pos} overruns buffer of ${r.end} bytes")
+    }
+    let v = r.buf[r.pos]
+    r.pos = r.pos + 1
+    v
+}
+
+@inline
+pub fn Reader.u16(mut r: Reader) -> u16 fails { gbx.Error } {
+    if r.end - r.pos < 2 {
+        fail gbx.err("read of 2 bytes at offset ${r.pos} overruns buffer of ${r.end} bytes")
+    }
+    let i = r.pos
+    r.pos = i + 2
+    r.buf[i].to_u16() | (r.buf[i + 1].to_u16() << 8)
+}
+
+@inline
+pub fn Reader.i16(mut r: Reader) -> i16 fails { gbx.Error } {
+    r.u16()?.to_i16()
+}
+
+@inline
+pub fn Reader.u32(mut r: Reader) -> u32 fails { gbx.Error } {
+    if r.end - r.pos < 4 {
+        fail gbx.err("read of 4 bytes at offset ${r.pos} overruns buffer of ${r.end} bytes")
+    }
+    let i = r.pos
+    r.pos = i + 4
+    r.buf[i].to_u32()
+        | (r.buf[i + 1].to_u32() << 8)
+        | (r.buf[i + 2].to_u32() << 16)
+        | (r.buf[i + 3].to_u32() << 24)
+}
+
+@inline
+pub fn Reader.i32(mut r: Reader) -> i32 fails { gbx.Error } {
+    r.u32()?.to_i32()
+}
+
+@inline
+pub fn Reader.f32(mut r: Reader) -> f32 fails { gbx.Error } {
+    std.f32.from_bits(r.u32()?)
+}
+
+pub fn Reader.vec3(mut r: Reader) -> [f32; 3] fails { gbx.Error } {
+    let x = r.f32()?
+    let y = r.f32()?
+    let z = r.f32()?
+    [x, y, z]
+}
+
+pub fn Reader.bool32(mut r: Reader) -> bool fails { gbx.Error } {
+    let v = r.u32()?
+    match v {
+        0 => false,
+        1 => true,
+        _ => fail gbx.err("invalid boolean $v at offset ${r.pos - 4}"),
+    }
+}
+
+pub fn Reader.bool8(mut r: Reader) -> bool fails { gbx.Error } {
+    let v = r.u8()?
+    match v {
+        0 => false,
+        1 => true,
+        _ => fail gbx.err("invalid byte boolean $v at offset ${r.pos - 1}"),
+    }
+}
+
+pub fn Reader.opt_i32(mut r: Reader) -> Option<i32> fails { gbx.Error } {
+    let v = r.i32()?
+    if v != -1 { .Some(v) } else { .None }
+}
+
+pub fn Reader.len(mut r: Reader) -> u64 fails { gbx.Error } {
+    let n = r.i32()?
+    if n < 0 || n.to_u64() >= MAX_LEN {
+        fail gbx.err("invalid length $n at offset ${r.pos - 4}")
+    }
+    n.to_u64()
+}
+
+pub fn Reader.count(mut r: Reader, min_bytes: u64) -> u64 fails { gbx.Error } {
+    let count = r.len()?
+    if count > r.remaining() / min_bytes {
+        fail gbx.err("$count entries of at least $min_bytes bytes exceed the ${r.remaining()} bytes remaining at offset ${r.pos}")
+    }
+    count
+}
+
+pub fn Reader.data(mut r: Reader) -> [u8] from { r } fails { gbx.Error } {
+    let n = r.len()?
+    r.bytes(n)?
+}
+
+pub fn Reader.data_vec(mut r: Reader) -> Vec<u8> fails { gbx.Error } {
+    r.data()?.to_vec()
+}
+
+pub fn Reader.string(mut r: Reader) -> str fails { gbx.Error } {
+    let raw = r.data_vec()?
+    std.bytes.Bytes.from_vec(move raw).into_str_lossy()
+}
+
+@inline
+pub fn Reader.skip_string(mut r: Reader) fails { gbx.Error } {
+    let n = r.len()?
+    r.skip(n)?
+}
+
+pub fn Reader.encapsulated(mut r: Reader) -> Reader fails { gbx.Error } {
+    if r.u32()? != 0 {
+        fail gbx.err("unsupported encapsulation version")
+    }
+    let data = r.data_vec()?
+    let inner = Reader.from_vec(move data)
+    inner.encapsulated = true
+    inner
+}
+
+pub fn Reader.id(mut r: Reader) -> Option<str> fails { gbx.Error } {
+    if r.id_version is .None {
+        let v = r.u32()?
+        if v < 3 {
+            fail gbx.err("unsupported id version $v")
+        }
+        r.id_version = .Some(v)
+    }
+    let index = r.u32()?
+    if index == std.u32.MAX {
+        return .None
+    }
+    let flags = index & 0xC0000000
+    if flags != 0x40000000 && flags != 0x80000000 {
+        return .Some("$index")
+    }
+    let slot = (index & 0x3FFFFFFF).to_u64()
+    if slot == 0 {
+        let s = r.string()?
+        r.ids.push(s.clone())
+        return .Some(s)
+    }
+    if slot - 1 >= r.ids.len() {
+        fail gbx.err("id lookback index $slot out of range (${r.ids.len()} known)")
+    }
+    .Some(r.ids[slot - 1].clone())
+}
+
+pub fn Reader.ident(mut r: Reader) -> [Option<str>; 3] fails { gbx.Error } {
+    let a = r.id()?
+    let b = r.id()?
+    let c = r.id()?
+    [a, b, c]
+}
+
+pub fn Reader.pack_desc(mut r: Reader) -> str fails { gbx.Error } {
+    let version = r.u8()?
+    if version >= 3 {
+        r.skip(32)?
+    }
+    let path = r.string()?
+    if (!path.is_empty() && version >= 1) || version >= 3 {
+        r.skip_string()?
+    }
+    path
+}
+
+@inline
+pub fn Reader.peek_u32(r: Reader) -> Option<u32> {
+    if r.pos + 4 > r.end {
+        return .None
+    }
+    let i = r.pos
+    let v = r.buf[i].to_u32()
+        | (r.buf[i + 1].to_u32() << 8)
+        | (r.buf[i + 2].to_u32() << 16)
+        | (r.buf[i + 3].to_u32() << 24)
+    .Some(v)
+}
+
+pub fn Reader.node_ref(mut r: Reader) -> NodeRef fails { gbx.Error } {
+    let index = r.i32()?
+    if index == -1 {
+        return .Null
+    }
+    if r.encapsulated {
+        return .New(index.to_u32())
+    }
+    if !r.nodes.insert(index) {
+        return .Shared(index)
+    }
+    .New(r.u32()?)
+}
+
+pub fn Reader.with_subrange<T, E>(
+    mut r: Reader,
+    n: u64,
+    f: |mut Reader| -> T fails E,
+) -> T fails { gbx.Error, E } {
+    if n > r.remaining() {
+        fail gbx.err("subrange of $n bytes at offset ${r.pos} overruns buffer of ${r.end} bytes")
+    }
+    let sub_end = r.pos + n
+    let saved_end = r.end
+    r.end = sub_end
+    errdefer { r.end = saved_end }
+    let res = f(mut r)?
+    r.end = saved_end
+    r.pos = sub_end
+    res
+}
+
+pub fn Reader.chunks(
+    mut r: Reader,
+    class_name: str,
+    handle: |mut Reader, u32, bool| -> bool fails E,
+) fails { gbx.Error, E } {
+    let cur = std.mem.replace(mut r, Reader.from_vec([]))
+    defer { r = move cur }
+    while true {
+        let id = cur.u32()?
+        if id == FACADE {
+            return
+        }
+        let is_skip = match cur.peek_u32() {
+            .Some(v) => v == SKIP,
+            .None => false,
+        }
+        if is_skip {
+            cur.skip(4)?
+            let size = cur.len()?
+            if size > cur.remaining() {
+                fail gbx.err("$class_name chunk $id overruns buffer")
+            }
+            let chunk_end = cur.pos + size
+            let saved_end = cur.end
+            cur.end = chunk_end
+            errdefer { cur.end = saved_end }
+            let _ = handle(mut cur, id, true)?
+            cur.end = saved_end
+            cur.pos = chunk_end
+        } else {
+            let start = cur.pos
+            let handled = handle(mut cur, id, false)?
+            if !handled {
+                fail gbx.err("unknown non-skippable $class_name chunk $id at offset ${start - 4}")
+            }
+        }
+    }
+}

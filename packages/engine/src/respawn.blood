@@ -1,0 +1,129 @@
+namespace engine.respawn
+
+pub const DELAY_MS: u32 = 1000
+
+@derive(Eq, Show)
+pub struct Checkpoint {
+    pub waypoint: u32 = 0,
+    pub taken_at: u32 = 0,
+    pub state: engine.vehicle.Vehicle = engine.vehicle.Vehicle {},
+}
+
+@derive(Eq, Show)
+pub struct Respawns {
+    pub passed: Option<u32> = .None,
+    pub respawn_point: Option<u32> = .None,
+    pub saved: Vec<Checkpoint> = [],
+    pub respawn_at: Option<u32> = .None,
+    pub count: u32 = 0,
+}
+
+pub fn Respawns.pending(r: Respawns, now: u32) -> Option<u32> {
+    match r.respawn_at {
+        .Some(at) => if now < at && at < now + DELAY_MS { .Some(at) } else { .None },
+        .None => .None,
+    }
+}
+
+pub fn Respawns.schedule(mut r: Respawns, at: u32) {
+    let prev = r.respawn_at
+    r.respawn_at = .Some(at)
+    if prev != .Some(at) {
+        r.count = r.count + 1
+    }
+}
+
+pub fn restore_vehicle(mut vehicle: engine.vehicle.Vehicle, saved: engine.vehicle.Vehicle) {
+    vehicle.copy_state(saved)
+    vehicle.model_key = saved.model_key
+    vehicle.control_entity = saved.control_entity
+    vehicle.visual_race_start = saved.visual_race_start
+    vehicle.visual_drift_direction = saved.visual_drift_direction
+    vehicle.visual_angular_freeze = saved.visual_angular_freeze
+    vehicle.visual_contact_flags = saved.visual_contact_flags
+}
+
+@overflow(wrap)
+pub fn shift_ms(mut time: u32, delta: i32) {
+    if (time - 1u32) > (std.u32.MAX - 2u32) {
+        return
+    }
+    if delta < 0 {
+        let abs_d = (0i64 - delta.to_i64()).to_u32()
+        time = if time < abs_d { 0u32 } else { time + delta.to_u32() }
+    } else {
+        time = time + delta.to_u32()
+    }
+}
+
+@overflow(wrap)
+pub fn shift_ns(mut time: u64, delta: i32) {
+    if time != std.i64.MIN.to_u64() {
+        time = time + (delta.to_i64() * 1000000i64).to_u64()
+    }
+}
+
+pub fn shift_timers(mut v: engine.vehicle.Vehicle, delta: i32) {
+    for i in 0..4u64 {
+        let w = v.wheels[i]
+        shift_ns(mut w.last_impact_time_ns, delta)
+        shift_ms(mut w.effect_start, delta)
+        shift_ms(mut w.sample_time, delta)
+        v.wheels[i] = w
+    }
+    shift_ms(mut v.spin_up_begin, delta)
+    shift_ms(mut v.reactor_begin, delta)
+    shift_ms(mut v.reactor_turbo_begin, delta)
+    shift_ms(mut v.turbo_last_contact, delta)
+    shift_ms(mut v.turbo_end, delta)
+    shift_ms(mut v.turbo_begin, delta)
+    shift_ms(mut v.slow_start_begin, delta)
+    shift_ms(mut v.slow_start_end, delta)
+    shift_ms(mut v.roll_stabilization_start, delta)
+    shift_ms(mut v.angular_control_hold_time, delta)
+    shift_ms(mut v.last_body_contact, delta)
+    shift_ms(mut v.last_slip_armed, delta)
+    shift_ms(mut v.pivot_retire_begin, delta)
+    shift_ms(mut v.pivot_arm_begin, delta)
+    shift_ms(mut v.special_grip_blend_begin, delta)
+    shift_ms(mut v.thrust_boost_until, delta)
+    shift_ms(mut v.drift_thrust_begin, delta)
+    shift_ms(mut v.drift_release_begin, delta)
+    shift_ms(mut v.boost_last_contact, delta)
+    shift_ms(mut v.boost_begin, delta)
+    shift_ms(mut v.ground_pull_begin, delta)
+    shift_ms(mut v.ground_roll_begin, delta)
+    shift_ms(mut v.water_reentry_until, delta)
+    shift_ms(mut v.water_exit_until, delta)
+    shift_ns(mut v.impact_thrust_until, delta)
+    shift_ns(mut v.contact_impact_thrust_until, delta)
+    shift_ns(mut v.adhesion_contact_time, delta)
+}
+
+test "switching_to_standing_during_the_delay_counts_once" {
+    let respawns = Respawns {}
+    let release = 5000u32 + DELAY_MS
+    respawns.schedule(release)
+    let times: [u32; 2] = [5160, release - 10]
+    for i in 0..2u64 {
+        let now = times[i]
+        let pending = respawns.pending(now) ?? 0u32
+        assert pending == release
+        respawns.schedule(pending)
+        assert respawns.count == 1
+    }
+    assert respawns.pending(release) is .None
+    respawns.schedule(release + DELAY_MS)
+    assert respawns.count == 2
+}
+
+test "immediate_start_respawns_have_no_pending_delay" {
+    let respawns = Respawns {}
+    let times: [u32; 2] = [5000, 5160]
+    for i in 0..2u64 {
+        let now = times[i]
+        assert respawns.pending(now) is .None
+        respawns.schedule(now)
+    }
+    assert respawns.count == 2
+}

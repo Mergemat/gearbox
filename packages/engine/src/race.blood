@@ -1,0 +1,268 @@
+namespace engine.race
+
+pub const EPOCH_MS: u32 = 60000
+pub const NO_RUN: u32 = 0xffffffff
+pub const NO_ENTITY: u32 = 0x0ff00000
+pub const INITIAL_SPAWN: u32 = 0xfffffffe
+pub const SEAT_SLOTS: [u8; 4] = [0, 3, 4, 5]
+
+@derive(Eq, Show)
+pub struct RaceState {
+    pub checkpoints: Vec<u32> = [],
+    pub laps: u32 = 0,
+    pub finish: Option<u32> = .None,
+}
+
+@derive(Copy, Eq, Show)
+pub struct WaypointFlags {
+    pub raw: u32 = 0,
+}
+
+pub const WAYPOINT_FLAGS_SPAWN: WaypointFlags = WaypointFlags { raw: 1 }
+pub const WAYPOINT_FLAGS_SPECIAL: WaypointFlags = WaypointFlags { raw: 2 }
+pub const WAYPOINT_FLAGS_CHECKPOINT: WaypointFlags = WaypointFlags { raw: 0x80 }
+pub const WAYPOINT_FLAGS_GOAL: WaypointFlags = WaypointFlags { raw: 0x100 }
+
+pub fn WaypointFlags.contains(w: WaypointFlags, flag: WaypointFlags) -> bool {
+    (w.raw & flag.raw) == flag.raw
+}
+
+pub fn WaypointFlags.counts(w: WaypointFlags) -> bool {
+    (w.raw & (WAYPOINT_FLAGS_CHECKPOINT.raw | WAYPOINT_FLAGS_GOAL.raw)) != 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    Free,
+    Race,
+    Laps,
+    Disabled,
+}
+
+pub fn Mode.from_bits(bits: u8) -> Mode {
+    match bits & 0x38 {
+        0 => Mode.Free,
+        0x08 => Mode.Race,
+        0x10 => Mode.Laps,
+        _ => Mode.Disabled,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum WaypointKind {
+    Ignored,
+    Checkpoint,
+    Lap,
+    Finish,
+}
+
+@derive(Copy, Eq, Show)
+pub struct RaceWaypoint {
+    pub flags: WaypointFlags = WaypointFlags {},
+    pub group: u32 = 0,
+    pub order: u32 = 0,
+    pub pose: engine.math.Iso = engine.math.ISO_IDENTITY,
+    pub respawn_pose: engine.math.Iso = engine.math.ISO_IDENTITY,
+    pub linked: bool = false,
+    pub respawn: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct Rules {
+    pub mode: Mode = Mode.Free,
+    pub checkpoints_per_lap: u32 = 0,
+    pub lap_race: bool = false,
+    pub laps: u32 = 0,
+    pub waypoints: Vec<RaceWaypoint> = [],
+    pub clear_untouched: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct WaypointState {
+    pub arrays: [Vec<u64>; 2] = [[], []],
+    pub pairs: [[u32; 2]; 4] = [[0, 0], [0, 0], [0, 0], [0, 0]],
+}
+
+@derive(Copy, Eq, Show)
+pub struct TimedEvent {
+    pub time: u32 = 0,
+    pub enabled: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct Racer {
+    pub player: Player = Player { previous_input: InputState {}, current_input: InputState {} },
+    pub controller: Option<PlayerController> = .None,
+    pub waypoints: WaypointState = WaypointState {},
+    pub saved_waypoints: WaypointState = WaypointState {},
+    pub open_lap: Option<u64> = .None,
+    pub closed_lap: Option<u64> = .None,
+    pub timed_events: [TimedEvent; 8] = [
+        TimedEvent {}, TimedEvent {}, TimedEvent {}, TimedEvent {},
+        TimedEvent {}, TimedEvent {}, TimedEvent {}, TimedEvent {},
+    ],
+}
+
+pub fn Racer.controlled_entity(r: Racer) -> u32 {
+    if r.player.override_entity != NO_ENTITY {
+        return r.player.override_entity
+    }
+    if r.player.seat_entity != NO_ENTITY {
+        return r.player.seat_entity
+    }
+    if r.controller is .Some(ctrl) {
+        let s = ctrl.seat.to_u64()
+        if s < 4 {
+            let slot = SEAT_SLOTS[s]
+            if slot != 6 {
+                return r.player.seats[slot.to_u64()]
+            }
+        }
+    }
+    r.player.entity
+}
+
+pub fn Racer.has_entity(r: Racer, handle: u32) -> bool {
+    if handle == NO_ENTITY {
+        return false
+    }
+    if r.player.override_entity == handle || r.player.seat_entity == handle || r.player.entity == handle {
+        return true
+    }
+    for i in 0..4u64 {
+        let slot = SEAT_SLOTS[i].to_u64()
+        if r.player.seats[slot] == handle {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Racer.save_waypoints(mut r: Racer) {
+    if r.controller is .Some(_) {
+        r.saved_waypoints = r.waypoints.clone()
+    }
+}
+
+@derive(Eq, Show)
+pub struct Race {
+    pub rules: Rules = Rules {},
+    pub store: Store = Store {},
+    pub players: Vec<Racer> = [],
+}
+
+pub fn Race.waypoint_kind(race: Race, player: Racer, waypoint: u32) -> WaypointKind {
+    match race.rules.mode {
+        .Free => return WaypointKind.Checkpoint,
+        .Disabled => return WaypointKind.Ignored,
+        _ => {},
+    }
+    if race.store.run(player.player.race_run) is .Some(run) {
+        if run.finish != NO_RUN {
+            return WaypointKind.Ignored
+        }
+    }
+    let mark = race.rules.waypoints[waypoint.to_u64()]
+    if !mark.flags.contains(WAYPOINT_FLAGS_GOAL) {
+        let entries = race.store.entries(player.player.lap_run)
+        for e in entries {
+            if race.rules.waypoints[e.waypoint.to_u64()].group == mark.group {
+                return WaypointKind.Ignored
+            }
+        }
+        return WaypointKind.Checkpoint
+    }
+    if race.store.entry_count(player.player.lap_run) < race.rules.checkpoints_per_lap {
+        return WaypointKind.Ignored
+    }
+    if !race.rules.lap_race || race.rules.laps == 0 {
+        return WaypointKind.Finish
+    }
+    if race.rules.mode == Mode.Laps {
+        return WaypointKind.Lap
+    }
+    let count = race.store.entry_count(player.player.race_run)
+    let per_lap = engine.numeric.wrap_add_u32(race.rules.checkpoints_per_lap, 1)
+    let q = count / per_lap
+    let max_done = race.rules.laps - 1
+    let done = if q < max_done { q } else { max_done }
+    if done + 1 >= race.rules.laps { WaypointKind.Finish } else { WaypointKind.Lap }
+}
+
+pub fn Race.state(race: Race, index: u64) -> Option<RaceState> {
+    if index >= race.players.len() {
+        return .None
+    }
+    let .Some(run) = race.store.run(race.players[index].player.race_run) else {
+        return .None
+    }
+    let st = RaceState {}
+    let entries = race.store.entries(run.id)
+    for entry in entries {
+        st.checkpoints.push(engine.numeric.wrap_sub_u32(entry.time, run.start))
+        if race.rules.waypoints[entry.waypoint.to_u64()].flags.contains(WAYPOINT_FLAGS_GOAL) {
+            st.laps = st.laps + 1
+        }
+    }
+    if run.finish != NO_RUN {
+        st.finish = .Some(engine.numeric.wrap_sub_u32(run.finish, run.start))
+    }
+    .Some(move st)
+}
+
+pub fn Race.waypoint(
+    mut race: Race,
+    index: u64,
+    mut vehicles: Vec<engine.vehicle.Vehicle>,
+    vehicle_index: Option<u64>,
+    waypoint: u32,
+    time: u32,
+) {
+    if waypoint.to_u64() >= race.rules.waypoints.len() {
+        return
+    }
+    if !race.rules.waypoints[waypoint.to_u64()].linked {
+        return
+    }
+    if vehicle_index is .Some(vi) {
+        vehicles[vi].reactor_ready = 1
+    }
+    let kind = race.waypoint_kind(race.players[index], waypoint)
+    if kind == WaypointKind.Ignored {
+        return
+    }
+    let racer = race.players[index].clone()
+    if race.rules.mode != Mode.Free {
+        race.store.record(
+            racer.player.tag,
+            [racer.player.race_run, racer.player.lap_run],
+            Entry { time, waypoint: waypoint.to_u16() },
+            kind == WaypointKind.Finish,
+        )
+        if kind == WaypointKind.Lap {
+            racer.close_lap(race.store)
+            racer.open_lap(mut race.store, (time / 10) * 10)
+        }
+    }
+    racer.save_waypoints()
+    race.players[index] = move racer
+    if vehicle_index is .Some(vi) {
+        let rf = engine.vehicle.race_flags.RaceFlags.new(vehicles[vi].flags)
+        vehicles[vi].flags = rf.count_waypoint(kind == WaypointKind.Finish).raw
+    }
+}
+
+pub fn on_events(
+    mut race: Race,
+    statics: engine.static_world.StaticWorld,
+    mut vehicles: Vec<engine.vehicle.Vehicle>,
+    now: u32,
+    contacts: [TriggerContact],
+) {
+    let evs = trigger_events(mut race, statics, vehicles.view_of(), now, contacts)
+    for ev in evs {
+        if !trigger_dispatch(mut race, mut vehicles, ev) {
+            break
+        }
+    }
+}

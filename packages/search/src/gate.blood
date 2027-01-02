@@ -1,0 +1,99 @@
+namespace search.gate
+
+@derive(Copy, Eq, Show)
+pub struct Bounds {
+    pub min: [f32; 3] = [0.0, 0.0, 0.0],
+    pub max: [f32; 3] = [0.0, 0.0, 0.0],
+}
+
+@derive(Eq, Show)
+pub struct Gate {
+    pub waypoint: u32 = 0,
+    pub kind: u32 = 0,
+    pub boxes: Vec<Bounds> = [],
+}
+
+fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn Gate.distance(g: Gate, point: [f32; 3]) -> f64 {
+    let best = std.f64.INFINITY
+    for b in g.boxes {
+        let sum: f64 = 0.0
+        for k in 0..3u64 {
+            let p = point[k].to_f64()
+            let d = p - clamp_f64(p, b.min[k].to_f64(), b.max[k].to_f64())
+            sum = sum + d * d
+        }
+        let dist = std.f64.sqrt(sum)
+        if dist < best {
+            best = dist
+        }
+    }
+    best
+}
+
+pub fn Gate.validate(g: Gate) fails { search.Error } {
+    if g.boxes.is_empty() {
+        fail search.Error.new("gate has no bounds")
+    }
+    for b in g.boxes {
+        for k in 0..3u64 {
+            if !std.f32.is_finite(b.min[k]) || !std.f32.is_finite(b.max[k]) || b.min[k] > b.max[k] {
+                fail search.Error.new("invalid gate bounds")
+            }
+        }
+    }
+}
+
+pub fn gates(native: engine.session.Session) -> Vec<Gate> fails { search.Error } {
+    let triggers = native.waypoint_triggers()
+    let map: std.Map<u32, Gate> = std.Map.new()
+    let keys: Vec<u32> = []
+    for trig in triggers {
+        let bounds = Bounds { min: trig.min, max: trig.max }
+        match try map.get(trig.waypoint) {
+            .Ok(existing) => {
+                let g = existing.clone()
+                g.boxes.push(bounds)
+                let _ = map.insert(trig.waypoint, move g)
+            },
+            .Err(_) => {
+                keys.push(trig.waypoint)
+                let _ = map.insert(trig.waypoint, Gate { waypoint: trig.waypoint, kind: trig.kind, boxes: [bounds] })
+            },
+        }
+    }
+    engine.numeric.quicksort(mut keys, |a: u32, b: u32| -> i32 {
+        if a < b { -1 } else if a > b { 1 } else { 0 }
+    })
+    let out = Vec.with_capacity<Gate>(keys.len())
+    for k in keys {
+        match try map.get(k) {
+            .Ok(g) => {
+                g.validate()?
+                out.push(g.clone())
+            },
+            .Err(_) => {},
+        }
+    }
+    out
+}
+
+test "gate_distance_is_to_nearest_box_and_validates" {
+    let gate = Gate {
+        waypoint: 3,
+        kind: 1,
+        boxes: [
+            Bounds { min: [0.0, 0.0, 0.0], max: [1.0, 1.0, 1.0] },
+            Bounds { min: [10.0, 0.0, 0.0], max: [11.0, 1.0, 1.0] },
+        ],
+    }
+    gate.validate()?
+    assert gate.distance([10.5, 0.5, 0.5]) == 0.0
+    assert gate.distance([0.5, 0.5, 0.5]) == 0.0
+    assert std.f64.abs(gate.distance([5.0, 0.5, 0.5]) - 4.0) < 1.0e-12
+    let empty = Gate { waypoint: 3, kind: 1, boxes: [] }
+    assert (try empty.validate()) is .Err(_)
+}

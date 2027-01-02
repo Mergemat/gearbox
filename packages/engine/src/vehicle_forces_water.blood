@@ -1,0 +1,253 @@
+namespace engine.vehicle.forces
+
+@derive(Copy, Eq, Show)
+pub struct Immersion {
+    pub surface_height: f32 = 0.0,
+    pub fraction: f32 = 0.0,
+}
+
+pub fn water_fraction(
+    vehicle: engine.vehicle.Vehicle,
+    geometry: engine.vehicle.ForceGeometry,
+    water: engine.world_water.Water,
+) -> Option<Immersion> {
+    let bounds = geometry.water_box.transform_quat(vehicle.quat, vehicle.pos)
+    let center_y = bounds.center.y
+    let half_height = std.f32.abs(bounds.half.y)
+    let bottom = center_y - half_height
+    let q = engine.water.query(
+        water,
+        engine.math.Vec3.new(bounds.center.x, bottom, bounds.center.z),
+        half_height + half_height,
+        true,
+    )
+    if !q.hit {
+        return .None
+    }
+    let depth = q.depth
+    let fraction = clamp01((depth - bottom) / ((center_y + half_height) - bottom))
+    .Some(Immersion { surface_height: depth, fraction })
+}
+
+pub fn simple_water(
+    mut vehicle: engine.vehicle.Vehicle,
+    mut dyna: engine.dyna.Dyna,
+    step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    world: engine.world.World,
+    fluid_tuning: engine.water.drag.FluidTuning,
+) {
+    let hit = water_fraction(vehicle, geometry, world.water)
+    vehicle.in_water = if hit is .Some(_) { 1u32 } else { 0u32 }
+    let .Some(h) = hit else { return }
+    increase_immersion(mut vehicle, step, tuning)
+    apply_buoyancy(mut dyna, step, tuning, geometry, world, fluid_tuning, h.fraction)
+}
+
+pub fn water_step(
+    mut vehicle: engine.vehicle.Vehicle,
+    mut dyna: engine.dyna.Dyna,
+    step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    world: engine.world.World,
+    fluid_tuning: engine.water.drag.FluidTuning,
+) {
+    assert tuning.water_enabled != 0
+    let hit = water_fraction(vehicle, geometry, world.water)
+    let up_axis = vehicle.quat.rotate(engine.math.Vec3.new(0.0, 1.0, 0.0))
+    let uy0 = up_axis.y * 0.0
+    let uz0 = up_axis.z * 0.0
+    let ux0 = up_axis.x * 0.0
+    let righting_axis = engine.math.Vec3.new(uy0 - up_axis.z, uz0 - ux0, up_axis.x - uy0)
+    let deadline = vehicle.water_reentry_until
+    if hit is .Some(_) || (deadline != std.u32.MAX && step.tick <= deadline) {
+        let fraction: f32 = match hit {
+            .Some(h) => h.fraction,
+            .None => 0.0,
+        }
+        in_water(
+            mut vehicle,
+            mut dyna,
+            step,
+            tuning,
+            geometry,
+            world,
+            fluid_tuning,
+            fraction,
+            up_axis,
+            righting_axis,
+        )
+        return
+    }
+    if deadline != std.u32.MAX {
+        vehicle.water_exit_until = engine.numeric.wrap_add_u32(step.tick, tuning.water_exit_righting_ms)
+    }
+    let exit_deadline = vehicle.water_exit_until
+    if tuning.water_righting_enabled != 0 && exit_deadline > step.tick && exit_deadline != std.u32.MAX {
+        let squared_length = (righting_axis.y * righting_axis.y + righting_axis.x * righting_axis.x)
+            + righting_axis.z * righting_axis.z
+        if squared_length > TINY && std.f32.MAX > squared_length {
+            let inv = 1.0 / std.f32.sqrt(squared_length)
+            let norm_righting_axis = engine.math.Vec3.new(
+                righting_axis.x * inv,
+                righting_axis.y * inv,
+                righting_axis.z * inv,
+            )
+            let x = vehicle.ang_vel.x
+            let y = vehicle.ang_vel.y
+            let z = vehicle.ang_vel.z
+            let ang_squared_length = (y * y + x * x) + z * z
+            let angular_speed: f32 = 0.0
+            if ang_squared_length > TINY && std.f32.MAX > ang_squared_length {
+                angular_speed = std.f32.sqrt(ang_squared_length)
+                let k = 1.0 / angular_speed
+                x = x * k
+                y = y * k
+                z = z * k
+            }
+            let projected_rate = ((x * norm_righting_axis.x + y * norm_righting_axis.y) + z * norm_righting_axis.z)
+                * angular_speed
+            let righting_response = tuning.water_exit_righting_by_rate.eval(projected_rate)
+            body_add_torque(
+                mut dyna,
+                step,
+                engine.math.Vec3.new(
+                    righting_response * norm_righting_axis.x,
+                    righting_response * norm_righting_axis.y,
+                    righting_response * norm_righting_axis.z,
+                ),
+            )
+        }
+    }
+    vehicle.water_reentry_until = std.u32.MAX
+    vehicle.in_water = 0
+}
+
+fn increase_immersion(
+    mut vehicle: engine.vehicle.Vehicle,
+    step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+) {
+    let dt_ms = step.dt * MS_PER_SECOND
+    let immersion = tuning.immersion_rise_rate / (tuning.immersion_rise_ms.to_f32() / dt_ms) + vehicle.immersion
+    vehicle.immersion = clamp01(immersion)
+}
+
+fn apply_buoyancy(
+    mut dyna: engine.dyna.Dyna,
+    step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    world: engine.world.World,
+    fluid_tuning: engine.water.drag.FluidTuning,
+    fraction: f32,
+) {
+    let hull = geometry.water_box
+    hull.center = geometry.center_of_mass
+    let pose = body_state(dyna, step).pose()
+    let geom = engine.water.buoyancy.CollisionGeometry {}
+    let forces = engine.water.buoyancy.apply_to_bodies(
+        world.water,
+        mut dyna.bodies,
+        dyna.handles,
+        step.body_handle,
+        hull,
+        hull.transform(pose),
+        fluid_tuning,
+        mut geom,
+    )
+    let force = forces.force
+    let torque = forces.torque
+    let buoyancy_scale = engine.math.fast_exp2(engine.math.fast_log2(fraction) * tuning.buoyancy_fraction_power)
+    body_add_force(mut dyna, step, force.scale(buoyancy_scale))
+    body_add_torque(mut dyna, step, torque.scale(buoyancy_scale))
+}
+
+fn in_water(
+    mut vehicle: engine.vehicle.Vehicle,
+    mut dyna: engine.dyna.Dyna,
+    step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    world: engine.world.World,
+    fluid_tuning: engine.water.drag.FluidTuning,
+    fraction: f32,
+    up_axis: engine.math.Vec3,
+    righting_axis: engine.math.Vec3,
+) {
+    let deadline = vehicle.water_reentry_until
+    if deadline == std.u32.MAX {
+        vehicle.water_reentry_until = engine.numeric.wrap_add_u32(tuning.immersion_rise_ms, step.tick)
+    } else if step.tick > deadline {
+        vehicle.water_reentry_until = engine.numeric.wrap_add_u32(deadline, tuning.water_transition_ms)
+    }
+    vehicle.in_water = 1
+    increase_immersion(mut vehicle, step, tuning)
+    apply_buoyancy(mut dyna, step, tuning, geometry, world, fluid_tuning, fraction)
+    if fraction >= 1.0 {
+        return
+    }
+    if !vehicle_any_wheel_contact(vehicle) {
+        wheel_forces(vehicle, mut dyna, step, tuning, geometry, world, fraction)
+    }
+    let steering = vehicle.steering
+    let yaw_response = tuning.water_yaw_by_steering.eval(std.f32.abs(steering))
+    let sign: f32 = if (std.f32.to_bits(steering) >> 31) != 0 { 1.0 } else { -1.0 }
+    body_add_local_torque(mut dyna, step, engine.math.Vec3.new(0.0, sign * yaw_response, 0.0))
+    let angular_velocity = vehicle.ang_vel
+    let angular_speed = std.f32.sqrt(
+        (angular_velocity.x * angular_velocity.x + angular_velocity.y * angular_velocity.y)
+            + angular_velocity.z * angular_velocity.z,
+    )
+    let drag_response = tuning.water_angular_drag.eval(angular_speed * angular_speed)
+    let squared_speed = (angular_velocity.y * angular_velocity.y + angular_velocity.x * angular_velocity.x)
+        + angular_velocity.z * angular_velocity.z
+    let drag_direction = angular_velocity
+    if squared_speed > TINY && std.f32.MAX > squared_speed {
+        let drag_inv = 1.0 / std.f32.sqrt(squared_speed)
+        drag_direction = engine.math.Vec3.new(
+            angular_velocity.x * drag_inv,
+            angular_velocity.y * drag_inv,
+            angular_velocity.z * drag_inv,
+        )
+    }
+    let orientation = vehicle.quat
+    let local_drag_dir = engine.math.Quat.new(orientation.w, -orientation.x, -orientation.y, -orientation.z)
+        .rotate(drag_direction)
+    let inverse_dt = 1.0 / step.dt
+    let drag_scale = -drag_response * angular_speed
+    body_add_local_torque(
+        mut dyna,
+        step,
+        engine.math.Vec3.new(
+            (local_drag_dir.x * drag_scale) * inverse_dt,
+            (local_drag_dir.y * drag_scale) * inverse_dt,
+            (local_drag_dir.z * drag_scale) * inverse_dt,
+        ),
+    )
+    if tuning.water_righting_enabled == 0 {
+        return
+    }
+    let ux0 = up_axis.x * 0.0
+    let uy0 = up_axis.y * 0.0
+    let uz0 = up_axis.z * 0.0
+    let a = ux0 - uz0
+    let b = up_axis.z - uy0
+    let c = uy0 - up_axis.x
+    let dot = (up_axis.y + ux0) + uz0
+    let len = std.f32.sqrt((a * a + b * b) + c * c)
+    let angle = engine.math.angle_approx(len, dot)
+    let degrees = std.f32.abs(angle * HALF_TURN_DEGREES / PI)
+    let righting_response = -tuning.water_righting_by_tilt.eval(degrees)
+    body_add_torque(
+        mut dyna,
+        step,
+        engine.math.Vec3.new(
+            righting_response * righting_axis.x,
+            righting_response * righting_axis.y,
+            righting_response * righting_axis.z,
+        ),
+    )
+}

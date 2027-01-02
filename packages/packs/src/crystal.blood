@@ -1,0 +1,1296 @@
+namespace packs.crystal
+
+@derive(Eq)
+pub struct Geometry {
+    pub positions: Vec<[f32; 3]>,
+    pub faces: Vec<(Vec<u32>, i32)>,
+    pub face_uvs: Vec<Vec<[f32; 2]>>,
+    pub face_groups: Vec<u64>,
+    pub normals: Vec<[f32; 3]>,
+    pub group_parents: Vec<u32>,
+    pub edges: Vec<[u32; 2]>,
+    pub ages: Vec<(u32, u32)>,
+}
+
+pub fn discard_marked<T>(mut items: Vec<T>, removed: [bool]) {
+    let w: u64 = 0
+    for r in 0..items.len() {
+        if !removed[r] {
+            if w != r {
+                items.swap(w, r)
+            }
+            w = w + 1
+        }
+    }
+    while items.len() > w {
+        let _ = try items.pop()
+    }
+}
+
+pub fn Geometry.remove_faces(mut g: Geometry, removed: [u64]) {
+    let gone = Vec.with_capacity<bool>(g.faces.len())
+    for _ in 0..g.faces.len() {
+        gone.push(false)
+    }
+    for i in 0..removed.len() {
+        gone[removed[i]] = true
+    }
+    discard_marked(mut g.faces, gone.view_of())
+    discard_marked(mut g.face_uvs, gone.view_of())
+    discard_marked(mut g.face_groups, gone.view_of())
+    discard_marked(mut g.normals, gone.view_of())
+    discard_marked(mut g.ages, gone.view_of())
+}
+
+pub fn next_age(list: [Geometry]) -> u32 {
+    let has_any = false
+    let max_val: u32 = 0
+    for i in 0..list.len() {
+        let ages = list[i].ages
+        for j in 0..ages.len() {
+            let v = ages[j].0 + 1
+            if !has_any || v > max_val {
+                max_val = v
+                has_any = true
+            }
+        }
+    }
+    max_val
+}
+
+pub fn push_geometry(mut list: Vec<Geometry>, move g: Geometry) {
+    let age = next_age(list.view_of())
+    let ages = Vec.with_capacity<(u32, u32)>(g.faces.len())
+    for i in 0..g.faces.len().to_u32() {
+        ages.push((age, i))
+    }
+    g.ages = move ages
+    list.push(move g)
+}
+
+@derive(Eq)
+pub struct Crystal {
+    pub materials: Vec<[u8; 2]>,
+    pub geometry: Vec<Geometry>,
+    pub triggers: Vec<Geometry>,
+    pub visual_geometry: Vec<Geometry>,
+}
+
+pub fn Crystal.default() -> Crystal {
+    Crystal {
+        materials: [],
+        geometry: [],
+        triggers: [],
+        visual_geometry: [],
+    }
+}
+
+pub fn cursor(b: [u8], p: u64) -> gbx.reader.Reader fails { packs.Error } {
+    try {
+        let r = gbx.reader.Reader.new(b)
+        r.skip(p)?
+        r
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+}
+
+pub fn id(mut r: gbx.reader.Reader) -> (u32, Option<str>) fails { packs.Error } {
+    try {
+        let v = r.u32()?
+        if v == 3 {
+            v = r.u32()?
+        }
+        let name: Option<str> = if v != std.u32.MAX && (v & 0xc0000000) != 0 && (v & 0x3fffffff) == 0 {
+            .Some(r.string()?)
+        } else {
+            .None
+        }
+        (v, name)
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+}
+
+fn optimized(mut r: gbx.reader.Reader, bound: u64) -> u32 fails { packs.Error } {
+    try {
+        if bound > 65535 {
+            r.u32()?
+        } else if bound > 255 {
+            r.u16()?.to_u32()
+        } else {
+            r.u8()?.to_u32()
+        }
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+}
+
+fn optimized_array(mut r: gbx.reader.Reader, count: u64, bound: u64) -> Vec<u32> fails { packs.Error } {
+    try {
+        let out = Vec.with_capacity<u32>(count)
+        for _ in 0..count {
+            let v: u32 = if bound >= 65535 {
+                r.u32()?
+            } else if bound >= 255 {
+                r.u16()?.to_u32()
+            } else {
+                r.u8()?.to_u32()
+            }
+            out.push(v)
+        }
+        out
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+}
+
+fn read_geometry(mut r: gbx.reader.Reader) -> Geometry fails { packs.Error } {
+    try {
+        let v = r.u32()?
+        if v < 25 || v > 37 {
+            fail packs.err("crystal geometry version $v")
+        }
+        let _ = r.u32()?
+        let n1 = r.len()?
+        r.skip(n1 * 8)?
+        let n2 = r.len()?
+        for _ in 0..n2 {
+            r.skip(8 + 48)?
+            let _ = r.string()?
+            let _ = r.u32()?
+        }
+        let groups = r.len()?
+        let group_parents = Vec.with_capacity<u32>(groups)
+        for _ in 0..groups {
+            if v >= 31 {
+                let _ = r.u32()?
+            }
+            if v >= 36 {
+                let _ = r.u8()?
+            } else {
+                let _ = r.u32()?
+            }
+            group_parents.push(r.u32()?)
+            let _ = r.string()?
+            let _ = r.u32()?
+            let n3 = r.len()?
+            r.skip(n3 * 4)?
+        }
+        if v < 29 {
+            let _ = r.bool32()?
+            let _ = r.bool32()?
+        }
+        let embedded = if v >= 34 { r.bool8()? } else { r.bool32()? }
+        if !embedded {
+            fail packs.err("external crystal geometry")
+        }
+        let (max_material, max_group): (u32, u32) = if v >= 33 {
+            (r.u32()?, r.u32()?)
+        } else {
+            (std.u32.MAX, std.u32.MAX)
+        }
+        let n_pos = r.len()?
+        let positions = Vec.with_capacity<[f32; 3]>(n_pos)
+        for _ in 0..n_pos {
+            positions.push(r.vec3()?)
+        }
+        let n_edges = r.len()?
+        let edges: Vec<[u32; 2]> = if v < 35 {
+            let es = Vec.with_capacity<[u32; 2]>(n_edges)
+            for _ in 0..n_edges {
+                let a = r.u32()?
+                let b = r.u32()?
+                es.push([a, b])
+            }
+            es
+        } else {
+            let count = r.len()?
+            let es = Vec.with_capacity<[u32; 2]>(count)
+            for _ in 0..count {
+                if positions.len() >= 65535 {
+                    let a = r.u32()?
+                    let b = r.u32()?
+                    es.push([a, b])
+                } else if positions.len() >= 255 {
+                    let a = r.u16()?.to_u32()
+                    let b = r.u16()?.to_u32()
+                    es.push([a, b])
+                } else {
+                    let a = r.u8()?.to_u32()
+                    let b = r.u8()?.to_u32()
+                    es.push([a, b])
+                }
+            }
+            es
+        }
+        let count = r.len()?
+        let uv_table: Vec<[f32; 2]> = []
+        let uv_indices: Vec<u32> = []
+        if v >= 37 {
+            let n_uv = r.len()?
+            for _ in 0..n_uv {
+                let u = r.f32()?
+                let vv = r.f32()?
+                uv_table.push([u, vv])
+            }
+            let n_uvi = r.len()?
+            uv_indices = optimized_array(mut r, n_uvi, n_uvi)?
+        }
+        let uv_index: u64 = 0
+        let faces = Vec.with_capacity<(Vec<u32>, i32)>(count)
+        let face_uvs = Vec.with_capacity<Vec<[f32; 2]>>(count)
+        let face_groups = Vec.with_capacity<u64>(count)
+        for _ in 0..count {
+            let n: u64 = if v >= 35 { r.u8()?.to_u64() + 3 } else { r.len()? }
+            let indices: Vec<u32> = if v >= 34 {
+                optimized_array(mut r, n, positions.len())?
+            } else {
+                let idx_v = Vec.with_capacity<u32>(n)
+                for _ in 0..n {
+                    idx_v.push(r.u32()?)
+                }
+                idx_v
+            }
+            let uvs: Vec<[f32; 2]> = if v < 27 {
+                let uv_n = r.len()?
+                let take = if uv_n < n { uv_n } else { n }
+                let values = Vec.with_capacity<[f32; 2]>(n)
+                for _ in 0..take {
+                    let u = r.f32()?
+                    let vv = r.f32()?
+                    values.push([u, vv])
+                }
+                while values.len() < n {
+                    values.push([0.0, 0.0])
+                }
+                r.skip(12)?
+                values
+            } else if v < 37 {
+                let values = Vec.with_capacity<[f32; 2]>(n)
+                for _ in 0..n {
+                    let u = r.f32()?
+                    let vv = r.f32()?
+                    values.push([u, vv])
+                }
+                values
+            } else {
+                let values = Vec.with_capacity<[f32; 2]>(n)
+                for _ in 0..n {
+                    if uv_index >= uv_indices.len() {
+                        fail packs.err("crystal UV corner")
+                    }
+                    let idx = uv_indices[uv_index].to_u64()
+                    if idx >= uv_table.len() {
+                        fail packs.err("crystal UV table index")
+                    }
+                    values.push(uv_table[idx])
+                    uv_index = uv_index + 1
+                }
+                values
+            }
+            face_uvs.push(move uvs)
+            let material = optimized(mut r, max_material.to_u64())?.to_i32()
+            let group = optimized(mut r, max_group.to_u64())?.to_u64()
+            if group >= groups {
+                fail packs.err("crystal face group $group/$groups")
+            }
+            for ii in 0..indices.len() {
+                if indices[ii].to_u64() >= positions.len() {
+                    fail packs.err("crystal face position index")
+                }
+            }
+            faces.push((move indices, material))
+            face_groups.push(group)
+        }
+        if v < 30 {
+            r.skip(count * 4)?
+        }
+        if v < 29 {
+            r.skip(positions.len() * 4)?
+        }
+        let _ = r.u32()?
+        if v < 32 {
+            if r.len()? != 0 {
+                fail packs.err("crystal links")
+            }
+            let _ = r.u32()?
+            let _ = r.string()?
+            if v < 30 {
+                let n4 = r.len()?
+                r.skip(n4 * 4)?
+            }
+        }
+        if v < 36 {
+            let fn_c = r.len()?
+            let en_c = r.len()?
+            let pn_c = r.len()?
+            r.skip((fn_c + en_c + pn_c) * 4)?
+            let _ = r.u32()?
+        }
+        let normals = Vec.with_capacity<[f32; 3]>(faces.len())
+        for fi in 0..faces.len() {
+            normals.push(packs.crystal_deformation.face_normal(positions.view_of(), faces[fi].0.view_of()))
+        }
+        Geometry {
+            positions,
+            faces,
+            face_uvs,
+            face_groups,
+            normals,
+            group_parents,
+            edges,
+            ages: [],
+        }
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+struct LayerIds {
+    names: Vec<str>,
+    complete: bool,
+}
+
+fn LayerIds.collector(ctx: packs.prefab.Ctx, start: u64) -> LayerIds fails { packs.Error } {
+    let container = try {
+        gbx.container.Container.parse(ctx.buf.view_of())?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+    let ids = LayerIds { names: [], complete: true }
+    if container.header_chunk(0x2e001003) is .Some(header) {
+        let r = gbx.reader.Reader.new(header)
+        for _ in 0..3u64 {
+            let _ = ids.read(mut r)?
+        }
+    }
+    for ni in 0..ctx.layout.nodes.len() {
+        let node = ctx.layout.nodes[ni]
+        if node.start >= start {
+            continue
+        }
+        if node.class_id == 0x2e025000 {
+            ids.block(ctx, node.start)?
+        } else if node.class_id == 0x09003000 {
+            let _ = read_layers(ctx, node.start, mut ids, ReadMode.CollectIds) { _ => [0u8, 0u8] }?
+        }
+    }
+    ids
+}
+
+fn LayerIds.block(mut ids: LayerIds, ctx: packs.prefab.Ctx, start: u64) fails { packs.Error } {
+    let r = cursor(ctx.buf.view_of(), start)?
+    try {
+        if r.u32()? != 0x2e025000 {
+            fail packs.err("block item chunk")
+        }
+        if r.u32()? > 1 {
+            fail packs.err("block item version")
+        }
+        let _ = ids.read(mut r)?
+        let _ = ids.read(mut r)?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn LayerIds.read(mut ids: LayerIds, mut r: gbx.reader.Reader) -> Option<str> fails { packs.Error } {
+    let (token, name) = id(mut r)?
+    if name is .Some(nm) {
+        ids.names.push(nm.clone())
+        return .Some(nm)
+    }
+    if token == std.u32.MAX {
+        return .None
+    }
+    if (token & 0xc0000000) == 0 {
+        return .Some("$token")
+    }
+    let slot = (token & 0x3fffffff).to_u64()
+    let found: Option<str> = if slot > 0 && slot - 1 < ids.names.len() {
+        .Some(ids.names[slot - 1].clone())
+    } else {
+        .None
+    }
+    if found.is_none() {
+        ids.complete = false
+    }
+    found
+}
+
+fn read_material(
+    ctx: packs.prefab.Ctx,
+    mut r: gbx.reader.Reader,
+    mut ids: LayerIds,
+    resolve: |str| -> [u8; 2] fails E,
+) -> [u8; 2] fails { packs.Error, E } {
+    try {
+        let name = r.string()?
+        if !name.is_empty() {
+            return resolve(name)?
+        }
+        let idx = r.u32()?
+        if idx == std.u32.MAX {
+            return [0u8, 0u8]
+        }
+        if ctx.layout.head.refs.contains(idx) {
+            let p = match ctx.layout.head.ref_path(ctx.path, idx) {
+                .Some(s) => s,
+                .None => "<resource $idx>",
+            }
+            return resolve(p)?
+        }
+        let inline_start = r.pos() + 4
+        if ctx.layout.by_start.lookup(inline_start) is .Some(ni) {
+            if ctx.layout.nodes[ni].index == idx {
+                let class = ctx.layout.nodes[ni].class_id
+                r.skip(4)?
+                if class != 0x090fd000 {
+                    fail packs.err("crystal material class $class")
+                }
+                if r.u32()? != 0x090fd000 {
+                    fail packs.err("user material chunk")
+                }
+                let version = r.u32()?
+                if version < 10 || version > 11 {
+                    fail packs.err("user material version $version")
+                }
+                let link_name = version < 11 || r.bool8()?
+                let _ = ids.read(mut r)?
+                let _ = ids.read(mut r)?
+                let _ = r.string()?
+                let p0 = r.u8()?
+                let p1 = r.u8()?
+                let physics: [u8; 2] = [p0, p1]
+                if link_name {
+                    let _ = r.string()?
+                } else {
+                    let _ = ids.read(mut r)?
+                }
+                let n1 = r.len()?
+                for _ in 0..n1 {
+                    let _ = ids.read(mut r)?
+                    let _ = ids.read(mut r)?
+                    let _ = r.u32()?
+                }
+                let colors = r.len()?
+                r.skip(colors * 4)?
+                let n2 = r.len()?
+                for _ in 0..n2 {
+                    let _ = ids.read(mut r)?
+                    let _ = ids.read(mut r)?
+                    r.skip(12)?
+                    let _ = ids.read(mut r)?
+                }
+                let n3 = r.len()?
+                for _ in 0..n3 {
+                    let _ = ids.read(mut r)?
+                }
+                let n4 = r.len()?
+                for _ in 0..n4 {
+                    let _ = r.u32()?
+                    let _ = r.string()?
+                }
+                let _ = ids.read(mut r)?
+                let pos = r.pos()
+                let found_end: Option<u64> = .None
+                for k in 0..ctx.layout.nodes.len() {
+                    let node = ctx.layout.nodes[k]
+                    if node.start <= pos && node.class_id == class {
+                        if node.end is .Some(end_pos) {
+                            if pos < end_pos {
+                                found_end = .Some(end_pos)
+                                break
+                            }
+                        }
+                    }
+                }
+                let .Some(end_pos) = found_end else {
+                    fail packs.err("user material node")
+                }
+                r.skip(end_pos - pos)?
+                return physics
+            }
+        }
+        // Earlier(idx)
+        let found_node: Option<packs.nodes.NodeSpan> = .None
+        for k in 0..ctx.layout.nodes.len() {
+            if ctx.layout.nodes[k].index == idx {
+                found_node = .Some(ctx.layout.nodes[k])
+                break
+            }
+        }
+        let .Some(n) = found_node else {
+            fail packs.err("shared crystal material")
+        }
+        let rd = cursor(ctx.buf.view_of(), n.start + 8)?
+        let b = ctx.buf.view_of()
+        let version = b[n.start + 4].to_u32()
+            | (b[n.start + 5].to_u32() << 8)
+            | (b[n.start + 6].to_u32() << 16)
+            | (b[n.start + 7].to_u32() << 24)
+        if version >= 11 {
+            let _ = rd.bool8()?
+        }
+        let _ = id(mut rd)?
+        let _ = id(mut rd)?
+        let _ = rd.string()?
+        let s0 = rd.u8()?
+        let s1 = rd.u8()?
+        [s0, s1]
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReadMode {
+    CollectIds,
+    Compile,
+    Collision,
+}
+
+pub fn read_for_collision(
+    ctx: packs.prefab.Ctx,
+    start: u64,
+    resolve: |str| -> [u8; 2] fails E,
+) -> Crystal fails { packs.Error, E } {
+    let ids = LayerIds.collector(ctx, start)?
+    read_layers(ctx, start, mut ids, ReadMode.Collision, resolve)?
+}
+
+pub fn read(
+    ctx: packs.prefab.Ctx,
+    start: u64,
+    resolve: |str| -> [u8; 2] fails E,
+) -> Crystal fails { packs.Error, E } {
+    let ids = LayerIds.collector(ctx, start)?
+    read_layers(ctx, start, mut ids, ReadMode.Compile, resolve)?
+}
+
+fn modifier_refs(mut r: gbx.reader.Reader, mut ids: LayerIds) -> Vec<(u32, Option<str>)> fails { packs.Error } {
+    try {
+        if r.u32()? != 0 {
+            fail packs.err("crystal modifier version")
+        }
+        let n = r.len()?
+        let out = Vec.with_capacity<(u32, Option<str>)>(n)
+        for _ in 0..n {
+            let g = r.u32()?
+            let id_opt = ids.read(mut r)?
+            out.push((g, id_opt))
+        }
+        out
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn push_voxel_target(
+    mut geometry: Vec<Geometry>,
+    mut layers: Vec<packs.crystal_modifiers.Layer>,
+    layer_id: Option<str>,
+    move g: Geometry,
+) {
+    let first: u32 = 0
+    for i in 0..geometry.len() {
+        first = first + geometry[i].group_parents.len().to_u32()
+    }
+    let groups = Vec.with_capacity<u32>(g.group_parents.len())
+    for k in 0..g.group_parents.len().to_u32() {
+        groups.push(first + k)
+    }
+    layers.push(packs.crystal_modifiers.Layer {
+        id: layer_id.clone(),
+        groups: move groups,
+        trigger: false,
+        index: geometry.len(),
+    })
+    push_geometry(mut geometry, move g)
+}
+
+fn read_layers(
+    ctx: packs.prefab.Ctx,
+    start: u64,
+    mut ids: LayerIds,
+    mode: ReadMode,
+    resolve: |str| -> [u8; 2] fails E,
+) -> Crystal fails { packs.Error, E } {
+    let layers: Vec<packs.crystal_modifiers.Layer> = []
+    let visual_layers: Vec<packs.crystal_modifiers.Layer> = []
+    let found_n: Option<packs.nodes.NodeSpan> = .None
+    for ni in 0..ctx.layout.nodes.len() {
+        if ctx.layout.nodes[ni].start == start {
+            found_n = .Some(ctx.layout.nodes[ni])
+            break
+        }
+    }
+    let .Some(n) = found_n else {
+        fail packs.err("crystal node")
+    }
+    let r = cursor(ctx.buf.view_of(), start)?
+    let out = Crystal.default()
+    try {
+        while true {
+            let chunk = r.u32()?
+            match chunk {
+                0xfacade01 => break,
+                0x09051000 => {
+                    if r.u32()? != 1 {
+                        fail packs.err("tree generator version")
+                    }
+                },
+                0x09003003 => {
+                    let v = r.u32()?
+                    if v != 2 {
+                        fail packs.err("crystal materials version $v")
+                    }
+                    let nm = r.len()?
+                    for _ in 0..nm {
+                        out.materials.push(read_material(ctx, mut r, mut ids, resolve)?)
+                    }
+                },
+                0x09003005 => {
+                    if r.u32()? != 0 {
+                        fail packs.err("crystal layer archive version")
+                    }
+                    let nl = r.len()?
+                    for _ in 0..nl {
+                        let kind = r.u32()?
+                        let v = r.u32()?
+                        let _ = r.bool32()?
+                        let layer_id = ids.read(mut r)?
+                        let _ = r.string()?
+                        let enabled = (if v >= 1 { r.bool32()? } else { true }) && mode != ReadMode.CollectIds
+                        match kind {
+                            13 => {
+                                let voxels = packs.crystal_voxels.Voxels.read(mut r)?
+                                if enabled && (voxels.visible || voxels.collidable) {
+                                    let g = voxels.compile()?
+                                    if voxels.visible {
+                                        push_voxel_target(
+                                            mut out.visual_geometry,
+                                            mut visual_layers,
+                                            layer_id.clone(),
+                                            g.clone(),
+                                        )
+                                    }
+                                    if voxels.collidable {
+                                        push_voxel_target(
+                                            mut out.geometry,
+                                            mut layers,
+                                            layer_id,
+                                            move g,
+                                        )
+                                    }
+                                }
+                            },
+                            0 => {
+                                let gv = r.u32()?
+                                let g = read_geometry(mut r)?
+                                let ng = r.len()?
+                                let group_ids = Vec.with_capacity<u32>(ng)
+                                for _ in 0..ng {
+                                    group_ids.push(r.u32()?)
+                                }
+                                let (visible, collidable): (bool, bool) = if gv >= 1 {
+                                    (r.bool32()?, r.bool32()?)
+                                } else {
+                                    (true, true)
+                                }
+                                if enabled && visible {
+                                    visual_layers.push(packs.crystal_modifiers.Layer {
+                                        id: layer_id.clone(),
+                                        groups: group_ids.clone(),
+                                        trigger: false,
+                                        index: out.visual_geometry.len(),
+                                    })
+                                    push_geometry(mut out.visual_geometry, g.clone())
+                                }
+                                if enabled && collidable {
+                                    layers.push(packs.crystal_modifiers.Layer {
+                                        id: layer_id,
+                                        groups: move group_ids,
+                                        trigger: false,
+                                        index: out.geometry.len(),
+                                    })
+                                    push_geometry(mut out.geometry, move g)
+                                }
+                            },
+                            14 => {
+                                let tv = r.u32()?
+                                let g = read_geometry(mut r)?
+                                let group_ids: Vec<u32> = if tv >= 1 {
+                                    let ng = r.len()?
+                                    let ids_v = Vec.with_capacity<u32>(ng)
+                                    for _ in 0..ng {
+                                        ids_v.push(r.u32()?)
+                                    }
+                                    ids_v
+                                } else {
+                                    []
+                                }
+                                if enabled {
+                                    layers.push(packs.crystal_modifiers.Layer {
+                                        id: layer_id,
+                                        groups: move group_ids,
+                                        trigger: true,
+                                        index: out.triggers.len(),
+                                    })
+                                    push_geometry(mut out.triggers, move g)
+                                }
+                            },
+                            2 | 4 => {
+                                let refs = modifier_refs(mut r, mut ids)?
+                                if r.u32()? != 0 {
+                                    fail packs.err("crystal transform version")
+                                }
+                                let value = r.vec3()?
+                                let individually = kind == 4 && r.bool32()?
+                                if enabled {
+                                    if !ids.complete && (!out.geometry.is_empty() || !out.triggers.is_empty()) {
+                                        fail packs.err("crystal modifier with an enclosing/parameter id table")
+                                    }
+                                    if individually {
+                                        fail packs.err("individual-group crystal scale")
+                                    }
+                                    if kind == 4 {
+                                        let selections = packs.crystal_modifiers.select(
+                                            out,
+                                            layers.view_of(),
+                                            refs.view_of(),
+                                        )
+                                        packs.crystal_modifiers.apply(mut out, selections.view_of()) { mut positions =>
+                                            packs.crystal_modifiers.scale(mut positions, value)
+                                        }
+                                    } else {
+                                        packs.crystal_modifiers.translate_layers(
+                                            mut out,
+                                            layers.view_of(),
+                                            visual_layers.view_of(),
+                                            refs.view_of(),
+                                            value,
+                                        )
+                                    }
+                                }
+                            },
+                            3 => {
+                                let refs = modifier_refs(mut r, mut ids)?
+                                if r.u32()? != 0 {
+                                    fail packs.err("crystal rotation version")
+                                }
+                                let angle = r.f32()?
+                                let axis = r.u32()?.to_u64()
+                                if axis >= 3 {
+                                    fail packs.err("crystal rotation axis $axis")
+                                }
+                                let individually = r.bool32()?
+                                if enabled {
+                                    if !(ids.complete || (out.geometry.is_empty() && out.triggers.is_empty())) {
+                                        fail packs.err("crystal rotation with an enclosing/parameter id table")
+                                    }
+                                    let selections = packs.crystal_modifiers.select(
+                                        out,
+                                        layers.view_of(),
+                                        refs.view_of(),
+                                    )
+                                    let size: u64 = if individually {
+                                        1
+                                    } else if selections.len() > 1 {
+                                        selections.len()
+                                    } else {
+                                        1
+                                    }
+                                    let offset: u64 = 0
+                                    while offset < selections.len() {
+                                        let end = if offset + size < selections.len() {
+                                            offset + size
+                                        } else {
+                                            selections.len()
+                                        }
+                                        packs.crystal_modifiers.apply(mut out, selections.view_of()[offset..end]) { mut positions =>
+                                            packs.crystal_modifiers.rotate(mut positions, angle, axis)
+                                        }
+                                        offset = end
+                                    }
+                                }
+                            },
+                            12 => {
+                                let refs = modifier_refs(mut r, mut ids)?
+                                let modifier = packs.crystal_deformation.read(mut r, mode)?
+                                if enabled {
+                                    if !ids.complete {
+                                        fail packs.err("crystal deformation with an enclosing/parameter id table in ${ctx.path}")
+                                    }
+                                    try {
+                                        packs.crystal_deformation.apply_layers(
+                                            mut out.geometry,
+                                            layers.view_of(),
+                                            refs.view_of(),
+                                            modifier.clone(),
+                                            false,
+                                        )?
+                                    } catch {
+                                        packs.Error { msg } => fail packs.err("deforming collision layer in ${ctx.path}: $msg"),
+                                    }
+                                    try {
+                                        packs.crystal_deformation.apply_layers(
+                                            mut out.triggers,
+                                            layers.view_of(),
+                                            refs.view_of(),
+                                            modifier.clone(),
+                                            true,
+                                        )?
+                                    } catch {
+                                        packs.Error { msg } => fail packs.err("deforming trigger layer in ${ctx.path}: $msg"),
+                                    }
+                                    try {
+                                        packs.crystal_deformation.apply_layers(
+                                            mut out.visual_geometry,
+                                            visual_layers.view_of(),
+                                            refs.view_of(),
+                                            modifier,
+                                            false,
+                                        )?
+                                    } catch {
+                                        packs.Error { msg } => fail packs.err("deforming visual layer in ${ctx.path}: $msg"),
+                                    }
+                                }
+                            },
+                            15 | 18 => {
+                                let _ = r.u32()?
+                                let nr = r.len()?
+                                for _ in 0..nr {
+                                    let _ = r.u32()?
+                                    let _ = ids.read(mut r)?
+                                }
+                                let version = r.u32()?
+                                if kind == 15 {
+                                    r.skip(20)?
+                                    if version >= 1 {
+                                        let _ = r.f32()?
+                                    }
+                                } else {
+                                    let nn = r.len()?
+                                    for _ in 0..nn {
+                                        let _ = ctx.noderef_skip(mut r)?
+                                    }
+                                    let n5 = r.len()?
+                                    r.skip(n5 * 52)?
+                                }
+                            },
+                            1 => {
+                                let refs = modifier_refs(mut r, mut ids)?
+                                let version = r.u32()?
+                                if version != 0 {
+                                    fail packs.err("crystal smooth subdivision version $version")
+                                }
+                                let levels = r.u32()?
+                                if enabled {
+                                    packs.crystal_subdivision.smooth(mut out, layers.view_of(), refs.view_of(), levels)
+                                }
+                            },
+                            8 => {
+                                let refs = modifier_refs(mut r, mut ids)?
+                                let version = r.u32()?
+                                if version != 0 {
+                                    fail packs.err("crystal subdivision version $version")
+                                }
+                                let _ = r.u32()?
+                                if enabled {
+                                    packs.crystal_subdivision.subdivide(mut out, layers.view_of(), refs.view_of())
+                                }
+                            },
+                            9 => {
+                                let refs = modifier_refs(mut r, mut ids)?
+                                let ch = packs.crystal_modifiers.Chaos.read(mut r)?
+                                if enabled {
+                                    packs.crystal_modifiers.chaos(mut out, layers.view_of(), refs.view_of(), ch)
+                                }
+                            },
+                            5 => {
+                                let refs = modifier_refs(mut r, mut ids)?
+                                let version = r.u32()?
+                                if version != 0 {
+                                    fail packs.err("crystal mirror version $version")
+                                }
+                                let axis = r.u32()?
+                                if axis >= 3 {
+                                    fail packs.err("crystal mirror axis $axis")
+                                }
+                                let distance = r.f32()?
+                                let independently = r.bool32()?
+                                if enabled {
+                                    let m = packs.crystal_modifiers.Mirror {
+                                        axis: axis.to_u64(),
+                                        distance,
+                                        independently,
+                                    }
+                                    packs.crystal_modifiers.mirror(
+                                        mut out,
+                                        mut layers,
+                                        layer_id,
+                                        refs.view_of(),
+                                        m,
+                                    )?
+                                }
+                            },
+                            other => fail packs.err("crystal modifier layer $other needs compilation"),
+                        }
+                    }
+                },
+                0x09003000 => {
+                    let _ = r.u32()?
+                    let g = read_geometry(mut r)?
+                    push_geometry(mut out.visual_geometry, g.clone())
+                    push_geometry(mut out.geometry, move g)
+                },
+                0x09003007 => {
+                    let _ = r.u32()?
+                    let n1 = r.len()?
+                    r.skip(n1 * 4)?
+                    let n2 = r.len()?
+                    r.skip(n2 * 4)?
+                },
+                0x09003006 => {
+                    let v = r.u32()?
+                    let n1 = r.len()?
+                    let stride: u64 = if v == 0 { 8 } else { 4 }
+                    r.skip(n1 * stride)?
+                    if v >= 2 {
+                        let n2 = r.len()?
+                        let _ = optimized_array(mut r, n2, n2)?
+                    }
+                },
+                _ => {
+                    if r.u32()? != 0x534b4950 {
+                        fail packs.err("crystal chunk $chunk not decoded")
+                    }
+                    let n1 = r.len()?
+                    r.skip(n1)?
+                },
+            }
+            let .Some(end_pos) = n.end else {
+                fail packs.err("crystal without end")
+            }
+            if r.pos() > end_pos {
+                fail packs.err("crystal crossed node end")
+            }
+        }
+        out
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+pub fn trigger(c: Crystal) -> packs.surface.Surface fails { packs.Error } {
+    surface(c.materials.view_of(), c.triggers.view_of())?
+}
+
+pub fn face_triangles(size: u64) -> Vec<[u64; 3]> fails { packs.Error } {
+    match size {
+        3 => [[0u64, 1, 2]],
+        4 => [[0u64, 1, 3], [1u64, 2, 3]],
+        n => fail packs.err("crystal polygon with $n vertices needs compilation"),
+    }
+}
+
+pub fn collision(c: Crystal) -> packs.surface.Surface fails { packs.Error } {
+    // The server builds no collision for a crystal without materials. If it has
+    // any, faces without one still collide, as material 0.
+    if c.materials.is_empty() {
+        let empty: [Geometry; 0] = []
+        surface(c.materials.view_of(), empty)?
+    } else {
+        surface(c.materials.view_of(), c.geometry.view_of())?
+    }
+}
+
+@derive(Copy, Eq, Show)
+struct FaceOrder {
+    age: (u32, u32),
+    geom_idx: u64,
+    face_idx: u64,
+}
+
+fn age_ge(a: (u32, u32), b: (u32, u32)) -> bool {
+    a.0 > b.0 || (a.0 == b.0 && a.1 >= b.1)
+}
+
+fn stable_sort_faces_desc(mut order: Vec<FaceOrder>) {
+    let n = order.len()
+    if n <= 1 {
+        return
+    }
+    let aux = Vec.with_capacity<FaceOrder>(n)
+    for _ in 0..n {
+        aux.push(order[0])
+    }
+    let width: u64 = 1
+    while width < n {
+        let left: u64 = 0
+        while left < n {
+            let mid = if left + width < n { left + width } else { n }
+            let right = if left + width * 2 < n { left + width * 2 } else { n }
+            let i = left
+            let j = mid
+            let k = left
+            while i < mid && j < right {
+                if age_ge(order[i].age, order[j].age) {
+                    aux[k] = order[i]
+                    i = i + 1
+                } else {
+                    aux[k] = order[j]
+                    j = j + 1
+                }
+                k = k + 1
+            }
+            while i < mid {
+                aux[k] = order[i]
+                i = i + 1
+                k = k + 1
+            }
+            while j < right {
+                aux[k] = order[j]
+                j = j + 1
+                k = k + 1
+            }
+            for p in left..right {
+                order[p] = aux[p]
+            }
+            left = left + width * 2
+        }
+        width = width * 2
+    }
+}
+
+fn surface(materials: [[u8; 2]], geometry: [Geometry]) -> packs.surface.Surface fails { packs.Error } {
+    let vertices: Vec<[f32; 3]> = []
+    let triangles: Vec<packs.surface.MeshTri> = []
+    let material_slots: Vec<i32> = []
+    let order: Vec<FaceOrder> = []
+    for gi in 0..geometry.len() {
+        let g = geometry[gi]
+        for fi in 0..g.faces.len() {
+            order.push(FaceOrder { age: g.ages[fi], geom_idx: gi, face_idx: fi })
+        }
+    }
+    stable_sort_faces_desc(mut order)
+    for oi in 0..order.len() {
+        let item = order[oi]
+        let g = geometry[item.geom_idx]
+        let face = g.faces[item.face_idx].0
+        let material = g.faces[item.face_idx].1
+        let ids: [u8; 2] = if material < 0 {
+            [0u8, 0u8]
+        } else {
+            let mi = material.to_u64()
+            if mi >= materials.len() {
+                fail packs.err("crystal face material")
+            }
+            materials[mi]
+        }
+        let slot_opt: Option<u64> = .None
+        for si in 0..material_slots.len() {
+            if material_slots[si] == material {
+                slot_opt = .Some(si)
+                break
+            }
+        }
+        let slot: i16 = match slot_opt {
+            .Some(idx) => idx.to_i16(),
+            .None => {
+                material_slots.push(material)
+                (material_slots.len() - 1).to_i16()
+            },
+        }
+        if ids[0] == 28 {
+            continue
+        }
+        let tris = face_triangles(face.len())?
+        for ti in 0..tris.len() {
+            let tri = tris[ti]
+            let indices: [i32; 3] = [0; 3]
+            for k in 0..3u64 {
+                let p = g.positions[face[tri[k]].to_u64()]
+                indices[k] = vertices.len().to_i32()
+                vertices.push(p)
+            }
+            triangles.push(packs.surface.MeshTri { v: indices, flags: ids, material: slot })
+        }
+    }
+    let (welded, remap) = packs.crystal_mesh.weld(vertices.view_of())
+    let kept_tris: Vec<packs.surface.MeshTri> = []
+    for ti in 0..triangles.len() {
+        let t = triangles[ti]
+        let v0 = remap[t.v[0].to_u64()].to_i32()
+        let v1 = remap[t.v[1].to_u64()].to_i32()
+        let v2 = remap[t.v[2].to_u64()].to_i32()
+        if packs.crystal_mesh.keep_triangle(
+            welded[v0.to_u64()],
+            welded[v1.to_u64()],
+            welded[v2.to_u64()],
+        ) {
+            kept_tris.push(packs.surface.MeshTri { v: [v0, v1, v2], flags: t.flags, material: t.material })
+        }
+    }
+    let used = Vec.with_capacity<Option<i32>>(welded.len())
+    for _ in 0..welded.len() {
+        used.push(.None)
+    }
+    vertices = []
+    for ti in 0..kept_tris.len() {
+        for k in 0..3u64 {
+            let idx = kept_tris[ti].v[k].to_u64()
+            let mapped: i32 = match used[idx] {
+                .Some(m) => m,
+                .None => {
+                    let m = vertices.len().to_i32()
+                    vertices.push(welded[idx])
+                    used[idx] = .Some(m)
+                    m
+                },
+            }
+            kept_tris[ti].v[k] = mapped
+        }
+    }
+    let surf: Option<packs.surface.SurfNode> = if !kept_tris.is_empty() {
+        .Some(packs.surface.SurfNode {
+            kind: 7,
+            surf: packs.surface.Surf.Mesh { version: 7, vertices, triangles: kept_tris },
+            gameplay_main_dir: .Some([0.0, 0.0, 1.0]),
+        })
+    } else {
+        .None
+    }
+    let material_ids = Vec.with_capacity<u16>(material_slots.len())
+    for si in 0..material_slots.len() {
+        let slot = material_slots[si]
+        let ids: [u8; 2] = if slot < 0 { [0u8, 0u8] } else { materials[slot.to_u64()] }
+        material_ids.push(ids[0].to_u16() | (ids[1].to_u16() << 8))
+    }
+    packs.surface.Surface {
+        version: 4,
+        surf_version: 2,
+        surf,
+        materials: [],
+        material_ids,
+    }
+}
+
+// =========================================================================
+// Unit tests (ported from crystal.rs)
+// =========================================================================
+
+fn test_push_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+    out.push(((v >> 16) & 0xFF).to_u8())
+    out.push(((v >> 24) & 0xFF).to_u8())
+}
+
+fn test_push_f32(mut out: Vec<u8>, v: f32) {
+    test_push_u32(mut out, std.f32.to_bits(v))
+}
+
+test "unassigned_material_keeps_full_width_face_indices" {
+    let bytes: Vec<u8> = []
+    let hdr: [u32; 6] = [37, 0, 0, 0, 1, 0]
+    for i in 0..6u64 { test_push_u32(mut bytes, hdr[i]) }
+    bytes.push(1u8)
+    let g1: [u32; 4] = [std.u32.MAX, 0, 0, 0]
+    for i in 0..4u64 { test_push_u32(mut bytes, g1[i]) }
+    bytes.push(1u8)
+    let g2: [u32; 3] = [std.u32.MAX, 0, 3]
+    for i in 0..3u64 { test_push_u32(mut bytes, g2[i]) }
+    let vertices: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    for i in 0..9u64 { test_push_f32(mut bytes, vertices[i]) }
+    let g3: [u32; 7] = [0, 0, 2, 1, 0, 0, 6]
+    for i in 0..7u64 { test_push_u32(mut bytes, g3[i]) }
+    for _ in 0..6u64 { bytes.push(0u8) }
+    let mats: [u32; 2] = [1u32, std.u32.MAX]
+    for mi in 0..2u64 {
+        bytes.push(0u8)
+        bytes.push(0u8)
+        bytes.push(1u8)
+        bytes.push(2u8)
+        test_push_u32(mut bytes, mats[mi])
+        bytes.push(0u8)
+    }
+    test_push_u32(mut bytes, 0u32)
+    let reader = gbx.reader.Reader.new(bytes.view_of())
+    let g = read_geometry(mut reader)?
+    assert reader.pos() == bytes.len()
+    assert g.faces == [([0u32, 1, 2], 1i32), ([0u32, 1, 2], -1i32)]
+    assert g.face_groups == [0u64, 0]
+}
+
+test "crystal_without_materials_has_no_collision" {
+    let g = Geometry {
+        positions: [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+        faces: [([0u32, 1, 2], -1i32)],
+        face_uvs: [[[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]]],
+        face_groups: [0u64],
+        group_parents: [0u32],
+        edges: [[0u32, 1], [1, 2], [0, 2]],
+        normals: [[0.0, 1.0, 0.0]],
+        ages: [(0u32, 0u32)],
+    }
+    let c = Crystal {
+        materials: [],
+        geometry: [g.clone()],
+        triggers: [move g],
+        visual_geometry: [],
+    }
+    assert collision(c)?.surf.is_none()
+    assert trigger(c)?.surf.is_some()
+    let c2 = Crystal { materials: [[9u8, 0u8]], ..c }
+    let surf = collision(c2)?
+    assert surf.surf.is_some()
+    assert surf.material_ids == [0u16]
+}
+
+test "translation_uses_independent_visual_indices_and_moves_shared_vertices_once" {
+    let g = Geometry {
+        positions: [[0.0, 0.0, 16.0], [0.0, 0.0, 16.0], [0.0, 0.0, 16.0], [0.0, 0.0, 16.0]],
+        faces: [([0u32, 1, 2], 0i32), ([2u32, 1, 3], 0i32)],
+        face_groups: [0u64, 1],
+        group_parents: [std.u32.MAX, 0],
+        face_uvs: [],
+        normals: [],
+        edges: [],
+        ages: [],
+    }
+    let c = Crystal {
+        materials: [],
+        geometry: [g.clone()],
+        triggers: [],
+        visual_geometry: [g.clone(), move g],
+    }
+    let layers: Vec<packs.crystal_modifiers.Layer> = [packs.crystal_modifiers.Layer {
+        id: .None,
+        groups: [1u32, 2],
+        trigger: false,
+        index: 0,
+    }]
+    let visual: Vec<packs.crystal_modifiers.Layer> = [
+        packs.crystal_modifiers.Layer { id: .None, groups: [0u32], trigger: false, index: 0 },
+        packs.crystal_modifiers.Layer { id: .None, groups: [1u32, 2], trigger: false, index: 1 },
+    ]
+    let refs1: Vec<(u32, Option<str>)> = [(1u32, .None), (2u32, .None)]
+    packs.crystal_modifiers.translate_layers(mut c, layers.view_of(), visual.view_of(), refs1.view_of(), [0.0, 0.0, -32.0])
+    assert c.visual_geometry[0].positions == [[0.0f32, 0.0, 16.0], [0.0, 0.0, 16.0], [0.0, 0.0, 16.0], [0.0, 0.0, 16.0]]
+    assert c.geometry[0].positions == [[0.0f32, 0.0, -16.0], [0.0, 0.0, -16.0], [0.0, 0.0, -16.0], [0.0, 0.0, -16.0]]
+    assert c.visual_geometry[1].positions == c.geometry[0].positions
+
+    let refs2: Vec<(u32, Option<str>)> = [(1u32, .None)]
+    packs.crystal_modifiers.translate_layers(mut c, layers.view_of(), visual.view_of(), refs2.view_of(), [0.0, 0.0, 32.0])
+    assert c.geometry[0].positions == [[0.0f32, 0.0, 16.0], [0.0, 0.0, 16.0], [0.0, 0.0, 16.0], [0.0, 0.0, 16.0]]
+    assert c.visual_geometry[1].positions == c.geometry[0].positions
+}

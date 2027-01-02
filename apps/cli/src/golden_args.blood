@@ -1,0 +1,74 @@
+namespace gearbox_cli.golden
+
+pub struct Selection {
+    pub dir: Option<str> = .None,
+    pub cases: Vec<str> = [],
+}
+
+pub fn Selection.matches(s: Selection, id: str) -> bool {
+    if s.cases.is_empty() {
+        return true
+    }
+    for c in s.cases {
+        if id.contains(c) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Selection.files(s: Selection, dir: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { gearbox_cli.Error } {
+    let all = match try trace.traces(dir) {
+        .Ok(v) => v,
+        .Err(e) => fail gearbox_cli.Error.new("reading traces under $dir: ${e.message}"),
+    }
+    let out: Vec<(str, str)> = []
+    let prefix = if dir.ends_with("/") { dir.clone() } else { "$dir/" }
+    for path in all {
+        let rel = if path.starts_with(prefix) {
+            path[prefix.len()..path.len()].clone()
+        } else {
+            path.clone()
+        }
+        if !rel.ends_with(".trace.zst") {
+            continue
+        }
+        let stem = rel[0..(rel.len() - 10)].clone()
+        let id = stem.replace("\\", "/")
+        if s.matches(id) {
+            out.push((id, path.clone()))
+        }
+    }
+    out
+}
+
+pub struct Workers {
+    pub jobs: u64 = 1,
+    pub timeout_secs: u64 = 900,
+    pub packs: Option<str> = .None,
+}
+
+pub struct CheckOpts {
+    pub maps: Vec<str> = [],
+    pub perturb: Option<(u64, u64)> = .None,
+}
+
+pub fn default_jobs() -> u64 needs { std.tasks.Tasks } {
+    let cores = std.tasks.Tasks.width()
+    if cores > 2 { cores - 2 } else { 1 }
+}
+
+pub fn parse_perturb(value: str) -> (u64, u64) fails { gearbox_cli.Error } {
+    let parts = value.split(":")
+    if parts.len() != 2 {
+        fail gearbox_cli.Error.new("expected TICK:WORD")
+    }
+    let t_opt: Option<u64> = try std.num.parse_u64(parts[0])
+    let w_opt: Option<u64> = try std.num.parse_u64(parts[1])
+    let .Some(tick) = t_opt else { fail gearbox_cli.Error.new("invalid perturb tick") }
+    let .Some(word) = w_opt else { fail gearbox_cli.Error.new("invalid perturb word") }
+    if word >= trace.WORDS {
+        fail gearbox_cli.Error.new("state word out of range")
+    }
+    (tick, word)
+}

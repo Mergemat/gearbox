@@ -1,0 +1,143 @@
+namespace gbx.map
+
+const CLASS_BLOCK_SKIN: u32 = 0x03059000
+
+pub const BLOCK_SIZE: [f32; 3] = [32.0, 8.0, 32.0]
+
+@derive(Copy, Eq, Show)
+pub struct FreeTransform {
+    pub position: [f32; 3],
+    pub rotation: [f32; 3],
+}
+
+pub struct Block {
+    pub name: str,
+    pub dir: u8,
+    pub coord: [i32; 3],
+    pub flags: u32,
+    pub variant: u8,
+    pub sub_variant: u8,
+    pub waypoint: Option<Waypoint>,
+    pub free: Option<FreeTransform>,
+    pub skin: Option<Vec<str>>,
+}
+
+pub fn block_variant(flags: u32) -> u8 {
+    ((flags >> 21) & 0x7F).to_u8()
+}
+
+pub fn Block.is_ground(b: Block) -> bool {
+    (b.flags & (1u32 << 12)) != 0
+}
+
+pub fn Block.is_ghost(b: Block) -> bool {
+    (b.flags & (1u32 << 28)) != 0
+}
+
+pub fn Block.is_free(b: Block) -> bool {
+    (b.flags & (1u32 << 29)) != 0
+}
+
+pub fn read_blocks(mut r: gbx.reader.Reader) -> Vec<Block> fails { gbx.Error } {
+    let n = r.count(12)?
+    let out = Vec.with_capacity<Block>(n)
+    let skins: std.Map<i32, Vec<str>> = std.Map.new()
+    while out.len() < n {
+        let name = r.id()? ?? ""
+        let dir = r.u8()?
+        let c0 = r.u8()?
+        let c1 = r.u8()?
+        let c2 = r.u8()?
+        let flags = r.u32()?
+        if flags == std.u32.MAX {
+            continue
+        }
+        let skin: Option<Vec<str>> = .None
+        if (flags & (1u32 << 15)) != 0 {
+            let _ = r.id()?
+            let index = (r.peek_u32() ?? std.u32.MAX).to_i32()
+            skin = match r.node_ref()? {
+                .Null => .None,
+                .Shared(i) => skins.lookup(i),
+                .New(cls) => {
+                    if cls != CLASS_BLOCK_SKIN {
+                        fail gbx.err("expected node $CLASS_BLOCK_SKIN, got $cls")
+                    }
+                    let strings: Vec<str> = []
+                    read_block_skin(mut r, mut strings)?
+                    skins.insert(index, strings.clone())
+                    .Some(move strings)
+                },
+            }
+        }
+        let waypoint: Option<Waypoint> = .None
+        if (flags & (1u32 << 19)) != 0 {
+            fail gbx.err("block char-physics property not supported")
+        }
+        if (flags & (1u32 << 20)) != 0 {
+            match r.node_ref()? {
+                .Null | .Shared(_) => {},
+                .New(got) => {
+                    if got != CLASS_WAYPOINT {
+                        fail gbx.err("expected node $CLASS_WAYPOINT, got $got")
+                    }
+                    waypoint = .Some(waypoint_property(mut r)?)
+                },
+            }
+        }
+        if (flags & (1u32 << 18)) != 0 {
+            let m = r.len()?
+            for _ in 0..m {
+                let _ = r.i32()?
+                let _ = r.i32()?
+                let k = r.len()?
+                for _ in 0..k {
+                    let _ = r.ident()?
+                }
+            }
+        }
+        if (flags & (1u32 << 17)) != 0 {
+            let _ = r.id()?
+            let _ = r.i32()?
+            let _ = r.i32()?
+        }
+        out.push(Block {
+            name,
+            dir,
+            coord: [c0.to_i32() - 1, c1.to_i32(), c2.to_i32() - 1],
+            flags,
+            variant: (flags & 0x3F).to_u8(),
+            sub_variant: ((flags >> 6) & 0x3F).to_u8(),
+            waypoint,
+            free: .None,
+            skin,
+        })
+    }
+    out
+}
+
+fn read_block_skin(mut r: gbx.reader.Reader, mut out: Vec<str>) fails { gbx.Error } {
+    r.chunks("CGameCtnBlockSkin") { mut r, id, _ =>
+        match id {
+            0x03059000 => {
+                out.push(r.string()?)
+                out.push(r.string()?)
+            },
+            0x03059001 => {
+                out.push(r.string()?)
+                out.push(r.pack_desc()?)
+            },
+            0x03059002 => {
+                out.push(r.string()?)
+                out.push(r.pack_desc()?)
+                out.push(r.pack_desc()?)
+            },
+            0x03059003 => {
+                let _ = r.u32()?
+                out.push(r.pack_desc()?)
+            },
+            _ => return false,
+        }
+        true
+    }?
+}

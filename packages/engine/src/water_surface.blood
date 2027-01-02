@@ -1,0 +1,77 @@
+namespace engine.water.surface
+
+@derive(Copy, Eq, Show)
+pub struct Plane {
+    pub normal: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub offset: f32 = 0.0,
+}
+
+fn plane_through(point: engine.math.Vec3, first: engine.math.Vec3, second: engine.math.Vec3) -> Plane {
+    let normal = engine.math.Vec3.new(
+        second.y * first.z - second.z * first.y,
+        first.x * second.z - second.x * first.z,
+        second.x * first.y - first.x * second.y,
+    )
+    let length_squared = normal.dot_yxz(normal)
+    if length_squared > engine.water.drag.NORMAL_MIN_LENGTH_SQUARED && std.f32.MAX > length_squared {
+        normal = normal.scale(1.0 / std.f32.sqrt(length_squared))
+    }
+    Plane { normal, offset: -normal.dot_yxz(point) }
+}
+
+@derive(Eq, Show)
+pub struct SurfaceGrid {
+    pub planes: Vec<Plane> = [],
+    pub origin: [f32; 2] = [0.0, 0.0],
+    pub size: [u32; 2] = [0, 0],
+    pub inverse_cell: [f32; 2] = [0.0, 0.0],
+    pub cell: [f32; 2] = [0.0, 0.0],
+}
+
+pub fn SurfaceGrid.flat(center: [f32; 2], half: [f32; 2], size: [u32; 2], level: f32) -> SurfaceGrid {
+    let nx = size[0]
+    let nz = size[1]
+    assert nx > 0 && nz > 0
+    let origin: [f32; 2] = [center[0] - half[0], center[1] - half[1]]
+    let cell: [f32; 2] = [(half[0] * 2.0) / nx.to_f32(), (half[1] * 2.0) / nz.to_f32()]
+    let columns = nx + 1
+    let planes = Vec.with_capacity<Plane>((nx.to_u64() * nz.to_u64()) * 2)
+    for row in 0..nz.to_u64() {
+        let first = (row.to_u32()) * nx
+        for _ in 0..nx.to_u64() {
+            let second = first + 1
+            let third = nx + second
+            let fourth = second + columns
+            let a = engine.math.Vec3.new(
+                (first % columns).to_f32() * cell[0] + origin[0],
+                level + 0.0,
+                (first / columns).to_f32() * cell[1] + origin[1],
+            )
+            let b = engine.math.Vec3.new(
+                (second % columns).to_f32() * cell[0] + origin[0],
+                level + 0.0,
+                (second / columns).to_f32() * cell[1] + origin[1],
+            )
+            let c = engine.math.Vec3.new(
+                (third % columns).to_f32() * cell[0] + origin[0],
+                level + 0.0,
+                (third / columns).to_f32() * cell[1] + origin[1],
+            )
+            let d = engine.math.Vec3.new(
+                (fourth % columns).to_f32() * cell[0] + origin[0],
+                level + 0.0,
+                (fourth / columns).to_f32() * cell[1] + origin[1],
+            )
+            planes.push(plane_through(a, b.sub(a), c.sub(a)))
+            planes.push(plane_through(b, d.sub(b), c.sub(b)))
+            first = second
+        }
+    }
+    SurfaceGrid {
+        planes,
+        origin,
+        size,
+        inverse_cell: [1.0 / cell[0], 1.0 / cell[1]],
+        cell,
+    }
+}

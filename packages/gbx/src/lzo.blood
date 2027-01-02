@@ -1,0 +1,240 @@
+namespace gbx.lzo
+
+// LZO1X decompression (compatible with lzokay-native / standard miniLZO).
+
+@inline
+@overflow(wrap)
+fn read_u8(src: [u8], mut ip: u64) -> u8 fails { gbx.Error } {
+    if ip >= src.len() {
+        fail gbx.err("LZO: unexpected end of input")
+    }
+    let b = src[ip]
+    ip = ip + 1
+    b
+}
+
+@inline
+@overflow(wrap)
+fn read_u16_le(src: [u8], mut ip: u64) -> u64 fails { gbx.Error } {
+    if ip > src.len() || src.len() - ip < 2 {
+        fail gbx.err("LZO: unexpected end of input reading u16")
+    }
+    let lo = src[ip].to_u64()
+    let hi = src[ip + 1].to_u64()
+    ip = ip + 2
+    lo | (hi << 8)
+}
+
+@inline
+@overflow(wrap)
+fn copy_literals(src: [u8], mut ip: u64, count: u64, mut out: Vec<u8>) fails { gbx.Error } {
+    if ip > src.len() || count > src.len() - ip {
+        fail gbx.err("LZO: literal run overruns input")
+    }
+    out.push_bytes(src[ip..ip + count])
+    ip = ip + count
+}
+
+@inline
+@overflow(wrap)
+fn copy_match(mut out: Vec<u8>, dist: u64, length: u64) fails { gbx.Error } {
+    let cur_len = out.len()
+    if dist == 0 || dist > cur_len {
+        fail gbx.err("LZO: match distance $dist exceeds output length $cur_len")
+    }
+    let start = cur_len - dist
+    if dist == 1 {
+        let b = out[start]
+        if length >= 8 {
+            let fill: [u8; 64] = [b; 64]
+            let rem = length
+            while rem >= 64 {
+                out.push_bytes(fill)
+                rem = rem - 64
+            }
+            if rem > 0 {
+                out.push_bytes(fill[0..rem])
+            }
+        } else {
+            for _ in 0..length {
+                out.push(b)
+            }
+        }
+        return
+    }
+    if dist >= length && length >= 8 {
+        let buf: [u8; 64] = [0u8; 64]
+        let pos: u64 = 0
+        while pos < length {
+            let rem = length - pos
+            let take = if rem < 64 { rem } else { 64 }
+            for j in 0..take {
+                buf[j] = out[start + pos + j]
+            }
+            out.push_bytes(buf[0..take])
+            pos = pos + take
+        }
+        return
+    }
+    for i in 0..length {
+        let b = out[start + i]
+        out.push(b)
+    }
+}
+
+@overflow(wrap)
+fn read_extra_len(src: [u8], mut ip: u64, base: u64) -> u64 fails { gbx.Error } {
+    let acc: u64 = 0
+    while true {
+        let b = read_u8(src, mut ip)?
+        if b == 0 {
+            acc = acc + 255
+        } else {
+            return acc + base + b.to_u64()
+        }
+    }
+    acc
+}
+
+@overflow(wrap)
+pub fn decompress_all(src: [u8], expected: Option<u64>) -> Vec<u8> fails { gbx.Error } {
+    if src.len() == 0 {
+        fail gbx.err("LZO: empty input")
+    }
+    let cap = match expected {
+        .Some(n) => n,
+        .None => src.len() * 2,
+    }
+    let out = Vec.with_capacity<u8>(cap)
+    let ip: u64 = 0
+
+    // State machine:
+    // 0 = main loop (read next op)
+    // 1 = first_literal_run (after copying >= 4 literals)
+    // 2 = match_state (have op in `t`)
+    // 3 = match_next (copy `lit` trailing literals, then read `t` and go to match_state)
+    let state: u8 = 0
+    let t: u64 = 0
+    let lit: u64 = 0
+
+    let first = read_u8(src, mut ip)?.to_u64()
+    if first > 17 {
+        let n = first - 17
+        copy_literals(src, mut ip, n, mut out)?
+        if n < 4 {
+            t = read_u8(src, mut ip)?.to_u64()
+            state = 2
+        } else {
+            state = 1
+        }
+    } else {
+        t = first
+        if t >= 16 {
+            state = 2
+        } else {
+            // Literal run from initial byte <= 15
+            let n = if t == 0 {
+                read_extra_len(src, mut ip, 15)?
+            } else {
+                t
+            }
+            copy_literals(src, mut ip, n + 3, mut out)?
+            state = 1
+        }
+    }
+
+    while true {
+        if state == 0 {
+            t = read_u8(src, mut ip)?.to_u64()
+            if t >= 16 {
+                state = 2
+            } else {
+                let n = if t == 0 {
+                    read_extra_len(src, mut ip, 15)?
+                } else {
+                    t
+                }
+                copy_literals(src, mut ip, n + 3, mut out)?
+                state = 1
+            }
+        } else if state == 1 {
+            t = read_u8(src, mut ip)?.to_u64()
+            if t >= 16 {
+                state = 2
+            } else {
+                let b = read_u8(src, mut ip)?.to_u64()
+                let dist = 1 + 0x0800 + (t >> 2) + (b << 2)
+                copy_match(mut out, dist, 3)?
+                lit = t & 3
+                if lit == 0 {
+                    state = 0
+                } else {
+                    state = 3
+                }
+            }
+        } else if state == 2 {
+            if t >= 64 {
+                let b = read_u8(src, mut ip)?.to_u64()
+                let dist = 1 + ((t >> 2) & 7) + (b << 3)
+                let length = (t >> 5) + 1
+                copy_match(mut out, dist, length)?
+                lit = t & 3
+            } else if t >= 32 {
+                let base_len = t & 31
+                let length = (if base_len == 0 {
+                    read_extra_len(src, mut ip, 31)?
+                } else {
+                    base_len
+                }) + 2
+                let next = read_u16_le(src, mut ip)?
+                let dist = 1 + (next >> 2)
+                copy_match(mut out, dist, length)?
+                lit = next & 3
+            } else if t >= 16 {
+                let hi = (t & 8) << 11
+                let base_len = t & 7
+                let length = (if base_len == 0 {
+                    read_extra_len(src, mut ip, 7)?
+                } else {
+                    base_len
+                }) + 2
+                let next = read_u16_le(src, mut ip)?
+                let dist = hi + (next >> 2)
+                if dist == 0 {
+                    // End of compressed stream marker (t == 17, next == 0)
+                    if length != 3 {
+                        fail gbx.err("LZO: invalid end-of-stream marker")
+                    }
+                    break
+                }
+                copy_match(mut out, dist + 0x4000, length)?
+                lit = next & 3
+            } else {
+                let b = read_u8(src, mut ip)?.to_u64()
+                let dist = 1 + (t >> 2) + (b << 2)
+                copy_match(mut out, dist, 2)?
+                lit = t & 3
+            }
+            if lit == 0 {
+                state = 0
+            } else {
+                state = 3
+            }
+        } else {
+            // state == 3: match_next
+            copy_literals(src, mut ip, lit, mut out)?
+            t = read_u8(src, mut ip)?.to_u64()
+            state = 2
+        }
+    }
+
+    if ip != src.len() {
+        fail gbx.err("LZO: trailing input bytes (${src.len() - ip} remaining)")
+    }
+    if expected is .Some(n) {
+        if out.len() != n {
+            fail gbx.err("LZO: size mismatch: expected $n, got ${out.len()}")
+        }
+    }
+    out
+}

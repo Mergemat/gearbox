@@ -1,0 +1,665 @@
+namespace world.bodies
+
+const KINEMATIC_PARAMS: u32 = 0x2f0b_6000
+
+struct Skin {
+    materials: Set<str> = Set.new(),
+    replacements: Map<str, str> = Map.new(),
+}
+
+struct BodyPlacement {
+    parent: packs.placement.Iso = packs.placement.IDENTITY,
+    phase: f32 = 0.0,
+    modifier: Option<str> = .None,
+    chain: Vec<packs.assets.Loc> = [],
+}
+
+fn BodyPlacement.mod_refs(p: BodyPlacement) -> Vec<packs.assets.ModifierRef> {
+    match p.modifier {
+        .Some(path) => [packs.assets.ModifierRef { path: path.clone(), folder: .None, keep_track_wall: false }],
+        .None => [],
+    }
+}
+
+@derive(Eq, Hash)
+struct FallbackKey {
+    shape: u32 = 0,
+    bits: [u32; 12] = [0u32; 12],
+}
+
+@derive(Eq, Hash)
+struct DynaModelKey {
+    path: str = "",
+    shape: u32 = 0,
+    cloned: bool = false,
+}
+
+pub struct Decoder {
+    target: engine.ghost.PlaybackTarget,
+    archives: Archives,
+    prefab_has_dyna: Map<str, bool>,
+    animation_ids: Map<str, u32>,
+    models: Map<DynaModelKey, engine.dyna.DynaModel>,
+    skins: Map<str, Skin>,
+    assets: Map<str, packs.prefab.DynaObject>,
+    pub animations: Vec<engine.dyna.kinematic.KinematicModel>,
+    pub bodies: Vec<Instance>,
+    pub omitted: Vec<u64>,
+    fallbacks: Map<FallbackKey, Vec<u64>>,
+    fallbacks_built: bool,
+}
+
+fn default_timing(period: f32, period_max: f32, phase: f32, phase_max: f32) -> bool {
+    period == 1.0 && (period_max < 0.0 || period_max == period) && phase < 0.0 && phase_max < 0.0
+}
+
+fn iso_to_bits(iso: engine.math.Iso) -> [u32; 12] {
+    let arr = iso.to_array()
+    let out: [u32; 12] = [0u32; 12]
+    for i in 0..12u64 {
+        out[i] = std.f32.to_bits(arr[i])
+    }
+    out
+}
+
+pub fn Decoder.new(
+    _map: gbx.map.Map,
+    _ps: packs.packs.PackSet,
+    target: engine.ghost.PlaybackTarget,
+) -> Decoder {
+    Decoder {
+        target,
+        archives: Archives.lazy(),
+        prefab_has_dyna: Map.new(),
+        animation_ids: Map.new(),
+        models: Map.new(),
+        skins: Map.new(),
+        assets: Map.new(),
+        animations: [],
+        bodies: [],
+        omitted: [],
+        fallbacks: Map.new(),
+        fallbacks_built: false,
+    }
+}
+
+fn Decoder.build_fallbacks(mut d: Decoder, specs: [world.statics.items.ItemSpec]) {
+    if d.fallbacks_built {
+        return
+    }
+    d.fallbacks = Map.with_capacity(specs.len())
+    let idx = specs.len()
+    while idx > 0 {
+        idx = idx - 1
+        let fk = FallbackKey { shape: specs[idx].shape, bits: iso_to_bits(specs[idx].transform) }
+        d.fallbacks.push_entry(fk, idx)
+    }
+    d.fallbacks_built = true
+}
+
+fn Decoder.has_dyna_prefab(
+    mut d: Decoder,
+    assets: packs.assets.Assets,
+    path: str,
+    depth: u64,
+) -> bool fails { world.Error } {
+    if depth >= 32 {
+        fail world.Error.new("physics prefab nesting too deep: $path")
+    }
+    if depth == 0 {
+        if d.prefab_has_dyna.lookup(path) is .Some(v) {
+            return v
+        }
+    }
+    let .Some(prefab) = assets.index.prefabs.get_view(path) else {
+        fail world.Error.new("physics prefab absent: $path")
+    }
+    let found = false
+    for i in 0..prefab.ents.len() {
+        match prefab.ents[i].model {
+            .Prefab(child) => {
+                let child_s = child.clone()
+                if d.has_dyna_prefab(assets, child_s, depth + 1)? {
+                    found = true
+                }
+            },
+            .Dyna { dyna_shape: .Some(id), .. } => {
+                if assets.surface(id).surf.is_some() {
+                    found = true
+                }
+            },
+            _ => {},
+        }
+    }
+    if depth == 0 {
+        d.prefab_has_dyna.insert(path.clone(), found)
+    }
+    found
+}
+
+fn Decoder.active(
+    mut d: Decoder,
+    map: gbx.map.Map,
+    ps: packs.packs.PackSet,
+    path: str,
+    model: packs.prefab.NodeLink<packs.prefab.Model>,
+    params: Option<(u32, Vec<u8>)>,
+) -> bool needs { std.sys.Fs } fails { world.Error } {
+    if !d.assets.contains(path) {
+        let obj = match model {
+            .Inline(.DynaObject(o)) => o.clone(),
+            _ => {
+                let bytes = d.archives.read(map, ps, path)?
+                match try packs.map_model.dyna(bytes.view_of(), path) {
+                    .Ok(o) => o,
+                    .Err(e) => fail world.Error.new(e.msg),
+                }
+            },
+        }
+        d.assets.insert(path.clone(), move obj)
+    }
+    let .Some(object) = d.assets.lookup(path) else {
+        fail world.Error.new("missing dyna object $path")
+    }
+    let asset = object.physics
+    let timing: Option<(f32, f32, f32, f32)> = match params {
+        .Some((cls, data)) => {
+            if cls == KINEMATIC_PARAMS {
+                let r = gbx.reader.Reader.new(data.view_of())
+                let ver = match try r.u32() { .Ok(v) => v, .Err(e) => fail world.Error.new(e.msg) }
+                if ver != 2 {
+                    fail world.Error.new("dynamic instance version: $path")
+                }
+                let period = match try r.f32() { .Ok(v) => v, .Err(e) => fail world.Error.new(e.msg) }
+                let _ = match try r.u32() { .Ok(v) => v, .Err(e) => fail world.Error.new(e.msg) }
+                let kin = (match try r.u32() { .Ok(v) => v, .Err(e) => fail world.Error.new(e.msg) }) != 0
+                let period_max = match try r.f32() { .Ok(v) => v, .Err(e) => fail world.Error.new(e.msg) }
+                let phase = match try r.f32() { .Ok(v) => v, .Err(e) => fail world.Error.new(e.msg) }
+                let phase_max = match try r.f32() { .Ok(v) => v, .Err(e) => fail world.Error.new(e.msg) }
+                if kin { .Some((period, period_max, phase, phase_max)) } else { .None }
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+    let .Some((period, period_max, phase, phase_max)) = timing else {
+        let has_dyna_shape = match object.dyna_shape {
+            .Null => false,
+            _ => true,
+        }
+        let dynamic = !object.is_static && asset.animation.is_none() && has_dyna_shape
+        if dynamic && asset.dynamize_on_spawn {
+            fail world.Error.new("non-kinematic dynamic item: $path")
+        }
+        return false
+    }
+    if !default_timing(period, period_max, phase, phase_max) {
+        fail world.Error.new("random or overridden animation timing: $path")
+    }
+    if asset.animation.is_some() && asset.physical_animation {
+        fail world.Error.new("legacy physical location animation: $path")
+    }
+    true
+}
+
+fn find_constraint(
+    prefab: packs.catalog.Prefab,
+    raw: packs.prefab.Prefab,
+    ordinal: u32,
+) -> Option<(u64, str)> fails { world.Error } {
+    for index in 0..prefab.ents.len() {
+        if index >= raw.ents.len() {
+            continue
+        }
+        let .Some((cls, data)) = raw.ents[index].params else { continue }
+        if cls != 0x2f0c_8000 || data.len() != 36 {
+            continue
+        }
+        let words: [u32; 9] = [0u32; 9]
+        for wi in 0..9u64 {
+            let o = wi * 4
+            words[wi] = data[o].to_u32()
+                | (data[o + 1].to_u32() << 8)
+                | (data[o + 2].to_u32() << 16)
+                | (data[o + 3].to_u32() << 24)
+        }
+        if words[1] != std.u32.MAX || words[2] != ordinal {
+            continue
+        }
+        for wi in 3..9u64 {
+            if words[wi] != 0 {
+                fail world.Error.new("offset kinematic constraint")
+            }
+        }
+        let path = match prefab.ents[index].model {
+            .Other { path: .Some(p), .. } => p.clone(),
+            _ => "",
+        }
+        return .Some((index, path))
+    }
+    .None
+}
+
+fn Decoder.skin(
+    mut d: Decoder,
+    map: gbx.map.Map,
+    assets: packs.assets.Assets,
+    ps: packs.packs.PackSet,
+    modifier: str,
+) -> Skin needs { std.sys.Fs } fails { world.Error } {
+    if d.skins.lookup(modifier) is .Some(sk) {
+        return sk
+    }
+    let .Some(info) = assets.index.modifiers.get_view(modifier) else {
+        fail world.Error.new("dynamic modifier absent")
+    }
+    let .Some(path) = info.skin else {
+        fail world.Error.new("inline animation modifier skin")
+    }
+    let bytes = d.archives.read(map, ps, path)?
+    let entries = match try packs.material.skin_files(bytes.view_of()) {
+        .Ok(v) => v,
+        .Err(e) => fail world.Error.new(e.msg),
+    }
+    let sk = Skin {}
+    for (cls, name, fpath) in entries {
+        if cls == 0x0907_9000 {
+            let _ = sk.materials.insert(norm_path(fpath))
+        } else if cls == 0x2f0c_a000 {
+            sk.replacements.insert(norm_path(fpath), "${info.folder}$name.KinematicConstraint.Gbx")
+        }
+    }
+    d.skins.insert(modifier.clone(), sk.clone())
+    sk
+}
+
+fn Decoder.animation(
+    mut d: Decoder,
+    map: gbx.map.Map,
+    ps: packs.packs.PackSet,
+    path_in: str,
+    constraint: packs.prefab.Ent,
+    skin: Option<Skin>,
+) -> u32 needs { std.sys.Fs } fails { world.Error } {
+    let path = match skin {
+        .Some(sk) => sk.replacements.lookup(norm_path(path_in)) ?? path_in.clone(),
+        .None => path_in.clone(),
+    }
+    if d.animation_ids.lookup(path) is .Some(idx) {
+        return idx
+    }
+    let archive = match constraint.model {
+        .Inline(.Kinematic(anim)) => anim.clone(),
+        _ => {
+            let bytes = d.archives.read(map, ps, path)?
+            match try packs.map_model.animation(bytes.view_of()) {
+                .Ok(a) => a,
+                .Err(e) => fail world.Error.new("kinematic $path: ${e.msg}"),
+            }
+        },
+    }
+    let index = d.animations.len().to_u32()
+    d.animations.push(build_animation(archive)?)
+    d.animation_ids.insert(path, index)
+    index
+}
+
+fn Decoder.body(
+    mut d: Decoder,
+    map: gbx.map.Map,
+    assets: packs.assets.Assets,
+    ps: packs.packs.PackSet,
+    mut source: world.statics.packs.PackSource,
+    specs: [world.statics.items.ItemSpec],
+    path: str,
+    index: u64,
+    prefab: packs.catalog.Prefab,
+    raw: packs.prefab.Prefab,
+    placement: BodyPlacement,
+    static_shape: Option<u64>,
+    surface: packs.assets.PlacedSurface,
+    mut dynamic_index: u32,
+) needs { std.sys.Fs } fails { world.Error } {
+    if index >= raw.ents.len() {
+        fail world.Error.new("dynamic entity metadata absent")
+    }
+    let entity = raw.ents[index]
+    if !d.active(map, ps, path, entity.model, entity.params)? {
+        return
+    }
+    let ordinal = dynamic_index
+    dynamic_index = dynamic_index + 1
+    let shape = source.shape(surface)?
+    let skin_opt: Option<Skin> = match placement.modifier {
+        .Some(mp) => .Some(d.skin(map, assets, ps, mp)?),
+        .None => .None,
+    }
+    let anim_opt: Option<u32> = match find_constraint(prefab, raw, ordinal)? {
+        .Some((cidx, apath)) => {
+            let actual = if apath.is_empty() { "$path#constraint$cidx" } else { apath }
+            .Some(d.animation(map, ps, actual, raw.ents[cidx], skin_opt)?)
+        },
+        .None => .None,
+    }
+    let cloned = false
+    if d.target == engine.ghost.PlaybackTarget.Client {
+        if skin_opt is .Some(sk) {
+            if d.assets.lookup(path) is .Some(obj) {
+                let mats = d.archives.visual_materials(map, ps, path, obj.mesh)?
+                for mp in mats {
+                    if sk.materials.contains(norm_path(mp)) {
+                        cloned = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let mkey = DynaModelKey { path: path.clone(), shape, cloned }
+    let model = match d.models.lookup(mkey) {
+        .Some(m) => m,
+        .None => {
+            let mass: f32 = match d.assets.lookup(path) {
+                .Some(o) => o.physics.mass,
+                .None => 1.0,
+            }
+            let m = build_body(mut source.shapes, shape, mass, cloned)?
+            d.models.insert(move mkey, m)
+            m
+        },
+    }
+    let raw_tr = packs.placement.transform(packs.placement.compose(
+        placement.parent,
+        world.statics.packs.chain_iso(placement.chain.view_of()),
+    ))
+    let arr: [f32; 12] = [0.0f32; 12]
+    for k in 0..12u64 {
+        arr[k] = std.f32.from_bits(raw_tr[k])
+    }
+    let raw_base = engine.math.Iso.from_array(arr)
+    if static_shape is .Some(sid) {
+        let mrefs = placement.mod_refs()
+        let surf = assets.place(sid, packs.assets.Role.DynaStaticShape, [], mrefs.view_of())
+        if surf.surface.surf.is_some() {
+            d.build_fallbacks(specs)
+            let sh = source.shape(surf)?
+            let fk = FallbackKey { shape: sh, bits: iso_to_bits(raw_base) }
+            let omitted_opt: Option<u64> = .None
+            let _ = d.fallbacks.modify(fk) { mut list =>
+                if (try list.pop()) is .Ok(v) {
+                    omitted_opt = .Some(v)
+                }
+            }
+            let .Some(omitted_idx) = omitted_opt else {
+                fail world.Error.new("dynamic static fallback absent: $path")
+            }
+            d.omitted.push(omitted_idx)
+        }
+    }
+    let final_place = if anim_opt.is_some() {
+        engine.math.ISO_IDENTITY.inv_mul(raw_base)
+    } else {
+        raw_base
+    }
+    d.bodies.push(Instance {
+        model,
+        shape,
+        animation: anim_opt,
+        phase: placement.phase,
+        placement: final_place,
+    })
+}
+
+fn Decoder.prefab(
+    mut d: Decoder,
+    map: gbx.map.Map,
+    assets: packs.assets.Assets,
+    ps: packs.packs.PackSet,
+    mut source: world.statics.packs.PackSource,
+    specs: [world.statics.items.ItemSpec],
+    path: str,
+    placement: BodyPlacement,
+    depth: u64,
+    mut dynamic_index: u32,
+) needs { std.sys.Fs } fails { world.Error } {
+    if depth >= 32 {
+        fail world.Error.new("physics prefab nesting too deep: $path")
+    }
+    let .Some(prefab) = assets.index.prefabs.get_view(path) else {
+        fail world.Error.new("physics prefab absent: $path")
+    }
+    let has_physics = false
+    for i in 0..prefab.ents.len() {
+        if prefab.ents[i].model is .Dyna { dyna_shape: .Some(id), .. } {
+            if assets.surface(id).surf.is_some() {
+                has_physics = true
+                break
+            }
+        }
+    }
+    let raw_opt: Option<packs.prefab.Prefab> = if has_physics {
+        .Some(d.archives.prefab(map, ps, path)?)
+    } else {
+        .None
+    }
+    for index in 0..prefab.ents.len() {
+        let entity = prefab.ents[index]
+        let chain = placement.chain.clone()
+        chain.push(packs.assets.Loc { rotation: entity.rotation, position: entity.position })
+        let nested = BodyPlacement {
+            parent: placement.parent,
+            phase: placement.phase,
+            modifier: placement.modifier.clone(),
+            chain,
+        }
+        match entity.model {
+            .Prefab(child) => {
+                let child_s = child.clone()
+                d.prefab(map, assets, ps, mut source, specs, child_s, nested, depth + 1, mut dynamic_index)?
+            },
+            .Dyna { dyna_shape: .Some(id), static_shape, source: asset_src, .. } => {
+                if assets.surface(id).surf.is_none() {
+                    continue
+                }
+                let mrefs = placement.mod_refs()
+                let surf = assets.place(id, packs.assets.Role.DynaShape, [], mrefs.view_of())
+                let .Some(raw) = raw_opt else {
+                    fail world.Error.new("dynamic prefab archive absent")
+                }
+                let apath: str = match asset_src {
+                    .Some(s) => s.clone(),
+                    .None => "$path#ent$index",
+                }
+                d.body(map, assets, ps, mut source, specs, apath, index, prefab, raw, nested, static_shape, surf, mut dynamic_index)?
+            },
+            _ => {},
+        }
+    }
+}
+
+fn block_prefab(
+    assets: packs.assets.Assets,
+    env: str,
+    key: world.statics.model.BlockKey,
+) -> Option<str> fails { world.Error } {
+    let asset = match assets.block_in(key.name, env) {
+        .Block(a) => a,
+        .Null => return .None,
+        .Missing => fail world.Error.new("dynamic block asset absent"),
+    }
+    let (_, pf) = key.resolve(asset)?
+    pf
+}
+
+pub fn Decoder.traverse(
+    mut d: Decoder,
+    map: gbx.map.Map,
+    assets: packs.assets.Assets,
+    ps: packs.packs.PackSet,
+    mut source: world.statics.packs.PackSource,
+    specs: [world.statics.items.ItemSpec],
+) needs { std.sys.Fs } fails { world.Error } {
+    for pass in 0..2u64 {
+        let count = if pass == 0 { map.blocks.len() } else { map.baked_blocks.len() }
+        for bi in 0..count {
+            let block = if pass == 0 { map.blocks[bi] } else { map.baked_blocks[bi] }
+            let key = world.statics.model.BlockKey.of(block)
+            let .Some(pf) = block_prefab(assets, source.env, key)? else { continue }
+            if !source.catalog.contains(key) {
+                fail world.Error.new("dynamic block placement absent")
+            }
+            if !d.has_dyna_prefab(assets, pf, 0)? {
+                continue
+            }
+            let .Some(geom) = source.catalog.geometry(key) else {
+                fail world.Error.new("dynamic block placement absent")
+            }
+            let pl = BodyPlacement {
+                parent: world.statics.model.block_iso_with(block, geom),
+                phase: 0.0,
+                modifier: .None,
+                chain: [],
+            }
+            let dyn_i: u32 = 0
+            d.prefab(map, assets, ps, mut source, specs, pf, pl, 0, mut dyn_i)?
+        }
+    }
+    for item in map.items {
+        let .Some(name) = item.model else {
+            fail world.Error.new("dynamic item without model")
+        }
+        let .Some(path) = assets.find_anchored_item(item, source.env) else {
+            fail world.Error.new("dynamic item asset absent")
+        }
+        let .Some(cat_item) = assets.index.items.get_view(path) else {
+            fail world.Error.new("dynamic item asset absent")
+        }
+        let modifier = cat_item.material_modifier.clone()
+        let models = cat_item.models_for((item.flags >> 8).to_u64())
+        for mi in 0..models.len() {
+            let m = models[mi]
+            if m is .Dyna { dyna_shape: .Some(id), source: asset_opt, .. } {
+                if assets.surface(id).surf.is_some() {
+                    let .Some(asset_path) = asset_opt else {
+                        fail world.Error.new("direct dynamic item asset absent")
+                    }
+                    if d.active(map, ps, asset_path, packs.prefab.NodeLink.Null, .None)? {
+                        fail world.Error.new("direct dynamic item animation: $name")
+                    }
+                }
+            }
+            if m is .Prefab(pf) {
+                if !d.has_dyna_prefab(assets, pf, 0)? {
+                    continue
+                }
+                let pl = BodyPlacement {
+                    parent: world.statics.anchored.item_iso(item),
+                    phase: item.anim_phase.to_f32() * 0.125,
+                    modifier: modifier.clone(),
+                    chain: [],
+                }
+                let dyn_i: u32 = 0
+                d.prefab(map, assets, ps, mut source, specs, pf, pl, 0, mut dyn_i)?
+            }
+        }
+    }
+    if world.statics.packs.decoration(assets, map) is .Some(deco) {
+        if deco.map.is_some() {
+            let .Some(size) = deco.map_size else {
+                fail world.Error.new("decoration without map dimensions")
+            }
+            let location = world.statics.decoration.deco_location(size, deco.size)
+            for (bname, direction, coord, flags) in deco.blocks {
+                let key = world.statics.model.BlockKey {
+                    name: bname.clone(),
+                    flags,
+                    variant: (flags & 0x3f).to_u8(),
+                    sub_variant: ((flags >> 6) & 0x3f).to_u8(),
+                    has_waypoint: false,
+                }
+                let .Some(pf) = block_prefab(assets, source.env, key)? else { continue }
+                if !source.catalog.contains(key) {
+                    fail world.Error.new("decoration dynamic geometry absent")
+                }
+                if !d.has_dyna_prefab(assets, pf, 0)? {
+                    continue
+                }
+                let .Some(geom) = source.catalog.geometry(key) else {
+                    fail world.Error.new("decoration dynamic geometry absent")
+                }
+                let pl = BodyPlacement {
+                    parent: packs.placement.grid_iso_in(
+                        world.statics.decoration.DECO_CELL,
+                        .Some(location),
+                        coord,
+                        direction.to_u32(),
+                        geom.size,
+                        geom.offset,
+                    ),
+                    phase: 0.0,
+                    modifier: .None,
+                    chain: [],
+                }
+                let dyn_i: u32 = 0
+                d.prefab(map, assets, ps, mut source, specs, pf, pl, 0, mut dyn_i)?
+            }
+        }
+    }
+}
+
+pub fn build(
+    map: gbx.map.Map,
+    assets: world.statics.MapAssets,
+) -> Built needs { std.sys.Fs } fails { world.Error } {
+    build_for(map, assets, engine.ghost.PlaybackTarget.Client)?
+}
+
+pub fn build_for_with_catalog(
+    map: gbx.map.Map,
+    assets: packs.assets.Assets,
+    ps: packs.packs.PackSet,
+    move catalog: world.statics.model.Catalog,
+    item_wps: [Option<str>],
+    target: engine.ghost.PlaybackTarget,
+) -> Built needs { std.sys.Fs } fails { world.Error } {
+    let (source, items) = world.statics.build.static_items_with_catalog(map, assets, move catalog, item_wps)?
+    let decoder = Decoder.new(map, ps, target)
+    decoder.traverse(map, assets, ps, mut source, items.view_of())?
+    let selection = Selection { omitted_items: decoder.omitted }
+    let effects = std.mem.replace(mut source.gameplay, Map.new())
+    let prepared: Set<u32> = Set.new()
+    for body in decoder.bodies {
+        world.statics.shapes.prepare(mut source.shapes, body.shape, mut prepared)
+    }
+    let statics = world.statics.finish(map, move source, move items, selection)?
+    let gates = world.gameplay.gates.build(statics, effects)?
+    Built {
+        statics,
+        selection,
+        gates,
+        animations: decoder.animations,
+        instances: decoder.bodies,
+    }
+}
+
+pub fn build_for(
+    map: gbx.map.Map,
+    assets: world.statics.MapAssets,
+    target: engine.ghost.PlaybackTarget,
+) -> Built needs { std.sys.Fs } fails { world.Error } {
+    let catalog = assets.geometry(map)?
+    let item_wps = world.statics.spawn.item_waypoint_tags(map, assets.assets, assets.packs)?
+    build_for_with_catalog(map, assets.assets, assets.packs, move catalog, item_wps.view_of(), target)?
+}
+
+test "only_default_animation_timing_is_supported" {
+    assert default_timing(1.0, -1.0, -1.0, -1.0)
+    assert default_timing(1.0, 1.0, -1.0, -1.0)
+    assert !default_timing(1.0, 1.0001, -1.0, -1.0)
+    assert !default_timing(1.0, 0.5, -1.0, -1.0)
+    assert !default_timing(2.0, 2.0, -1.0, -1.0)
+    assert !default_timing(1.0, 1.0, 0.0, -1.0)
+    assert !default_timing(1.0, 1.0, -1.0, 0.0)
+    assert !default_timing(1.0, std.f32.NAN, -1.0, -1.0)
+}

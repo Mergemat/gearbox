@@ -1,0 +1,84 @@
+namespace engine.shape
+
+pub fn scale_shape(mut state: engine.world.State, shape_id: engine.ids.ShapeId, scale: f32) {
+    match shape_id {
+        .Sphere(id) => {
+            let idx = id.index()
+            state.sphere_shape[idx].radius = state.sphere_shape[idx].radius * scale
+        },
+        .Ellipsoid(id) => {
+            let idx = id.index()
+            state.ellipsoid_shape[idx].radii = engine.math.Vec3.scale_l(scale, state.ellipsoid_shape[idx].radii)
+        },
+        .Owned(id) => {
+            let idx = id.index()
+            let children: Vec<engine.ids.ShapeId> = []
+            let geom = std.mem.replace(
+                mut state.owned_shape[idx].geometry,
+                engine.static_world.Geometry.Convex(engine.static_world.Convex {}),
+            )
+            state.owned_shape[idx].geometry = match move geom {
+                .Mesh(mesh) => {
+                    let i: u64 = 0
+                    while i < mesh.vertices.len() {
+                        mesh.vertices[i] = engine.math.Vec3.scale_l(scale, mesh.vertices[i])
+                        i = i + 1
+                    }
+                    .Mesh(move mesh)
+                },
+                .Compound(compound) => {
+                    let i: u64 = 0
+                    while i < compound.locations.len() {
+                        compound.locations[i].pos = engine.math.Vec3.scale_l(scale, compound.locations[i].pos)
+                        i = i + 1
+                    }
+                    let j: u64 = 0
+                    while j < compound.children.len() {
+                        children.push(compound.children[j])
+                        j = j + 1
+                    }
+                    .Compound(move compound)
+                },
+                .Convex(c) => .Convex(move c),
+            }
+            let k: u64 = 0
+            while k < children.len() {
+                scale_shape(mut state, children[k], scale)
+                k = k + 1
+            }
+        },
+        .Compound(id) => {
+            let idx = id.index()
+            let base = state.compound_instance[idx].base
+            scale_shape(mut state, base, scale)
+            scale_positions(mut state.compound_instance[idx].transforms, scale)
+        },
+        .Shared(_) => {
+            assert false
+        },
+        .Box(_) => {},
+    }
+}
+
+fn scale_positions(mut transforms: Vec<engine.math.Iso>, scale: f32) {
+    let i: u64 = 0
+    while i < transforms.len() {
+        transforms[i].pos = engine.math.Vec3.scale_l(scale, transforms[i].pos)
+        i = i + 1
+    }
+}
+
+pub fn scale_point(iso: engine.math.Iso, scale: f32, p: engine.math.Vec3) -> engine.math.Vec3 {
+    let d = p.sub(iso.pos)
+    let r = iso.rot
+    let l = engine.math.Vec3.new(
+        (r.rows[0].x * d.x + r.rows[1].x * d.y + r.rows[2].x * d.z) * scale,
+        (r.rows[0].y * d.x + r.rows[1].y * d.y + r.rows[2].y * d.z) * scale,
+        (r.rows[0].z * d.x + r.rows[1].z * d.y + r.rows[2].z * d.z) * scale,
+    )
+    engine.math.Vec3.new(
+        l.y * r.rows[0].y + l.x * r.rows[0].x + l.z * r.rows[0].z + iso.pos.x,
+        l.y * r.rows[1].y + l.x * r.rows[1].x + l.z * r.rows[1].z + iso.pos.y,
+        l.y * r.rows[2].y + l.x * r.rows[2].x + l.z * r.rows[2].z + iso.pos.z,
+    )
+}

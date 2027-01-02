@@ -1,0 +1,56 @@
+namespace search.session
+
+pub trait Origin {
+    fn native(o: Self) -> engine.session.Session fails { search.Error }
+}
+
+impl Origin for engine.session.Session {
+    fn native(o: engine.session.Session) -> engine.session.Session fails { search.Error } {
+        o.clone()
+    }
+}
+
+pub struct SavedOrigin {
+    pub base: engine.session.Session = engine.session.Session {},
+    pub saved: engine.session.Savestate = engine.session.Savestate {},
+}
+
+impl Origin for SavedOrigin {
+    fn native(o: SavedOrigin) -> engine.session.Session fails { search.Error } {
+        let s = o.base.clone()
+        s.restore(o.saved)
+        s
+    }
+}
+
+pub struct PlacedOrigin<O: Origin> {
+    pub origin: O,
+    pub placement: search.pose.Placement = search.pose.Placement {},
+}
+
+impl<O: Origin> Origin for PlacedOrigin<O> {
+    fn native(o: PlacedOrigin<O>) -> engine.session.Session fails { search.Error } {
+        let s = o.origin.native()?
+        search.pose.place(mut s, o.placement)?
+        s
+    }
+}
+
+pub fn open(
+    packs: str,
+    map: str,
+    inputs: Option<run.Run>,
+) -> engine.session.Session needs { std.sys.Fs, std.sys.Env } fails { search.Error } {
+    let t0: i32 = match inputs {
+        .Some(t) => t.t0,
+        .None => -1500,
+    }
+    let seed: Option<u32> = match inputs {
+        .Some(t) => t.seed,
+        .None => .None,
+    }
+    match try world.session.open_file(map, packs, world.session.OpenOptions { t0, seed, car: .None }) {
+        .Ok(s) => s,
+        .Err(e) => fail search.Error.new("opening ${map}: ${e.message}"),
+    }
+}

@@ -1,0 +1,617 @@
+namespace packs.crystal_voxels
+
+@derive(Copy, Eq, Show)
+struct Voxel {
+    material: i32,
+    index: u64,
+    group: u64,
+}
+
+@derive(Eq)
+pub struct Voxels {
+    size: [u64; 3],
+    width: f32,
+    origin: [f32; 3],
+    cells: Vec<Voxel>,
+    pub visible: bool,
+    pub collidable: bool,
+    groups: u64,
+}
+
+fn index(p: [u64; 3], size: [u64; 3]) -> u64 {
+    (p[0] * size[1] + p[1]) * size[2] + p[2]
+}
+
+fn f32_total_key(x: f32) -> i32 {
+    let bits = std.f32.to_bits(x).to_i32()
+    let mask = ((bits >> 31).to_u32() >> 1).to_i32()
+    bits ^ mask
+}
+
+@overflow(wrap)
+fn wrap_sub_u64(a: u64, b: u64) -> u64 {
+    a - b
+}
+
+fn near(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b)
+        <= packs.reader_math.maxss(
+            1.0,
+            packs.reader_math.maxss(std.f32.abs(a), std.f32.abs(b)),
+        ) * 0.00001
+}
+
+pub fn Voxels.read(mut r: gbx.reader.Reader) -> Voxels fails { packs.Error } {
+    try {
+        let version = r.u32()?
+        if version < 6 || version > 8 {
+            fail packs.err("crystal voxel version $version")
+        }
+        let s0 = r.len()?
+        let s1 = r.len()?
+        let s2 = r.len()?
+        let size: [u64; 3] = [s0, s1, s2]
+        if s0 == 0 || s1 == 0 || s2 == 0 {
+            fail packs.err("crystal voxel dimensions")
+        }
+        let width = r.f32()?
+        let origin = r.vec3()?
+        let _ = r.u32()?
+        if version == 8 {
+            let t0 = r.vec3()?
+            let t1 = r.vec3()?
+            let t2 = r.vec3()?
+            let t3 = r.vec3()?
+            let is_identity = t0 == [1.0f32, 0.0, 0.0]
+                && t1 == [0.0f32, 1.0, 0.0]
+                && t2 == [0.0f32, 0.0, 1.0]
+                && t3 == [0.0f32, 0.0, 0.0]
+            if !is_identity {
+                fail packs.err("unsupported crystal voxel transform")
+            }
+        }
+        let prod = s0 * s1 * s2
+        let cells: Vec<Voxel> = []
+        let n_mats = r.len()?
+        for _ in 0..n_mats {
+            let material = (r.u32()? & 0x7fff_ffff).to_i32()
+            let n_cells = r.len()?
+            for _ in 0..n_cells {
+                let idx = r.u32()?.to_u64()
+                if idx >= prod {
+                    fail packs.err("crystal voxel index")
+                }
+                let _ = r.u32()?
+                if version >= 7 {
+                    r.skip(4)?
+                }
+                cells.push(Voxel { material, index: idx, group: std.u64.MAX })
+            }
+        }
+        let visible = r.bool32()?
+        let collidable = r.bool32()?
+        let groups = r.len()?
+        let out = Voxels { size, width, origin, cells, visible, collidable, groups }
+        let lookup = out.lookup()
+        let visited = Vec.with_capacity<bool>(lookup.len())
+        for _ in 0..lookup.len() {
+            visited.push(false)
+        }
+        for group in 0..groups {
+            let start_u32 = r.u32()?
+            if start_u32 != std.u32.MAX {
+                let start = start_u32.to_u64()
+                if start >= lookup.len() {
+                    fail packs.err("crystal voxel group start $start")
+                }
+                let comp = out.component(start, lookup.view_of(), mut visited)
+                for ci in 0..comp.len() {
+                    out.cells[comp[ci]].group = group
+                }
+            }
+        }
+        if out.groups == 0 && !out.cells.is_empty() {
+            for i in 0..out.cells.len() {
+                if out.cells[i].group == std.u64.MAX {
+                    let comp = out.component(out.cells[i].index, lookup.view_of(), mut visited)
+                    for ci in 0..comp.len() {
+                        out.cells[comp[ci]].group = out.groups
+                    }
+                    out.groups = out.groups + 1
+                }
+            }
+        }
+        out
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn Voxels.lookup(v: Voxels) -> Vec<u64> {
+    let prod = v.size[0] * v.size[1] * v.size[2]
+    let lookup = Vec.with_capacity<u64>(prod)
+    for _ in 0..prod {
+        lookup.push(std.u64.MAX)
+    }
+    for i in 0..v.cells.len() {
+        lookup[v.cells[i].index] = i
+    }
+    lookup
+}
+
+fn Voxels.component(v: Voxels, start: u64, lookup: [u64], mut visited: Vec<bool>) -> Vec<u64> {
+    if lookup[start] == std.u64.MAX {
+        return []
+    }
+    let queue: Vec<u64> = [start]
+    visited[start] = true
+    let at: u64 = 0
+    let dirs: [i64; 2] = [-1, 1]
+    while at < queue.len() {
+        let i = queue[at]
+        let p: [u64; 3] = [
+            i / (v.size[1] * v.size[2]),
+            (i / v.size[2]) % v.size[1],
+            i % v.size[2],
+        ]
+        for axis in 0..3u64 {
+            for di in 0..2u64 {
+                let direction = dirs[di]
+                let n = p[axis].to_i64() + direction
+                if n < 0 || n >= v.size[axis].to_i64() {
+                    continue
+                }
+                let q = p
+                q[axis] = n.to_u64()
+                let j = index(q, v.size)
+                if lookup[j] != std.u64.MAX && !visited[j] {
+                    visited[j] = true
+                    queue.push(j)
+                }
+            }
+        }
+        at = at + 1
+    }
+    let res = Vec.with_capacity<u64>(queue.len())
+    for qi in 0..queue.len() {
+        let idx = queue[qi]
+        visited[idx] = false
+        res.push(lookup[idx])
+    }
+    res
+}
+
+fn reverse_vec<T>(mut v: Vec<T>) {
+    let n = v.len()
+    let i: u64 = 0
+    while i * 2 < n {
+        let j = n - 1 - i
+        if i != j {
+            v.swap(i, j)
+        }
+        i = i + 1
+    }
+}
+
+pub fn Voxels.compile(v: Voxels) -> packs.crystal.Geometry fails { packs.Error } {
+    let size: [u64; 3] = [v.size[0] + 1, v.size[1] + 1, v.size[2] + 1]
+    let lookup = v.lookup()
+    let lat_len = size[0] * size[1] * size[2]
+    let lattice = Vec.with_capacity<Vec<(u32, [f32; 3])>>(lat_len)
+    for _ in 0..lat_len {
+        lattice.push([])
+    }
+    let positions: Vec<[f32; 3]> = []
+    let adjacent: Vec<Vec<(u32, u64)>> = []
+    let edges: Vec<[u32; 2]> = []
+    let faces: Vec<(Vec<u32>, i32)> = []
+    let face_groups: Vec<u64> = []
+    let deltas: [[i64; 3]; 8] = [
+        [-1, -1, -1],
+        [0, -1, -1],
+        [0, -1, 0],
+        [-1, -1, 0],
+        [-1, 0, -1],
+        [0, 0, -1],
+        [0, 0, 0],
+        [-1, 0, 0],
+    ]
+    for x in 0..size[0] {
+        for y in 0..size[1] {
+            for z in 0..size[2] {
+                let p: [u64; 3] = [x, y, z]
+                let mask: u64 = 0
+                for bit in 0..8u64 {
+                    let d = deltas[bit]
+                    let q0 = p[0].to_i64() + d[0]
+                    let q1 = p[1].to_i64() + d[1]
+                    let q2 = p[2].to_i64() + d[2]
+                    if q0 >= 0
+                        && q0 < v.size[0].to_i64()
+                        && q1 >= 0
+                        && q1 < v.size[1].to_i64()
+                        && q2 >= 0
+                        && q2 < v.size[2].to_i64()
+                    {
+                        let idx = index([q0.to_u64(), q1.to_u64(), q2.to_u64()], v.size)
+                        if lookup[idx] != std.u64.MAX {
+                            mask = mask | (1u64 << bit)
+                        }
+                    }
+                }
+                if mask == 0 || mask == 255 {
+                    continue
+                }
+                let c = packs.crystal_voxel_cases.CASES[mask]
+                let cell = index(p, size)
+                for pi in 0..c.point_count {
+                    let label = c.points[pi]
+                    let id = positions.len().to_u32()
+                    let local: [f32; 3] = [
+                        (x.to_f32() - v.size[0].to_f32() * 0.5) * v.width,
+                        y.to_f32() * v.width,
+                        (z.to_f32() - v.size[2].to_f32() * 0.5) * v.width,
+                    ]
+                    positions.push([
+                        local[0] + v.origin[0],
+                        local[1] + v.origin[1],
+                        local[2] + v.origin[2],
+                    ])
+                    adjacent.push([])
+                    lattice[cell].push((id, label))
+                }
+                for side in 0..6u64 {
+                    let link = c.links[side]
+                    let axis = side % 3
+                    if link < 0 || p[axis] == 0 {
+                        continue
+                    }
+                    let q = p
+                    q[axis] = q[axis] - 1
+                    let label = c.points[link.to_u64()]
+                    let shifted = label
+                    shifted[axis] = shifted[axis] + 1.0
+                    let prev_cell = index(q, size)
+                    let prev_list = lattice[prev_cell]
+                    if prev_list.is_empty() {
+                        fail packs.err("crystal voxel connection")
+                    }
+                    let best_prev = prev_list[0].0
+                    let best_key: i32 = {
+                        let lv = prev_list[0].1
+                        lv[axis] = lv[axis] - 1.0
+                        let dist = (std.f32.abs(shifted[1] - lv[1]) + std.f32.abs(shifted[0] - lv[0]))
+                            + std.f32.abs(shifted[2] - lv[2])
+                        f32_total_key(dist)
+                    }
+                    for li in 1..prev_list.len() {
+                        let lv = prev_list[li].1
+                        lv[axis] = lv[axis] - 1.0
+                        let dist = (std.f32.abs(shifted[1] - lv[1]) + std.f32.abs(shifted[0] - lv[0]))
+                            + std.f32.abs(shifted[2] - lv[2])
+                        let k = f32_total_key(dist)
+                        if k < best_key {
+                            best_key = k
+                            best_prev = prev_list[li].0
+                        }
+                    }
+                    let previous = best_prev
+                    let cur_opt: Option<u32> = .None
+                    for li in 0..lattice[cell].len() {
+                        let (cid, cv) = lattice[cell][li]
+                        let ok = true
+                        for a in 0..3u64 {
+                            let target = if a == axis { shifted[a] - 1.0 } else { shifted[a] }
+                            if !near(cv[a], target) {
+                                ok = false
+                                break
+                            }
+                        }
+                        if ok {
+                            cur_opt = .Some(cid)
+                            break
+                        }
+                    }
+                    let .Some(current) = cur_opt else {
+                        fail packs.err("crystal voxel point")
+                    }
+                    let exists = false
+                    let prev_adj = adjacent[previous.to_u64()]
+                    for ai in 0..prev_adj.len() {
+                        if prev_adj[ai].0 == current {
+                            exists = true
+                            break
+                        }
+                    }
+                    if !exists {
+                        let pc = positions[current.to_u64()]
+                        let pp = positions[previous.to_u64()]
+                        let delta: [f32; 3] = [
+                            std.f32.abs(pc[0] - pp[0]),
+                            std.f32.abs(pc[1] - pp[1]),
+                            std.f32.abs(pc[2] - pp[2]),
+                        ]
+                        let direction: u64 = if delta[1] > delta[0] {
+                            if delta[1] < delta[2] { 2 } else { 1 }
+                        } else if delta[0] < delta[2] {
+                            2
+                        } else {
+                            0
+                        }
+                        adjacent[previous.to_u64()].push((current, direction))
+                        adjacent[current.to_u64()].push((previous, direction))
+                        edges.push([previous, current])
+                    }
+                }
+                for axis in 0..3u64 {
+                    let sign = c.faces[axis]
+                    if sign == 0 {
+                        continue
+                    }
+                    let sign_f = sign.to_f32()
+                    let cur_list = lattice[cell]
+                    if cur_list.is_empty() {
+                        fail packs.err("crystal voxel face point")
+                    }
+                    let best_rep = cur_list[0].0
+                    let best_key = f32_total_key(std.f32.abs(cur_list[0].1[axis] - sign_f))
+                    for li in 1..cur_list.len() {
+                        let k = f32_total_key(std.f32.abs(cur_list[li].1[axis] - sign_f))
+                        if k < best_key {
+                            best_key = k
+                            best_rep = cur_list[li].0
+                        }
+                    }
+                    let representative = best_rep
+                    let neighbors = adjacent[representative.to_u64()]
+                    let a = (axis + 1) % 3
+                    let b = (axis + 2) % 3
+                    let first_opt: Option<u32> = .None
+                    let ni = neighbors.len()
+                    while ni > 0 {
+                        ni = ni - 1
+                        if neighbors[ni].1 == a {
+                            first_opt = .Some(neighbors[ni].0)
+                            break
+                        }
+                    }
+                    let .Some(first) = first_opt else {
+                        fail packs.err("crystal voxel face edge")
+                    }
+                    let last_opt: Option<u32> = .None
+                    ni = neighbors.len()
+                    while ni > 0 {
+                        ni = ni - 1
+                        if neighbors[ni].1 == b {
+                            last_opt = .Some(neighbors[ni].0)
+                            break
+                        }
+                    }
+                    let .Some(last) = last_opt else {
+                        fail packs.err("crystal voxel face edge")
+                    }
+                    let diag_opt: Option<u32> = .None
+                    for k in 0..neighbors.len() {
+                        let (nv, direction) = neighbors[k]
+                        let other: Option<u64> = if direction == a {
+                            .Some(b)
+                        } else if direction == b {
+                            .Some(a)
+                        } else {
+                            .None
+                        }
+                        if other is .Some(o) {
+                            let nadj = adjacent[nv.to_u64()]
+                            for m in 0..nadj.len() {
+                                if nadj[m].1 == o {
+                                    diag_opt = .Some(nadj[m].0)
+                                    break
+                                }
+                            }
+                            if diag_opt.is_some() {
+                                break
+                            }
+                        }
+                    }
+                    let .Some(diagonal) = diag_opt else {
+                        fail packs.err("crystal voxel face corner")
+                    }
+                    let vertices: Vec<u32> = if sign > 0 {
+                        [representative, last, diagonal, first]
+                    } else {
+                        [representative, first, diagonal, last]
+                    }
+                    let source: [u64; 3] = [
+                        wrap_sub_u64(p[0], 1),
+                        wrap_sub_u64(p[1], 1),
+                        wrap_sub_u64(p[2], 1),
+                    ]
+                    if sign > 0 {
+                        source[axis] = p[axis]
+                    }
+                    if source[0] >= v.size[0] || source[1] >= v.size[1] || source[2] >= v.size[2] {
+                        fail packs.err("crystal voxel face source")
+                    }
+                    let src_idx = index(source, v.size)
+                    if src_idx >= lookup.len() {
+                        fail packs.err("crystal voxel face source")
+                    }
+                    let cell_idx = lookup[src_idx]
+                    if cell_idx >= v.cells.len() {
+                        fail packs.err("crystal voxel face cell")
+                    }
+                    let voxel = v.cells[cell_idx]
+                    faces.push((move vertices, voxel.material))
+                    face_groups.push(if voxel.group == std.u64.MAX { 0 } else { voxel.group })
+                }
+            }
+        }
+    }
+    let used_len = if v.groups > 1 { v.groups } else { 1 }
+    let used = Vec.with_capacity<bool>(used_len)
+    for _ in 0..used_len {
+        used.push(false)
+    }
+    for i in 0..face_groups.len() {
+        used[face_groups[i]] = true
+    }
+    let live: u64 = 0
+    let renumbered = Vec.with_capacity<u64>(used_len)
+    for i in 0..used_len {
+        let n = live
+        if used[i] {
+            live = live + 1
+        }
+        renumbered.push(n)
+    }
+    for i in 0..face_groups.len() {
+        face_groups[i] = renumbered[face_groups[i]]
+    }
+    reverse_vec(mut positions)
+    reverse_vec(mut faces)
+    reverse_vec(mut face_groups)
+    reverse_vec(mut edges)
+    let max_v = positions.len().to_u32() - 1
+    for i in 0..faces.len() {
+        for j in 0..faces[i].0.len() {
+            faces[i].0[j] = max_v - faces[i].0[j]
+        }
+    }
+    for i in 0..edges.len() {
+        edges[i][0] = max_v - edges[i][0]
+        edges[i][1] = max_v - edges[i][1]
+    }
+    let normals = Vec.with_capacity<[f32; 3]>(faces.len())
+    let face_uvs = Vec.with_capacity<Vec<[f32; 2]>>(faces.len())
+    for i in 0..faces.len() {
+        normals.push(packs.crystal_deformation.face_normal(positions.view_of(), faces[i].0.view_of()))
+        let uvs = Vec.with_capacity<[f32; 2]>(faces[i].0.len())
+        for _ in 0..faces[i].0.len() {
+            uvs.push([0.0, 0.0])
+        }
+        face_uvs.push(move uvs)
+    }
+    let group_parents = Vec.with_capacity<u32>(live)
+    for _ in 0..live {
+        group_parents.push(std.u32.MAX)
+    }
+    packs.crystal.Geometry {
+        positions,
+        faces,
+        face_uvs,
+        face_groups,
+        normals,
+        group_parents,
+        edges,
+        ages: [],
+    }
+}
+
+// =========================================================================
+// Unit tests (ported from crystal_voxels.rs)
+// =========================================================================
+
+@overflow(wrap)
+fn fnv1a_step(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()) * 0x100000001b3u64
+}
+
+fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+    out.push(((v >> 16) & 0xFF).to_u8())
+    out.push(((v >> 24) & 0xFF).to_u8())
+}
+
+fn push_f32_le(mut out: Vec<u8>, v: f32) {
+    push_u32_le(mut out, std.f32.to_bits(v))
+}
+
+fn read_test_fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { packs.Error } {
+    let p1 = "packages/packs/tests/data/$name"
+    let r1: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(p1)
+    if r1 is .Ok(b) {
+        return b
+    }
+    let p2 = "tests/data/$name"
+    let r2: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(p2)
+    if r2 is .Ok(b) {
+        return b
+    }
+    fail packs.err("could not read test fixture $name")
+}
+
+test "version_eight_identity_preserves_mesh" {
+    provide { std.sys.Host } {
+        let original = read_test_fixture("voxel-connected.bin")?
+        let bytes: Vec<u8> = []
+        push_u32_le(mut bytes, 8)
+        for i in 4..36u64 {
+            bytes.push(original[i])
+        }
+        let identity: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+        for i in 0..12u64 {
+            push_f32_le(mut bytes, identity[i])
+        }
+        for i in 36..original.len() {
+            bytes.push(original[i])
+        }
+        let r_orig = gbx.reader.Reader.new(original.view_of())
+        let expected = Voxels.read(mut r_orig)?.compile()?
+        let reader = gbx.reader.Reader.new(bytes.view_of())
+        let mesh = Voxels.read(mut reader)?.compile()?
+        assert reader.pos() == bytes.len()
+        assert mesh.positions == expected.positions
+        assert mesh.faces == expected.faces
+        assert mesh.face_groups == expected.face_groups
+        let z = std.f32.to_bits(0.0f32)
+        bytes[36] = (z & 0xFF).to_u8()
+        bytes[37] = ((z >> 8) & 0xFF).to_u8()
+        bytes[38] = ((z >> 16) & 0xFF).to_u8()
+        bytes[39] = ((z >> 24) & 0xFF).to_u8()
+        let r_bad = gbx.reader.Reader.new(bytes.view_of())
+        let bad: Result<Voxels, packs.Error> = try Voxels.read(mut r_bad)
+        assert bad.is_err()
+    }
+}
+
+test "voxel_meshes" {
+    provide { std.sys.Host } {
+        let cases: [(str, u64, u64, u64); 2] = [
+            ("voxel-components.bin", 736, 716, 0x03bedec35f486095u64),
+            ("voxel-connected.bin", 380, 378, 0xc549da478ee669e5u64),
+        ]
+        for ci in 0..2u64 {
+            let (fname, vertices, faces_count, expected) = cases[ci]
+            let data = read_test_fixture(fname)?
+            let r = gbx.reader.Reader.new(data.view_of())
+            let g = Voxels.read(mut r)?.compile()?
+            assert r.pos() == data.len()
+            assert g.positions.len() == vertices
+            assert g.faces.len() == faces_count
+            let out: Vec<u8> = []
+            let fi = g.faces.len()
+            while fi > 0 {
+                fi = fi - 1
+                let face = g.faces[fi].0
+                let material = g.faces[fi].1
+                let group = g.face_groups[fi]
+                push_u32_le(mut out, group.to_u32())
+                push_u32_le(mut out, material.to_u32())
+                push_u32_le(mut out, face.len().to_u32())
+                for vi in 0..face.len() {
+                    let p = g.positions[face[vi].to_u64()]
+                    push_f32_le(mut out, p[0])
+                    push_f32_le(mut out, p[1])
+                    push_f32_le(mut out, p[2])
+                }
+            }
+            let hash: u64 = 0xcbf29ce484222325u64
+            for bi in 0..out.len() {
+                hash = fnv1a_step(hash, out[bi])
+            }
+            assert hash == expected
+        }
+    }
+}

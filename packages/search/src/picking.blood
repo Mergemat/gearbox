@@ -1,0 +1,32 @@
+namespace search.picking
+
+@derive(Copy, Eq, Show)
+pub struct Hit {
+    pub point: [f32; 3] = [0.0, 0.0, 0.0],
+    pub normal: [f32; 3] = [0.0, 0.0, 0.0],
+    pub surface: u8 = 0,
+    pub material: u16 = 0,
+    pub gameplay: u8 = 0,
+    pub item: u64 = 0,
+    pub triangle: u32 = 0,
+    pub fraction: f32 = 0.0,
+}
+
+pub fn pick(session: engine.session.Session, origin: [f32; 3], direction: [f32; 3]) -> Option<Hit> {
+    let .Some(hit) = session.pick_static(
+        engine.math.Vec3.from_array(origin),
+        engine.math.Vec3.from_array(direction),
+    ) else {
+        return .None
+    }
+    .Some(Hit {
+        point: hit.point.to_array(),
+        normal: hit.normal.to_array(),
+        surface: hit.material.to_u8(),
+        material: hit.material,
+        gameplay: (hit.material >> 8).to_u8(),
+        item: hit.item.to_u64(),
+        triangle: hit.triangle,
+        fraction: hit.fraction,
+    })
+}

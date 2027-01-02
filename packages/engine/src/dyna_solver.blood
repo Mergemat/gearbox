@@ -1,0 +1,545 @@
+namespace engine.dyna.solver
+
+pub const MAX_SUBSTEPS: u64 = 1000
+const MAX_WORKERS: u64 = 64
+const SLEEP_SPEED: f32 = 0.05
+const SLEEP_FRAMES: u32 = 1000
+
+@derive(Eq, Show)
+pub struct CollisionRecord {
+    pub mask: u32 = 0,
+    pub layer_bit: u32 = 0,
+    pub item_id: u32 = 0,
+    pub body_slot: u32 = 0,
+    pub class: u8 = 0,
+    pub flags: u8 = 0,
+    pub boxes: Vec<engine.math.Aabb> = [],
+}
+
+@inline
+pub fn CollisionRecord.default() -> CollisionRecord {
+    CollisionRecord {
+        mask: 0,
+        layer_bit: 0,
+        item_id: 0,
+        body_slot: 0,
+        class: 0,
+        flags: 0,
+        boxes: [],
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct CollisionContact {
+    pub a: Option<engine.ids.ItemId> = Option<engine.ids.ItemId>.None,
+    pub b: Option<engine.ids.ItemId> = Option<engine.ids.ItemId>.None,
+    pub point: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub normal: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub depth: f32 = 0.0,
+}
+
+@inline
+pub fn CollisionContact.default() -> CollisionContact {
+    CollisionContact {
+        a: .None,
+        b: .None,
+        point: engine.math.VEC3_ZERO,
+        normal: engine.math.VEC3_ZERO,
+        depth: 0.0,
+    }
+}
+
+@derive(Eq, Show)
+pub struct CollisionEntry {
+    pub contacts: Vec<CollisionContact> = [],
+    pub indices: Vec<u32> = [],
+    pub pairs: Vec<(u32, u32)> = [],
+}
+
+@inline
+pub fn CollisionEntry.default() -> CollisionEntry {
+    CollisionEntry { contacts: [], indices: [], pairs: [] }
+}
+
+@derive(Eq, Show)
+pub struct SolverList {
+    pub rows: Vec<ContactRow> = [],
+}
+
+@inline
+pub fn SolverList.default() -> SolverList {
+    SolverList { rows: [] }
+}
+
+@derive(Eq, Show)
+pub struct SolverEntry {
+    pub lists: [SolverList; 20] = [
+        SolverList {}, SolverList {}, SolverList {}, SolverList {}, SolverList {},
+        SolverList {}, SolverList {}, SolverList {}, SolverList {}, SolverList {},
+        SolverList {}, SolverList {}, SolverList {}, SolverList {}, SolverList {},
+        SolverList {}, SolverList {}, SolverList {}, SolverList {}, SolverList {},
+    ],
+}
+
+@inline
+pub fn SolverEntry.default() -> SolverEntry {
+    SolverEntry {}
+}
+
+@derive(Eq, Show)
+pub struct StepBuckets {
+    pub saved_states: Vec<engine.math.Iso> = [],
+    pub saved_items: Vec<engine.math.Iso> = [],
+    pub island_items: Vec<IslandItem> = [],
+}
+
+@inline
+pub fn StepBuckets.default() -> StepBuckets {
+    StepBuckets { saved_states: [], saved_items: [], island_items: [] }
+}
+
+pub fn StepBuckets.reset(mut b: StepBuckets) {
+    b.saved_states.clear()
+    b.saved_items.clear()
+    b.island_items.clear()
+}
+
+@derive(Eq, Show)
+pub struct SolverWork {
+    pub contact_pool: engine.collision.ContactList = engine.collision.ContactList {},
+    pub query_results: engine.collision.QueryResults = engine.collision.QueryResults {},
+    pub vehicle_records: Vec<engine.collision.Contact> = [],
+    pub pushes: Vec<engine.math.Vec3> = [],
+    pub impulses: Vec<ImpulseContact> = [],
+    pub weights: Vec<f32> = [],
+    pub contact_rows: Vec<ContactRow> = [],
+    pub collision_entries: Vec<CollisionEntry> = [],
+    pub static_entries: Vec<CollisionEntry> = [],
+    pub narrow_pairs: Vec<(u32, u32)> = [],
+    pub broad_pairs: Vec<(u32, u32)> = [],
+    pub group_offsets: Vec<(u16, u16)> = [],
+    pub group_sizes: Vec<u8> = [],
+    pub solver_entries: Vec<SolverEntry> = [],
+    pub radix: RadixSorter = RadixSorter {},
+    pub records: Vec<CollisionRecord> = [],
+    pub pruning: Workspace = Workspace {},
+    pub buckets: StepBuckets = StepBuckets {},
+}
+
+@inline
+pub fn SolverWork.default() -> SolverWork {
+    SolverWork {}
+}
+
+pub fn SolverWork.clone_state(work: SolverWork) -> SolverWork {
+    SolverWork {
+        contact_pool: work.contact_pool.clone(),
+        radix: work.radix.clone(),
+        ..SolverWork {}
+    }
+}
+
+pub fn SolverWork.clear_scratch(mut work: SolverWork) {
+    work.query_results.clear()
+    work.vehicle_records.clear()
+    work.pushes.clear()
+    work.impulses.clear()
+    work.weights.clear()
+    work.contact_rows.clear()
+    work.collision_entries.clear()
+    work.static_entries.clear()
+    work.narrow_pairs.clear()
+    work.broad_pairs.clear()
+    work.group_offsets.clear()
+    work.group_sizes.clear()
+    work.solver_entries.clear()
+    work.records.clear()
+    work.pruning.clear()
+    work.buckets.reset()
+}
+
+@overflow(wrap)
+pub fn SolverWork.restore_from(mut work: SolverWork, saved: SolverWork) {
+    work.clear_scratch()
+    work.contact_pool.records.clear()
+    let i: u64 = 0
+    while i < saved.contact_pool.records.len() {
+        work.contact_pool.records.push(saved.contact_pool.records[i])
+        i = i + 1
+    }
+    work.contact_pool.used = saved.contact_pool.used
+    work.contact_pool.capacity = saved.contact_pool.capacity
+    work.contact_pool.overflow = saved.contact_pool.overflow
+    work.radix.ranks.clear()
+    i = 0
+    while i < saved.radix.ranks.len() {
+        work.radix.ranks.push(saved.radix.ranks[i])
+        i = i + 1
+    }
+    work.radix.spare.clear()
+    i = 0
+    while i < saved.radix.spare.len() {
+        work.radix.spare.push(saved.radix.spare[i])
+        i = i + 1
+    }
+    work.radix.size = saved.radix.size
+    work.radix.calls = saved.radix.calls
+    work.radix.hits = saved.radix.hits
+}
+
+pub fn SolverWork.restore_owned(mut work: SolverWork, move saved: SolverWork) {
+    work.clear_scratch()
+    work.contact_pool = move saved.contact_pool
+    work.radix = move saved.radix
+}
+
+@overflow(wrap)
+pub fn SolverWork.reset_collision(mut work: SolverWork, workers: u64) {
+    assert workers <= MAX_WORKERS
+    work.narrow_pairs.clear()
+    work.broad_pairs.clear()
+    while work.collision_entries.len() < workers {
+        work.collision_entries.push(CollisionEntry.default())
+    }
+    while work.collision_entries.len() > workers {
+        let _ = try work.collision_entries.pop()
+    }
+    while work.static_entries.len() < workers {
+        work.static_entries.push(CollisionEntry.default())
+    }
+    while work.static_entries.len() > workers {
+        let _ = try work.static_entries.pop()
+    }
+    let i: u64 = 0
+    while i < work.collision_entries.len() {
+        work.collision_entries[i].contacts.clear()
+        work.collision_entries[i].indices.clear()
+        work.collision_entries[i].pairs.clear()
+        i = i + 1
+    }
+    i = 0
+    while i < work.static_entries.len() {
+        work.static_entries[i].contacts.clear()
+        work.static_entries[i].indices.clear()
+        work.static_entries[i].pairs.clear()
+        i = i + 1
+    }
+}
+
+@overflow(wrap)
+pub fn SolverWork.reset_solver(mut work: SolverWork, workers: u64) {
+    assert workers <= MAX_WORKERS
+    while work.solver_entries.len() < workers {
+        work.solver_entries.push(SolverEntry.default())
+    }
+    while work.solver_entries.len() > workers {
+        let _ = try work.solver_entries.pop()
+    }
+    let i: u64 = 0
+    while i < work.solver_entries.len() {
+        let j: u64 = 0
+        while j < 20 {
+            work.solver_entries[i].lists[j].rows.clear()
+            j = j + 1
+        }
+        i = i + 1
+    }
+}
+
+@overflow(wrap)
+pub fn SolverWork.update_group_offsets(mut work: SolverWork) {
+    let target = work.group_sizes.len()
+    while work.group_offsets.len() < target {
+        work.group_offsets.push((0u16, 0u16))
+    }
+    while work.group_offsets.len() > target {
+        let _ = try work.group_offsets.pop()
+    }
+    let offset: u16 = 0u16
+    let i: u64 = 0
+    while i < target {
+        work.group_offsets[i] = (offset, 0u16)
+        offset = offset + work.group_sizes[i].to_u16()
+        i = i + 1
+    }
+}
+
+@overflow(wrap)
+pub fn body_flags<C: engine.dyna.Collision>(mut dyna: engine.dyna.Dyna, collision: C) {
+    let i: u64 = 0
+    while i < dyna.bodies.len() {
+        let flags = dyna.bodies[i].flags
+        let step = dyna.bodies[i].record.flags
+        let external = dyna.bodies[i].model.externally_simulated != 0u32
+            && !flags.contains(engine.dyna.BODY_OPTIONS_KINEMATIC)
+        step.set(engine.dyna.SOLVER_FLAGS_EXTERNAL, external)
+        let parent = dyna.bodies[i].record.parent
+        let parent_slot = if parent == engine.dyna.constants.NULL_INDEX {
+            engine.dyna.constants.NULL_INDEX
+        } else {
+            dyna.handles.slot(engine.dyna.BodyHandle.new(parent))
+        }
+        dyna.bodies[i].record.parent_slot = parent_slot
+        let fixed = flags.contains(engine.dyna.BODY_OPTIONS_NO_STATIC_COLLISION)
+            || flags.contains(engine.dyna.BODY_OPTIONS_FIXED)
+            || external
+        step.set(engine.dyna.SOLVER_FLAGS_SKIP_INTEGRATION, fixed)
+        let body_item = dyna.bodies[i].item
+        let water = if body_item is .Some(item) { collision.is_water(item) } else { false }
+        step.set(engine.dyna.SOLVER_FLAGS_SKIP_FORCES, fixed)
+        let can_collide = !fixed || !flags.contains(engine.dyna.BODY_OPTIONS_FIXED) || water
+        let item_is_none = body_item is .None
+        let skip_static = !can_collide
+            || external
+            || flags.contains(engine.dyna.BODY_OPTIONS_NO_STATIC_COLLISION)
+            || item_is_none
+            || dyna.bodies[i].index.index == std.u16.MAX
+        step.set(engine.dyna.SOLVER_FLAGS_SKIP_STATIC_COLLISION, skip_static)
+        step.set(engine.dyna.SOLVER_FLAGS_SPECIAL_STEP, false)
+        let inv_mass = 1.0 / (dyna.bodies[i].model.mass + dyna.bodies[i].record.added_mass)
+        if flags.contains(engine.dyna.BODY_OPTIONS_FIXED) && !water {
+            inv_mass = 0.0
+        }
+        let special = flags.contains(engine.dyna.BODY_OPTIONS_SPECIAL)
+        step.set(engine.dyna.SOLVER_FLAGS_SPECIAL, special)
+        if special {
+            step.set(engine.dyna.SOLVER_FLAGS_SKIP_FORCES, true)
+            step.set(engine.dyna.SOLVER_FLAGS_SKIP_STATIC_COLLISION, true)
+            step.set(engine.dyna.SOLVER_FLAGS_SPECIAL_STEP, true)
+            step.set(engine.dyna.SOLVER_FLAGS_SKIP_INTEGRATION, true)
+            inv_mass = 0.0
+        }
+        dyna.bodies[i].inertia.inverse_mass = inv_mass
+        dyna.bodies[i].record.flags = step
+        i = i + 1
+    }
+}
+
+@inline(never)
+pub fn internal_step<C: engine.dyna.Collision>(
+    mut dyna: engine.dyna.Dyna,
+    now: u32,
+    cache: [CollisionRecord],
+    mut collision: C,
+) {
+    body_flags(mut dyna, collision)
+    save_fixed_poses(mut dyna, collision)
+    place_objects(dyna, mut collision)
+    center_bodies(mut dyna)
+    broad_phase(mut dyna, cache)
+    detect(mut dyna, cache, mut collision)
+    islands_and_sleep(mut dyna, now)
+    uncenter_bodies(mut dyna)
+    restore_fixed_poses(mut dyna, mut collision)
+}
+
+@overflow(wrap)
+fn save_fixed_poses<C: engine.dyna.Collision>(mut dyna: engine.dyna.Dyna, collision: C) {
+    let i: u64 = 0
+    while i < dyna.bodies.len() {
+        let pslot = dyna.bodies[i].record.parent_slot
+        if pslot != engine.dyna.constants.NULL_INDEX
+            && pslot > i.to_u32()
+        {
+            // todo!("body joints")
+            assert false
+        }
+        if dyna.bodies[i].record.flags.contains(engine.dyna.SOLVER_FLAGS_EXTERNAL) {
+            dyna.work.buckets.saved_states.push(dyna.bodies[i].state.pose())
+            if dyna.bodies[i].item is .Some(item) {
+                dyna.work.buckets.saved_items.push(collision.placement(item))
+            }
+        }
+        i = i + 1
+    }
+}
+
+@overflow(wrap)
+fn place_objects<C: engine.dyna.Collision>(dyna: engine.dyna.Dyna, mut collision: C) {
+    let pass: u64 = 0
+    while pass < 2 {
+        let owners = pass == 1
+        let i: u64 = 0
+        while i < dyna.bodies.len() {
+            let item = if owners { dyna.bodies[i].owner_item } else { dyna.bodies[i].item }
+            if item is .Some(it) {
+                collision.set_placement(it, dyna.bodies[i].state.pose())
+            }
+            i = i + 1
+        }
+        pass = pass + 1
+    }
+}
+
+@overflow(wrap)
+fn center_bodies(mut dyna: engine.dyna.Dyna) {
+    let i: u64 = 0
+    while i < dyna.bodies.len() {
+        if !dyna.bodies[i].record.flags.contains(engine.dyna.SOLVER_FLAGS_SKIP_FORCES) {
+            // todo!("generic forces/integration")
+            assert false
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < dyna.bodies.len() {
+        dyna.bodies[i].place_at_center(false)
+        i = i + 1
+    }
+    dyna.centered = true
+}
+
+@overflow(wrap)
+fn broad_phase(mut dyna: engine.dyna.Dyna, cache: [CollisionRecord]) {
+    let count = dyna.bodies.len()
+    dyna.work.buckets.island_items.clear()
+    let i: u64 = 0
+    while i < count {
+        dyna.work.buckets.island_items.push(IslandItem { parent: i.to_u32(), link: 0u32 })
+        i = i + 1
+    }
+    dyna.work.reset_collision(1)
+    i = 0
+    while i < dyna.bodies.len() {
+        if !dyna.bodies[i].record.flags.contains(engine.dyna.SOLVER_FLAGS_SKIP_STATIC_COLLISION) {
+            // todo!("static collision item")
+            assert false
+        }
+        i = i + 1
+    }
+    let skip_flagged = dyna.dynamic_registered
+    dyna.work.pruning.boxes.clear()
+    dyna.work.pruning.indices.clear()
+    i = 0
+    while i < cache.len() {
+        if skip_flagged && (cache[i].flags & 2u8) != 0u8 {
+            i = i + 1
+            continue
+        }
+        let bounds = engine.math.AABB_EMPTY
+        let j: u64 = 0
+        while j < cache[i].boxes.len() {
+            union_box(mut bounds, cache[i].boxes[j])
+            j = j + 1
+        }
+        dyna.work.pruning.boxes.push(Bounds.from_aabb(bounds))
+        dyna.work.pruning.indices.push(i.to_u32())
+        i = i + 1
+    }
+    let radix = std.mem.replace(mut dyna.work.radix, RadixSorter.default())
+    let broad_pairs = std.mem.replace(mut dyna.work.broad_pairs, [])
+    dyna.work.pruning.prune(mut radix, mut broad_pairs)
+    dyna.work.radix = move radix
+    i = 0
+    while i < broad_pairs.len() {
+        let (a, b) = broad_pairs[i]
+        dyna.work.narrow_pairs.push((
+            dyna.work.pruning.indices[a.to_u64()],
+            dyna.work.pruning.indices[b.to_u64()],
+        ))
+        i = i + 1
+    }
+    dyna.work.broad_pairs = move broad_pairs
+}
+
+@overflow(wrap)
+fn detect<C: engine.dyna.Collision>(
+    mut dyna: engine.dyna.Dyna,
+    cache: [CollisionRecord],
+    mut collision: C,
+) {
+    collision.detect(cache, dyna.dynamic_registered, mut dyna.work)
+    let has_contacts = false
+    let i: u64 = 0
+    while i < dyna.work.collision_entries.len() {
+        if !dyna.work.collision_entries[i].contacts.is_empty()
+            || !dyna.work.collision_entries[i].pairs.is_empty()
+        {
+            has_contacts = true
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < dyna.work.static_entries.len() {
+        if !dyna.work.static_entries[i].contacts.is_empty()
+            || !dyna.work.static_entries[i].pairs.is_empty()
+        {
+            has_contacts = true
+        }
+        i = i + 1
+    }
+    if has_contacts {
+        // todo!("per-thread contacts")
+        assert false
+    }
+}
+
+@overflow(wrap)
+fn islands_and_sleep(mut dyna: engine.dyna.Dyna, now: u32) {
+    let _ = rand_step(mut dyna.rng)
+    dyna.work.update_group_offsets()
+    let islands = build_item_islands(mut dyna.work.buckets.island_items, dyna.active.view_of())
+    dyna.work.reset_solver(1)
+    let i: u64 = 0
+    while i < dyna.bodies.len() {
+        if !dyna.bodies[i].record.flags.contains(engine.dyna.SOLVER_FLAGS_SKIP_INTEGRATION) {
+            // todo!("integrate a body")
+            assert false
+        }
+        i = i + 1
+    }
+    let linear = SLEEP_SPEED * SLEEP_SPEED
+    let angular = SLEEP_SPEED * SLEEP_SPEED
+    let island_idx: u64 = 0
+    while island_idx < islands.count() {
+        let (start, end) = islands.member_range(island_idx)
+        let members = islands.ids.view_of()[start..end]
+        if can_sleep(mut dyna.bodies, members, now, linear, angular, SLEEP_FRAMES) {
+            sleep(mut dyna.bodies, mut dyna.active, members)
+        }
+        island_idx = island_idx + 1
+    }
+}
+
+@overflow(wrap)
+fn uncenter_bodies(mut dyna: engine.dyna.Dyna) {
+    let i: u64 = 0
+    while i < dyna.bodies.len() {
+        dyna.bodies[i].place_at_center(true)
+        i = i + 1
+    }
+    dyna.centered = false
+}
+
+@overflow(wrap)
+fn restore_fixed_poses<C: engine.dyna.Collision>(mut dyna: engine.dyna.Dyna, mut collision: C) {
+    let state_index: u64 = 0
+    let item_index: u64 = 0
+    let i: u64 = 0
+    while i < dyna.bodies.len() {
+        if !dyna.bodies[i].record.flags.contains(engine.dyna.SOLVER_FLAGS_EXTERNAL) {
+            i = i + 1
+            continue
+        }
+        let pose = dyna.work.buckets.saved_states[state_index]
+        dyna.bodies[i].state.rot = pose.rot
+        dyna.bodies[i].state.pos = pose.pos
+        if dyna.bodies[i].item is .Some(item) {
+            collision.restore_placement(item, dyna.work.buckets.saved_items[item_index])
+            item_index = item_index + 1
+        }
+        state_index = state_index + 1
+        i = i + 1
+    }
+}
+
+@overflow(wrap)
+pub fn rand_step(mut seed: u32) -> u32 {
+    let multiplier: u32 = 0x3e39b193u32
+    let first = (0x3039u32 - seed * multiplier) & 0x7fffffffu32
+    let low = (first >> 12u32) & 0xfff0u32
+    let second = 0x3039u32 - first * multiplier
+    let mid = ((second & 0x0fff0000u32) | low) >> 4u32
+    seed = (0x3039u32 - second * multiplier) & 0x7fffffffu32
+    (((seed >> 16u32) & 0xffu32) << 24u32) | mid
+}

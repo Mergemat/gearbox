@@ -1,0 +1,819 @@
+namespace packs.visual
+
+fn embedded_maps_eq(a: Map<str, Vec<u8>>, b: Map<str, Vec<u8>>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let keys = a.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let .Some(va) = a.lookup(k) else {
+            return false
+        }
+        let .Some(vb) = b.lookup(k) else {
+            return false
+        }
+        if va != vb {
+            return false
+        }
+    }
+    true
+}
+
+fn is_stale_key(key: str, changed: [str]) -> bool {
+    for i in 0..changed.len() {
+        let p = changed[i]
+        if key == p {
+            return true
+        }
+        if key.starts_with(p) && key.len() > p.len() {
+            let tail = key[p.len()..key.len()]
+            if tail.starts_with("#") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+@derive(Copy, Eq, Hash, Show)
+struct GridCoord {
+    x: i32,
+    y: i32,
+    z: i32,
+}
+
+fn grid_coord(c: [i32; 3]) -> GridCoord {
+    GridCoord { x: c[0], y: c[1], z: c[2] }
+}
+
+fn unit_coord(coord: [i32; 3], u: [i32; 3], dir: u8, sz: [u32; 3]) -> GridCoord {
+    let x = u[0]
+    let y = u[1]
+    let z = u[2]
+    let rx: i32 = x
+    let rz: i32 = z
+    if dir == 1 {
+        rx = sz[2].to_i32() - 1 - z
+        rz = x
+    } else if dir == 2 {
+        rx = sz[0].to_i32() - 1 - x
+        rz = sz[2].to_i32() - 1 - z
+    } else if dir == 3 {
+        rx = z
+        rz = sz[0].to_i32() - 1 - x
+    }
+    GridCoord { x: coord[0] + rx, y: coord[1] + y, z: coord[2] + rz }
+}
+
+@overflow(wrap)
+fn unit_extent_u32(v: i32) -> u32 {
+    v.to_u32() + 1u32
+}
+
+fn unit_size(units: [[i32; 3]]) -> [u32; 3] {
+    let out: [u32; 3] = [1u32, 1u32, 1u32]
+    for i in 0..units.len() {
+        for k in 0..3u64 {
+            let e = unit_extent_u32(units[i][k])
+            if e > out[k] {
+                out[k] = e
+            }
+        }
+    }
+    out
+}
+
+struct BlockSelection {
+    info: packs.catalog.Block,
+    variant: packs.catalog.Variant,
+    mobil: packs.catalog.Mobil,
+    offset: packs.placement.VariantOffset,
+}
+
+fn block_selection(
+    assets: packs.assets.Assets,
+    b: gbx.map.Block,
+    env: str,
+) -> Option<BlockSelection> fails { packs.Error } {
+    let info: packs.catalog.Block = match assets.block_in(b.name, env) {
+        .Block(blk) => blk,
+        .Null => return .None,
+        .Missing => fail packs.err("block ${b.name} absent"),
+    }
+    let bv = gbx.map.block_variant(b.flags).to_u64()
+    let bg = b.is_ground()
+    let v_opt: Option<packs.catalog.Variant> = .None
+    for i in 0..info.variants.len() {
+        if info.variants[i].ground == bg && info.variants[i].index == bv {
+            v_opt = .Some(info.variants[i].clone())
+            break
+        }
+    }
+    let .Some(v) = v_opt else {
+        fail packs.err("block variant absent")
+    }
+    let gi = b.variant.to_u64()
+    if gi >= v.mobils.len() {
+        fail packs.err("mobil group absent")
+    }
+    let group = v.mobils[gi]
+    let si = b.sub_variant.to_u64()
+    let m: packs.catalog.Mobil = if si < group.len() {
+        group[si].clone()
+    } else if !group.is_empty() {
+        group[0].clone()
+    } else {
+        fail packs.err("mobil absent")
+    }
+    let offset = if packs.blockinfo.is_clip(info.class_id) && info.clip_type == 0 {
+        packs.placement.VariantOffset.default()
+    } else {
+        packs.placement.VariantOffset {
+            pos: match m.geom_translation {
+                .Some(p) => p,
+                .None => [0.0, 0.0, 0.0],
+            },
+            deg: match m.geom_rotation {
+                .Some(d) => d,
+                .None => [0.0, 0.0, 0.0],
+            },
+        }
+    }
+    .Some(BlockSelection {
+        info,
+        variant: v,
+        mobil: m,
+        offset,
+    })
+}
+
+fn loc_iso(l: packs.assets.Loc) -> packs.placement.Iso {
+    packs.placement.Iso {
+        q: [l.rotation[3], l.rotation[0], l.rotation[1], l.rotation[2]],
+        p: l.position,
+    }
+}
+
+fn iso_loc(l: packs.placement.Iso) -> packs.assets.Loc {
+    packs.assets.Loc {
+        rotation: [l.q[1], l.q[2], l.q[3], l.q[0]],
+        position: l.p,
+    }
+}
+
+fn append_scene(
+    mut scene: Scene,
+    cache: VisualCache,
+    name: str,
+    parts: [Part],
+    iso: packs.placement.Iso,
+    overrides: Map<u64, u64>,
+    scale: f32,
+) {
+    for pi in 0..parts.len() {
+        let p = parts[pi]
+        let local = loc_iso(chain(p.chain.view_of()))
+        local.p = [local.p[0] * scale, local.p[1] * scale, local.p[2] * scale]
+        let pose = packs.placement.compose(iso, local)
+        let (final_pose, veget_scale) = match cache.meshes[p.mesh].vegetation {
+            .Some(params) => tree_pose_placement(pose, params),
+            .None => (pose, 1.0f32),
+        }
+        let raw = packs.placement.transform(final_pose)
+        let t: [f32; 12] = [0.0; 12]
+        for i in 0..12u64 {
+            t[i] = std.f32.from_bits(raw[i])
+        }
+        for i in 0..9u64 {
+            t[i] = t[i] * (scale * veget_scale)
+        }
+        if !cache.meshes[p.mesh].indices.is_empty() {
+            scene.instances.push(Instance {
+                name: name.clone(),
+                mesh_id: p.mesh,
+                transform: t,
+                material_overrides: overrides.clone(),
+            })
+        }
+    }
+}
+
+pub fn instance_bounds(cache: VisualCache, instances: [Instance]) -> Option<[[f32; 3]; 2]> {
+    let pts: Vec<[f32; 3]> = []
+    for ii in 0..instances.len() {
+        let inst = instances[ii]
+        let positions = cache.meshes[inst.mesh_id].positions
+        for pi in 0..positions.len() {
+            pts.push(point(inst.transform, positions[pi]))
+        }
+    }
+    bounds(pts.view_of())
+}
+
+fn surf_points(s_opt: Option<packs.surface.SurfNode>, t: [f32; 12], mut out: Vec<[f32; 3]>) {
+    let .Some(s) = s_opt else {
+        return
+    }
+    if s.surf is .Mesh { version: _, vertices, triangles: _ } {
+        for i in 0..vertices.len() {
+            out.push(point(t, vertices[i]))
+        }
+    }
+}
+
+fn VisualCache.overrides(
+    mut c: VisualCache,
+    parts: [Part],
+    mods: [(str, Option<str>, bool)],
+    assets: packs.assets.Assets,
+) -> Map<u64, u64> needs { std.sys.Fs } fails { packs.Error } {
+    let id_set = Set.new<u64>()
+    for pi in 0..parts.len() {
+        let subs = c.meshes[parts[pi].mesh].submeshes
+        for si in 0..subs.len() {
+            let _ = id_set.insert(subs[si].material)
+        }
+    }
+    let ids = id_set.items()
+    ids.sort()
+    let out = Map.new<u64, u64>()
+    for ii in 0..ids.len() {
+        let id = ids[ii]
+        let orig = c.materials[id].name.clone()
+        let path = orig.clone()
+        for mi in 0..mods.len() {
+            let (modifier, folder, keep) = mods[mi]
+            let .Some(m) = assets.index.modifiers.lookup(modifier) else {
+                c.report("material-modifier", modifier, "modifier absent from asset catalog")
+                continue
+            }
+            let entries: Vec<(str, str)> = []
+            for si in 0..m.skinned.len() {
+                let (sk_name, sk_path) = m.skinned[si]
+                if !(keep && std.text.ascii_lower_str(sk_path).ends_with("\\trackwall.material.gbx")) {
+                    entries.push((sk_name.clone(), sk_path.clone()))
+                }
+            }
+            if packs.material.replacement(path, m.folder, folder, entries.view_of()) is .Some(rep) {
+                path = rep
+            }
+        }
+        if path != orig {
+            match try c.material(path) {
+                .Ok(m) => out.insert(id, m),
+                .Err(e) => c.report("material-modifier", path, "replacement kept original: ${e.msg}"),
+            }
+        }
+    }
+    out
+}
+
+fn VisualCache.custom_block_parts(
+    mut c: VisualCache,
+    path: str,
+    b: gbx.map.Block,
+) -> Option<Vec<Part>> needs { std.sys.Fs } fails { packs.Error } {
+    let bytes = c.read(path)?
+    let l = packs.nodes.layout(bytes.view_of())?
+    let ctx = packs.prefab.Ctx.new(bytes.view_of(), l, path)
+    let start_opt: Option<u64> = .None
+    for i in 0..ctx.layout.nodes.len() {
+        if ctx.layout.nodes[i].class_id == 0x2e025000 {
+            start_opt = .Some(ctx.layout.nodes[i].start)
+            break
+        }
+    }
+    let .Some(cb_start) = start_opt else {
+        fail packs.err("custom block archive absent")
+    }
+    let custom = packs.custom_block.read(ctx, cb_start)?
+    let target_key = (
+        b.is_ground(),
+        gbx.map.block_variant(b.flags).to_u64(),
+        b.variant.to_u64(),
+        b.sub_variant.to_u64(),
+    )
+    let mobil_opt: Option<packs.custom_block.Mobil> = .None
+    for i in 0..custom.mobils.len() {
+        if packs.custom_block.mobil_key(custom.mobils[i].id) == target_key {
+            mobil_opt = .Some(custom.mobils[i].clone())
+            break
+        }
+    }
+    let .Some(mobil) = mobil_opt else {
+        return .None
+    }
+    if mobil.object is .Some(object) {
+        let parts: Vec<Part> = match object {
+            .Null => [],
+            .Inline(so) => c.mesh_ref(ctx, so.mesh, 0)?,
+            .External(ep) => c.file_parts(ep, 0, 0)?,
+            .Earlier(idx) => {
+                let n = vis_node(ctx, idx)?
+                let r = vis_cursor(ctx.buf.view_of(), n.start)?
+                let so = ctx.static_object(mut r)?
+                c.mesh_ref(ctx, so.mesh, 0)?
+            },
+        }
+        return .Some(parts)
+    }
+    if !custom.compiled {
+        if mobil.crystal is .Some(st) {
+            return .Some(c.crystal(ctx, st)?)
+        }
+    }
+    .None
+}
+
+fn prefix_through_last_backslash(p: str) -> str {
+    let bytes = std.bytes.of_str(p)
+    let i = bytes.len()
+    while i > 0 {
+        i = i - 1
+        if bytes[i] == 0x5C {
+            return p[0..(i + 1)].clone()
+        }
+    }
+    ""
+}
+
+fn block_modifiers(
+    map: gbx.map.Map,
+    assets: packs.assets.Assets,
+    env: str,
+    b: gbx.map.Block,
+    info: packs.catalog.Block,
+    grid: Map<GridCoord, Vec<gbx.map.Block>>,
+    mut cache: VisualCache,
+    depth: u64,
+) -> [Option<(str, Option<str>, bool)>; 2] fails { packs.Error } {
+    if depth >= 64 {
+        fail packs.err("clip material recursion")
+    }
+    let inherited: [Option<(str, Option<str>, bool)>; 2] = [.None, .None]
+    if packs.blockinfo.is_clip(info.class_id) && info.clip_type != 0 && info.material_modifier is .None {
+        if b.free is .Some(_) || (b.flags & 0x1000_0000) != 0 {
+            cache.report(
+                "clip-material-inheritance",
+                b.name,
+                "free/flipped clip parent face lookup not decoded by visual assembler",
+            )
+        } else {
+            let dir: u32 = if info.clip_type == 2 {
+                5
+            } else if info.clip_type == 3 {
+                4
+            } else {
+                b.dir.to_u32()
+            }
+            let delta: [i32; 3] = match dir {
+                0 => [0, 0, 1],
+                1 => [-1, 0, 0],
+                2 => [0, 0, -1],
+                3 => [1, 0, 0],
+                4 => [0, 1, 0],
+                _ => [0, -1, 0],
+            }
+            let coord = GridCoord {
+                x: b.coord[0] + delta[0],
+                y: b.coord[1] + delta[1],
+                z: b.coord[2] + delta[2],
+            }
+            if grid.lookup(coord) is .Some(cell) {
+                let parent_opt: Option<gbx.map.Block> = .None
+                for ci in 0..cell.len() {
+                    if (cell[ci].flags & 0x1000_0000) == 0 {
+                        parent_opt = .Some(cell[ci].clone())
+                        break
+                    }
+                }
+                if parent_opt is .Some(parent) {
+                    if assets.block_in(parent.name, env).block() is .Some(pinfo) {
+                        inherited = block_modifiers(map, assets, env, parent, pinfo, grid, mut cache, depth + 1)?
+                    }
+                }
+            }
+        }
+    }
+    let own: [Option<str>; 2] = [info.material_modifier.clone(), info.material_modifier2.clone()]
+    for i in 0..2u64 {
+        if own[i] is .Some(p) {
+            let p_owned = p.clone()
+            let folder: Option<str> = match b.skin {
+                .Some(sk) => {
+                    if !sk.is_empty() && !sk[0].is_empty() {
+                        .Some("${prefix_through_last_backslash(p_owned)}${sk[0]}")
+                    } else {
+                        .None
+                    }
+                },
+                .None => .None,
+            }
+            inherited[i] = .Some((p_owned, folder, false))
+        }
+    }
+    let first_updated: Option<(str, Option<str>, bool)> = match inherited[0] {
+        .Some((p, folder, _)) => {
+            let keep = match map.flags {
+                .Some(f) => (f & 4) == 0,
+                .None => false,
+            }
+            .Some((p.clone(), folder.clone(), keep))
+        },
+        .None => .None,
+    }
+    if first_updated is .Some(v) {
+        inherited[0] = .Some(v)
+    }
+    inherited
+}
+
+fn place_block(
+    map: gbx.map.Map,
+    assets: packs.assets.Assets,
+    env: str,
+    cell: [f32; 3],
+    b: gbx.map.Block,
+    material_grid: Map<GridCoord, Vec<gbx.map.Block>>,
+    mut checked: Set<(str, u32, u8, u8)>,
+    mut scene: Scene,
+    mut cache: VisualCache,
+) needs { std.sys.Fs } fails { packs.Error } {
+    let embedded = cache.embedded_models.lookup(norm(b.name))
+    let sel: BlockSelection = if embedded is .Some(epath) {
+        let bytes = cache.read(epath)?
+        let layout = packs.nodes.layout(bytes.view_of())?
+        let ctx = packs.prefab.Ctx.new(bytes.view_of(), layout, epath)
+        let n_start: Option<u64> = .None
+        for i in 0..ctx.layout.nodes.len() {
+            if ctx.layout.nodes[i].class_id == 0x2e025000 {
+                n_start = .Some(ctx.layout.nodes[i].start)
+                break
+            }
+        }
+        let .Some(cb_start) = n_start else {
+            fail packs.err("custom block archive absent")
+        }
+        let custom = packs.custom_block.read(ctx, cb_start)?
+        if packs.catalog.names_custom_block(custom.archetype)
+            && !cache.embedded_models.contains(norm(custom.archetype))
+        {
+            return
+        }
+        let archetype = b.clone()
+        archetype.name = custom.archetype
+        let .Some(base_sel) = block_selection(assets, archetype, env)? else {
+            return
+        }
+        let target_key = (
+            b.is_ground(),
+            gbx.map.block_variant(b.flags).to_u64(),
+            b.variant.to_u64(),
+            b.sub_variant.to_u64(),
+        )
+        let overridden = false
+        for i in 0..custom.mobils.len() {
+            let cm = custom.mobils[i]
+            if packs.custom_block.mobil_key(cm.id) == target_key {
+                if cm.object is .Some(_) || (!custom.compiled && cm.crystal is .Some(_)) {
+                    overridden = true
+                }
+                break
+            }
+        }
+        if overridden {
+            BlockSelection { offset: packs.placement.VariantOffset.default(), ..base_sel }
+        } else {
+            base_sel
+        }
+    } else {
+        let .Some(s) = block_selection(assets, b, env)? else {
+            return
+        }
+        s
+    }
+
+    let iso: packs.placement.Iso = match b.free {
+        .Some(ft) => packs.placement.free_iso_variant(ft.position, ft.rotation, sel.offset),
+        .None => packs.placement.grid_iso_in(
+            cell,
+            .None,
+            b.coord,
+            b.dir.to_u32(),
+            unit_size(sel.variant.units.view_of()),
+            sel.offset,
+        ),
+    }
+
+    let parts: Vec<Part> = if embedded is .Some(epath) {
+        match cache.custom_block_parts(epath, b)? {
+            .Some(ps) => ps,
+            .None => match sel.mobil.prefab {
+                .Some(p) => cache.file_parts(p, 0, 0)?,
+                .None => [],
+            },
+        }
+    } else {
+        match sel.mobil.prefab {
+            .Some(p) => cache.file_parts(p, 0, 0)?,
+            .None => [],
+        }
+    }
+
+    let bmods = block_modifiers(map, assets, env, b, sel.info, material_grid, mut cache, 0)?
+    let mods: Vec<(str, Option<str>, bool)> = []
+    for i in 0..2u64 {
+        if bmods[i] is .Some((mp, mf, mk)) {
+            mods.push((mp.clone(), mf.clone(), mk))
+        }
+    }
+    if assets.index.collection_modifiers.lookup(env) is .Some(cm) {
+        mods.push((cm, .None, false))
+    }
+    let overrides = cache.overrides(parts.view_of(), mods.view_of(), assets)?
+    let start = scene.instances.len()
+    append_scene(mut scene, cache, b.name, parts.view_of(), iso, overrides, 1.0)
+
+    if checked.insert((b.name.clone(), b.flags & 0x0fe0_1000u32, b.variant, b.sub_variant)) {
+        let vis_bounds = instance_bounds(cache, scene.instances[start..scene.instances.len()])
+        let col_res = try assets.block_model(
+            b.name,
+            b.is_ground(),
+            gbx.map.block_variant(b.flags).to_u64(),
+            b.variant.to_u64(),
+            b.sub_variant.to_u64(),
+        )
+        if vis_bounds is .Some(visual) {
+            if col_res is .Ok(collision) {
+                let pts: Vec<[f32; 3]> = []
+                for ci in 0..collision.len() {
+                    let ps = collision[ci]
+                    if ps.role != .Collision {
+                        continue
+                    }
+                    let local = iso_loc(packs.placement.compose(iso, loc_iso(chain(ps.chain.view_of()))))
+                    surf_points(ps.surface.surf, transform(local), mut pts)
+                }
+                if bounds(pts.view_of()) is .Some(col_bounds) {
+                    let overlap = true
+                    for k in 0..3u64 {
+                        if !(visual[0][k] <= col_bounds[1][k] + 0.05 && col_bounds[0][k] <= visual[1][k] + 0.05) {
+                            overlap = false
+                        }
+                    }
+                    scene.bounds_checks.push(BoundsCheck {
+                        block: b.name.clone(),
+                        visual,
+                        collision: col_bounds,
+                        overlap,
+                    })
+                }
+            }
+        }
+    }
+}
+
+fn place_item(
+    assets: packs.assets.Assets,
+    env: str,
+    it: gbx.map.Item,
+    mut scene: Scene,
+    mut cache: VisualCache,
+) needs { std.sys.Fs } fails { packs.Error } {
+    let .Some(name) = it.model else {
+        fail packs.err("item model absent")
+    }
+    let path_opt: Option<str> = match cache.embedded_models.lookup(norm(name)) {
+        .Some(p) => .Some(p),
+        .None => assets.find_anchored_item(it, env),
+    }
+    let .Some(path) = path_opt else {
+        fail packs.err("unknown item $name")
+    }
+    let parts = cache.file_parts(path, (it.flags >> 8).to_u64(), 0)?
+    let loc0 = packs.placement.free_location_variant(
+        it.position,
+        it.yaw_pitch_roll,
+        packs.placement.VariantOffset.default(),
+    )
+    let id_rot: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    let loc = packs.placement.compose_iso((id_rot, it.pivot), loc0)
+    let iso = packs.placement.Iso {
+        q: packs.placement.rotation_quat(loc.0),
+        p: loc.1,
+    }
+    let mods: Vec<(str, Option<str>, bool)> = []
+    if assets.index.items.lookup(path) is .Some(item_info) {
+        if item_info.material_modifier is .Some(mp) {
+            mods.push((mp, .None, false))
+        }
+    }
+    let overrides = cache.overrides(parts.view_of(), mods.view_of(), assets)?
+    append_scene(mut scene, cache, name, parts.view_of(), iso, overrides, it.scale)
+}
+
+fn place_decoration_block(
+    assets: packs.assets.Assets,
+    env: str,
+    d: packs.catalog.Decoration,
+    map_size: [i32; 3],
+    b: gbx.map.Block,
+    mut scene: Scene,
+    mut cache: VisualCache,
+) needs { std.sys.Fs } fails { packs.Error } {
+    let .Some(sel) = block_selection(assets, b, env)? else {
+        fail packs.err("decoration block has no model")
+    }
+    let parts: Vec<Part> = match sel.mobil.prefab {
+        .Some(p) => cache.file_parts(p, 0, 0)?,
+        .None => [],
+    }
+    let id_rot: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    let loc_pos: [f32; 3] = [
+        (map_size[0].to_f32() * 32.0 - d.size[0].to_f32() * 256.0) * 0.5,
+        -184.0,
+        (map_size[2].to_f32() * 32.0 - d.size[2].to_f32() * 256.0) * 0.5,
+    ]
+    let iso = packs.placement.grid_iso_in(
+        [256.0, 64.0, -64.0],
+        .Some((id_rot, loc_pos)),
+        b.coord,
+        b.dir.to_u32(),
+        unit_size(sel.variant.units.view_of()),
+        sel.offset,
+    )
+    append_scene(mut scene, cache, "decoration/${b.name}", parts.view_of(), iso, Map.new(), 1.0)
+}
+
+pub fn visual_scene(
+    map: gbx.map.Map,
+    assets: packs.assets.Assets,
+    mut cache: VisualCache,
+) -> Scene needs { std.sys.Fs } fails { packs.Error } {
+    let begin = cache.diagnostics.len()
+    let embedded = Map.new<str, Vec<u8>>()
+    for i in 0..map.embedded.files.len() {
+        let f = map.embedded.files[i]
+        embedded.insert(norm(f.path), f.data.clone())
+    }
+    if !embedded_maps_eq(cache.embedded, embedded) {
+        let changed_set = Set.new<str>()
+        let old_keys = cache.embedded.keys_view()
+        for i in 0..old_keys.len() {
+            let _ = changed_set.insert(old_keys[i].clone())
+        }
+        let new_keys = embedded.keys_view()
+        for i in 0..new_keys.len() {
+            let _ = changed_set.insert(new_keys[i].clone())
+        }
+        let changed = changed_set.items()
+        cache.files.retain { key, _ => !is_stale_key(key, changed.view_of()) }
+        cache.decoded.retain { key, _ => !is_stale_key(key, changed.view_of()) }
+        cache.material_ids.retain { key, _ => !is_stale_key(key, changed.view_of()) }
+        cache.texture_ids.retain { key, _ => !is_stale_key(key, changed.view_of()) }
+        cache.cars.clear()
+        cache.embedded = move embedded
+        cache.embedded_models.clear()
+        for i in 0..map.embedded.files.len() {
+            let file = map.embedded.files[i]
+            if file.item_model is .Some(m) {
+                if m.ident[0] is .Some(nm) {
+                    cache.embedded_models.insert(norm(nm), file.path.clone())
+                    cache.embedded_models.insert(norm("${nm}_CustomBlock"), file.path.clone())
+                }
+            }
+        }
+    }
+
+    let collection: Option<str> = match map.decoration_collection {
+        .Some(c) => .Some(c.clone()),
+        .None => map.collection.clone(),
+    }
+    let .Some(env) = packs.packs.environment(collection) else {
+        fail packs.err("visual environment $collection")
+    }
+    let decoration: Option<packs.catalog.Decoration> = match map.decoration {
+        .Some(nm) => assets.decoration(nm, env),
+        .None => .None,
+    }
+    let level0_y: f32 = match decoration {
+        .Some(d) => match d.level0 {
+            .Some(v) => -(v.to_f32()) * 8.0,
+            .None => -64.0,
+        },
+        .None => -64.0,
+    }
+    let cell: [f32; 3] = [32.0, 8.0, level0_y]
+    let scene = Scene.default()
+    let checked = Set.new<(str, u32, u8, u8)>()
+    let ground = Set.new<GridCoord>()
+
+    for i in 0..map.blocks.len() {
+        let b = map.blocks[i]
+        if b.free is .Some(_) || !b.is_ground() {
+            continue
+        }
+        if (try block_selection(assets, b, env)) is .Ok(.Some(sel)) {
+            let sz = unit_size(sel.variant.units.view_of())
+            for ui in 0..sel.variant.units.len() {
+                let _ = ground.insert(unit_coord(b.coord, sel.variant.units[ui], b.dir, sz))
+            }
+        }
+    }
+
+    let material_grid = Map.new<GridCoord, Vec<gbx.map.Block>>()
+    for pass in 0..2u64 {
+        let list = if pass == 0 { map.blocks } else { map.baked_blocks }
+        for i in 0..list.len() {
+            let b = list[i]
+            if b.free is .Some(_) {
+                continue
+            }
+            if (try block_selection(assets, b, env)) is .Ok(.Some(sel)) {
+                if packs.blockinfo.is_clip(sel.info.class_id) {
+                    continue
+                }
+                let sz = unit_size(sel.variant.units.view_of())
+                for ui in 0..sel.variant.units.len() {
+                    let uc = unit_coord(b.coord, sel.variant.units[ui], b.dir, sz)
+                    if !material_grid.contains(uc) {
+                        material_grid.insert(uc, [])
+                    }
+                    let _ = material_grid.modify(uc) { mut v => v.push(b.clone()) }
+                }
+            }
+        }
+    }
+
+    for pass in 0..2u64 {
+        let baked = pass == 1
+        let list = if pass == 0 { map.blocks } else { map.baked_blocks }
+        for i in 0..list.len() {
+            let b = list[i]
+            if baked && b.free is .None && ground.contains(grid_coord(b.coord)) {
+                if assets.block_in(b.name, env).block() is .Some(blk) {
+                    if blk.class_id == 0x0304f000 || blk.class_id == 0x03050000 || blk.class_id == 0x0314c000 {
+                        continue
+                    }
+                }
+            }
+            scene.placements = scene.placements + 1
+            match try place_block(map, assets, env, cell, b, material_grid, mut checked, mut scene, mut cache) {
+                .Ok(()) => {
+                    scene.decoded_placements = scene.decoded_placements + 1
+                },
+                .Err(e) => {
+                    cache.report("block", "${b.name} [${b.coord[0]}, ${b.coord[1]}, ${b.coord[2]}]", e.msg)
+                },
+            }
+        }
+    }
+
+    for i in 0..map.items.len() {
+        let it = map.items[i]
+        scene.placements = scene.placements + 1
+        match try place_item(assets, env, it, mut scene, mut cache) {
+            .Ok(()) => {
+                scene.decoded_placements = scene.decoded_placements + 1
+            },
+            .Err(e) => {
+                let label: str = match it.model {
+                    .Some(m) => m,
+                    .None => "<none>",
+                }
+                cache.report("item", label, e.msg)
+            },
+        }
+    }
+
+    if decoration is .Some(d) {
+        if d.map is .Some(dpath) {
+            let deco_res: Result<gbx.map.Map, packs.Error> = try {
+                let bytes = cache.read(dpath)?
+                try {
+                    gbx.map.Map.parse(bytes.view_of())?
+                } catch {
+                    gbx.Error { msg } => fail packs.err(msg),
+                }
+            }
+            match deco_res {
+                .Ok(deco) => {
+                    let .Some(map_size) = d.map_size else {
+                        fail packs.err("decoration without map dimensions")
+                    }
+                    for i in 0..deco.blocks.len() {
+                        let b = deco.blocks[i]
+                        if (try place_decoration_block(assets, env, d, map_size, b, mut scene, mut cache)) is .Err(e) {
+                            cache.report("decoration", b.name, e.msg)
+                        }
+                    }
+                },
+                .Err(e) => cache.report("decoration", dpath, e.msg),
+            }
+        }
+    }
+
+    scene.diagnostics = copy_diags(cache.diagnostics.view_of(), begin)
+    scene
+}

@@ -1,0 +1,317 @@
+namespace search.aim
+
+const RAD_TO_DEG_32: f32 = 180.0 / std.f32.PI
+
+@derive(Copy, Eq, Show)
+pub enum Quantity {
+    Speed,
+    Height,
+    Distance([f32; 3]),
+    Angle(Option<f32>, Option<f32>, Option<f32>),
+    Yaw,
+    Pitch,
+    Roll,
+    Trick(search.tricks.TrickKind),
+}
+
+@derive(Copy, Eq, Show)
+pub enum Wheels {
+    Front,
+    Rear,
+    All,
+    Any,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Condition {
+    Above(Quantity, f32),
+    Below(Quantity, f32),
+    Wheels(Wheels, bool),
+    Inside([f32; 3], [f32; 3]),
+}
+
+@derive(Copy, Eq, Show)
+pub struct Measure {
+    pub quantity: Quantity = Quantity.Speed,
+    pub higher: bool = true,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Judged {
+    End,
+    Best,
+}
+
+@derive(Eq, Show)
+pub struct Aim {
+    pub judged: Judged = Judged.End,
+    pub measure: Measure = Measure {},
+    pub conditions: Vec<Condition> = [],
+    pub then: Option<Measure> = .None,
+}
+
+@derive(Copy, Eq, Show)
+pub struct State {
+    pub body: search.Body = search.Body {},
+    pub observation: search.tricks.Observation = search.tricks.Observation {},
+    pub events: search.tricks.Events = search.tricks.Events {},
+}
+
+@derive(Copy, Eq, Show)
+pub struct Verdict {
+    pub held: bool = false,
+    pub value: f64 = 0.0,
+    pub tie: f64 = 0.0,
+}
+
+pub fn total_cmp_f64(a: f64, b: f64) -> i32 {
+    let ab = std.f64.to_bits(a).to_i64()
+    let bb = std.f64.to_bits(b).to_i64()
+    let am = if ab < 0 { ab ^ 0x7fffffffffffffffi64 } else { ab }
+    let bm = if bb < 0 { bb ^ 0x7fffffffffffffffi64 } else { bb }
+    if am < bm { -1 } else if am > bm { 1 } else { 0 }
+}
+
+pub fn Verdict.cmp(a: Verdict, b: Verdict) -> i32 {
+    if a.held != b.held {
+        return if a.held { 1 } else { -1 }
+    }
+    let c = total_cmp_f64(a.value, b.value)
+    if c != 0 {
+        return c
+    }
+    total_cmp_f64(a.tie, b.tie)
+}
+
+fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn yaw_pitch_roll(body: search.Body) -> [f32; 3] {
+    let r = body.rotation()
+    let side_y = r[3]
+    let up_y = r[4]
+    let fwd_x = r[2]
+    let fwd_y = r[5]
+    let fwd_z = r[8]
+    [
+        std.f32.atan2(fwd_x, fwd_z) * RAD_TO_DEG_32,
+        std.f32.asin(clamp_f32(fwd_y, -1.0, 1.0)) * RAD_TO_DEG_32,
+        std.f32.atan2(-side_y, up_y) * RAD_TO_DEG_32,
+    ]
+}
+
+fn off(a: f32, b: f32) -> f32 {
+    let d = std.f64.rem_euclid((a - b).to_f64(), 360.0).to_f32()
+    std.f32.min(d, 360.0 - d)
+}
+
+pub fn Quantity.validate(q: Quantity) fails { search.Error } {
+    match q {
+        .Distance(to) => {
+            if !std.f32.is_finite(to[0]) || !std.f32.is_finite(to[1]) || !std.f32.is_finite(to[2]) {
+                fail search.Error.new("invalid distance target")
+            }
+        },
+        .Angle(yaw, pitch, roll) => {
+            if yaw is .Some(v) { if !std.f32.is_finite(v) { fail search.Error.new("invalid target angle") } }
+            if pitch is .Some(v) { if !std.f32.is_finite(v) { fail search.Error.new("invalid target angle") } }
+            if roll is .Some(v) { if !std.f32.is_finite(v) { fail search.Error.new("invalid target angle") } }
+        },
+        _ => {},
+    }
+}
+
+pub fn Quantity.value(q: Quantity, s: State) -> f64 {
+    match q {
+        .Speed => s.observation.speed * 3.6,
+        .Height => s.body.position()[1].to_f64(),
+        .Distance(to) => {
+            let p = s.body.position()
+            let d0 = (p[0] - to[0]).to_f64()
+            let d1 = (p[1] - to[1]).to_f64()
+            let d2 = (p[2] - to[2]).to_f64()
+            std.f64.sqrt(d0 * d0 + d1 * d1 + d2 * d2)
+        },
+        .Angle(yaw, pitch, roll) => {
+            let ypr = yaw_pitch_roll(s.body)
+            let sum: f64 = 0.0
+            if yaw is .Some(t) {
+                let d = off(ypr[0], t).to_f64()
+                sum = sum + d * d
+            }
+            if pitch is .Some(t) {
+                let d = off(ypr[1], t).to_f64()
+                sum = sum + d * d
+            }
+            if roll is .Some(t) {
+                let d = off(ypr[2], t).to_f64()
+                sum = sum + d * d
+            }
+            std.f64.sqrt(sum)
+        },
+        .Yaw => yaw_pitch_roll(s.body)[0].to_f64(),
+        .Pitch => yaw_pitch_roll(s.body)[1].to_f64(),
+        .Roll => yaw_pitch_roll(s.body)[2].to_f64(),
+        .Trick(kind) => s.events.ticks(kind).to_f64(),
+    }
+}
+
+pub fn Condition.holds(c: Condition, s: State) -> bool {
+    match c {
+        .Above(q, v) => q.value(s) > v.to_f64(),
+        .Below(q, v) => q.value(s) < v.to_f64(),
+        .Wheels(which, touching) => {
+            let w = s.observation.wheels
+            match which {
+                .Front => w[0] == touching && w[1] == touching,
+                .Rear => w[2] == touching && w[3] == touching,
+                .All => w[0] == touching && w[1] == touching && w[2] == touching && w[3] == touching,
+                .Any => w[0] == touching || w[1] == touching || w[2] == touching || w[3] == touching,
+            }
+        },
+        .Inside(min_v, max_v) => {
+            let p = s.body.position()
+            min_v[0] <= p[0] && p[0] <= max_v[0]
+                && min_v[1] <= p[1] && p[1] <= max_v[1]
+                && min_v[2] <= p[2] && p[2] <= max_v[2]
+        },
+    }
+}
+
+fn Measure.oriented(m: Measure, s: State) -> f64 {
+    let v = m.quantity.value(s)
+    if m.higher { v } else { -v }
+}
+
+pub fn Aim.validate(a: Aim) fails { search.Error } {
+    a.measure.quantity.validate()?
+    if a.then is .Some(tie) {
+        tie.quantity.validate()?
+    }
+    for cond in a.conditions {
+        match cond {
+            .Above(q, v) | .Below(q, v) => {
+                q.validate()?
+                if !std.f32.is_finite(v) {
+                    fail search.Error.new("invalid aim threshold")
+                }
+            },
+            .Inside(min_v, max_v) => {
+                for k in 0..3u64 {
+                    if !std.f32.is_finite(min_v[k]) || !std.f32.is_finite(max_v[k]) || min_v[k] > max_v[k] {
+                        fail search.Error.new("invalid aim bounds")
+                    }
+                }
+            },
+            .Wheels(_, _) => {},
+        }
+    }
+}
+
+pub fn Aim.judge(a: Aim, s: State) -> Verdict {
+    let held = true
+    for c in a.conditions {
+        if !c.holds(s) {
+            held = false
+            break
+        }
+    }
+    let tie: f64 = match a.then {
+        .Some(m) => m.oriented(s),
+        .None => 0.0,
+    }
+    Verdict { held, value: a.measure.oriented(s), tie }
+}
+
+pub fn Aim.fastest() -> Aim {
+    Aim {
+        judged: Judged.End,
+        measure: Measure { quantity: Quantity.Speed, higher: true },
+        conditions: [],
+        then: .None,
+    }
+}
+
+pub fn Aim.longest_trick(kind: search.tricks.TrickKind) -> Aim {
+    Aim {
+        judged: Judged.End,
+        measure: Measure { quantity: Quantity.Trick(kind), higher: true },
+        conditions: [],
+        then: .Some(Measure { quantity: Quantity.Speed, higher: true }),
+    }
+}
+
+pub fn Aim.nose_position() -> Aim {
+    Aim {
+        judged: Judged.End,
+        measure: Measure {
+            quantity: Quantity.Angle(.None, .Some(-90.0f32), .None),
+            higher: false,
+        },
+        conditions: [
+            Condition.Above(Quantity.Speed, 390.0),
+            Condition.Wheels(Wheels.Front, true),
+        ],
+        then: .Some(Measure { quantity: Quantity.Speed, higher: true }),
+    }
+}
+
+pub fn Aim.land_flat() -> Aim {
+    Aim {
+        judged: Judged.End,
+        measure: Measure {
+            quantity: Quantity.Angle(.None, .Some(0.0f32), .Some(0.0f32)),
+            higher: false,
+        },
+        conditions: [Condition.Wheels(Wheels.All, true)],
+        then: .Some(Measure { quantity: Quantity.Speed, higher: true }),
+    }
+}
+
+fn test_body(pitch_deg: f32, speed: f32) -> search.Body {
+    let (s, c) = std.f32.sin_cos(pitch_deg * std.f32.PI / 180.0)
+    let b = search.Body {}
+    b.values[0] = 1.0
+    b.values[4] = c
+    b.values[5] = s
+    b.values[7] = -s
+    b.values[8] = c
+    b.values[10] = 5.0
+    b.values[18] = speed
+    b
+}
+
+fn test_state(b: search.Body, wheels: [bool; 4], events: search.tricks.Events) -> State {
+    let v = b.local_velocity()
+    let speed = std.f64.sqrt(
+        v[0].to_f64() * v[0].to_f64() + v[1].to_f64() * v[1].to_f64() + v[2].to_f64() * v[2].to_f64(),
+    )
+    State {
+        body: b,
+        observation: search.tricks.Observation { speed, wheels, ..search.tricks.Observation {} },
+        events,
+    }
+}
+
+test "the_nose_angle_reads_as_pitch_and_wraps_the_short_way" {
+    let e = search.tricks.Events {}
+    let s = test_state(test_body(-80.0, 120.0), [true, true, false, false], e)
+    assert std.f64.abs(Quantity.Pitch.value(s) + 80.0) < 1.0e-3
+    assert std.f64.abs(Quantity.Angle(.None, .Some(-90.0f32), .None).value(s) - 10.0) < 1.0e-3
+    assert off(179.0, -179.0) == 2.0
+}
+
+test "conditions_rank_before_the_measure" {
+    let e = search.tricks.Events {}
+    let aim = Aim.nose_position()
+    let slow = aim.judge(test_state(test_body(-89.0, 100.0), [true, true, false, false], e))
+    let fast = aim.judge(test_state(test_body(-70.0, 120.0), [true, true, false, false], e))
+    assert !slow.held && fast.held
+    assert fast.cmp(slow) > 0
+    let closer = aim.judge(test_state(test_body(-85.0, 110.0), [true, true, false, false], e))
+    assert closer.cmp(fast) > 0
+    let flat = aim.judge(test_state(test_body(-85.0, 120.0), [true, true, true, true], e))
+    assert flat.held
+    assert !Condition.Wheels(Wheels.Rear, false).holds(test_state(test_body(-85.0, 120.0), [true, true, true, true], e))
+}

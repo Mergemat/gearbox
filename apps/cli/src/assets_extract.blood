@@ -1,0 +1,30 @@
+namespace gearbox_cli.assets
+
+pub fn extract(packs_dir: str, out: str, paks: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { gearbox_cli.Error } {
+    let set = match try packs.packs.PackSet.open(packs_dir) {
+        .Ok(s) => s,
+        .Err(e) => fail gearbox_cli.Error.new(e.msg),
+    }
+    let filters: Vec<str> = []
+    if paks.is_empty() {
+        filters.push("stadium.pak")
+    } else {
+        for p in paks {
+            filters.push(gearbox_cli.ascii_lower(p))
+        }
+    }
+    let cat = match try packs.catalog.crawl(set, filters.view_of()) {
+        .Ok(c) => c,
+        .Err(e) => fail gearbox_cli.Error.new(e.msg),
+    }
+    match try packs.assets.save(cat, out) {
+        .Ok(_) => {},
+        .Err(e) => fail gearbox_cli.Error.new(e.msg),
+    }
+    let idx = cat.index
+    gearbox_cli.println("${idx.blocks.len()} blocks, ${idx.prefabs.len()} prefabs, ${cat.surfaces.len()} surfaces, ${idx.materials.len()} materials, ${idx.modifiers.len()} modifiers, ${idx.errors.len()} errors")
+    let limit = if idx.errors.len() < 20 { idx.errors.len() } else { 20 }
+    for i in 0..limit {
+        gearbox_cli.println("  ${idx.errors[i]}")
+    }
+}

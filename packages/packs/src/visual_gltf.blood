@@ -1,0 +1,739 @@
+namespace packs.visual
+
+struct GlbView {
+    byte_offset: u64,
+    byte_length: u64,
+    target: Option<u32>,
+}
+
+struct GlbAccessor {
+    buffer_view: u64,
+    component_type: u32,
+    count: u64,
+    kind: str,
+    min_max: Option<[[f32; 3]; 2]>,
+}
+
+struct GlbBuffer {
+    bytes: Vec<u8>,
+    views: Vec<GlbView>,
+    accessors: Vec<GlbAccessor>,
+}
+
+fn GlbBuffer.new() -> GlbBuffer {
+    GlbBuffer { bytes: [], views: [], accessors: [] }
+}
+
+fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+    out.push(((v >> 16) & 0xFF).to_u8())
+    out.push(((v >> 24) & 0xFF).to_u8())
+}
+
+fn push_f32_le(mut out: Vec<u8>, f: f32) {
+    push_u32_le(mut out, std.f32.to_bits(f))
+}
+
+fn GlbBuffer.view(mut b: GlbBuffer, data: [u8], target: Option<u32>) -> u64 {
+    while (b.bytes.len() % 4) != 0 {
+        b.bytes.push(0u8)
+    }
+    let offset = b.bytes.len()
+    b.bytes.push_bytes(data)
+    let i = b.views.len()
+    b.views.push(GlbView {
+        byte_offset: offset,
+        byte_length: data.len(),
+        target,
+    })
+    i
+}
+
+fn GlbBuffer.floats2(mut b: GlbBuffer, values: [[f32; 2]]) -> u64 {
+    let raw = Vec.with_capacity<u8>(values.len() * 8)
+    for i in 0..values.len() {
+        push_f32_le(mut raw, values[i][0])
+        push_f32_le(mut raw, values[i][1])
+    }
+    let view = b.view(raw.view_of(), .Some(34962))
+    let i = b.accessors.len()
+    b.accessors.push(GlbAccessor {
+        buffer_view: view,
+        component_type: 5126,
+        count: values.len(),
+        kind: "VEC2",
+        min_max: .None,
+    })
+    i
+}
+
+fn GlbBuffer.floats3(mut b: GlbBuffer, values: [[f32; 3]], position: bool) -> u64 {
+    let raw = Vec.with_capacity<u8>(values.len() * 12)
+    for i in 0..values.len() {
+        push_f32_le(mut raw, values[i][0])
+        push_f32_le(mut raw, values[i][1])
+        push_f32_le(mut raw, values[i][2])
+    }
+    let view = b.view(raw.view_of(), .Some(34962))
+    let min_max: Option<[[f32; 3]; 2]> = if position { bounds(values) } else { .None }
+    let i = b.accessors.len()
+    b.accessors.push(GlbAccessor {
+        buffer_view: view,
+        component_type: 5126,
+        count: values.len(),
+        kind: "VEC3",
+        min_max,
+    })
+    i
+}
+
+fn GlbBuffer.floats4(mut b: GlbBuffer, values: [[f32; 4]]) -> u64 {
+    let raw = Vec.with_capacity<u8>(values.len() * 16)
+    for i in 0..values.len() {
+        push_f32_le(mut raw, values[i][0])
+        push_f32_le(mut raw, values[i][1])
+        push_f32_le(mut raw, values[i][2])
+        push_f32_le(mut raw, values[i][3])
+    }
+    let view = b.view(raw.view_of(), .Some(34962))
+    let i = b.accessors.len()
+    b.accessors.push(GlbAccessor {
+        buffer_view: view,
+        component_type: 5126,
+        count: values.len(),
+        kind: "VEC4",
+        min_max: .None,
+    })
+    i
+}
+
+fn GlbBuffer.indices(mut b: GlbBuffer, values: [u32]) -> u64 {
+    let raw = Vec.with_capacity<u8>(values.len() * 4)
+    for i in 0..values.len() {
+        push_u32_le(mut raw, values[i])
+    }
+    let view = b.view(raw.view_of(), .Some(34963))
+    let i = b.accessors.len()
+    b.accessors.push(GlbAccessor {
+        buffer_view: view,
+        component_type: 5125,
+        count: values.len(),
+        kind: "SCALAR",
+        min_max: .None,
+    })
+    i
+}
+
+struct GlbImage {
+    name: str,
+    buffer_view: u64,
+}
+
+struct GlbTexture {
+    source: u64,
+}
+
+struct GlbMaterial {
+    name: str,
+    surface_id: Option<u8>,
+    gameplay_id: Option<u8>,
+    base_color: [f32; 4],
+    albedo_tex: Option<u64>,
+    normal_tex: Option<u64>,
+    emissive_tex: Option<u64>,
+}
+
+struct GlbAttrs {
+    position: u64,
+    normal: Option<u64>,
+    texcoords: Vec<(u64, u64)>,
+    color0: Option<u64>,
+}
+
+struct GlbPrimitive {
+    attrs: GlbAttrs,
+    indices: u64,
+    material: u64,
+}
+
+struct GlbMesh {
+    name: str,
+    primitives: Vec<GlbPrimitive>,
+}
+
+struct GlbNode {
+    name: str,
+    mesh: u64,
+    matrix: [f32; 16],
+}
+
+fn selected_textures(material: Material) -> Vec<TextureBinding> {
+    let roles: [TextureRole; 3] = [TextureRole.Albedo, TextureRole.Normal, TextureRole.Emissive]
+    let out: Vec<TextureBinding> = []
+    for ri in 0..3u64 {
+        let role = roles[ri]
+        let best_idx: Option<u64> = .None
+        let best_score: i32 = -1
+        for bi in 0..material.textures.len() {
+            let b = material.textures[bi]
+            if b.role != role {
+                continue
+            }
+            let name = std.text.ascii_lower_str(b.sampler)
+            let score: i32 = if name.starts_with("t") && (name.contains("basecolor") || name.contains("normal")) {
+                5
+            } else if name == "basecolor" || name == "normal" || name == "selfillum" {
+                4
+            } else if name.starts_with("py") || name.starts_with("pxz") {
+                1
+            } else {
+                3
+            }
+            if best_idx is .None || score >= best_score {
+                best_idx = .Some(bi)
+                best_score = score
+            }
+        }
+        if best_idx is .Some(bi) {
+            out.push(material.textures[bi].clone())
+        }
+    }
+    out
+}
+
+fn variant_key(mesh_id: u64, overrides: Map<u64, u64>) -> str {
+    let keys = overrides.keys()
+    keys.sort()
+    let parts: Vec<str> = ["$mesh_id"]
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if overrides.lookup(k) is .Some(v) {
+            parts.push("${k}=${v}")
+        }
+    }
+    std.text.join(parts, ",")
+}
+
+fn write_f32_array(mut w: std.json.Writer, vals: [f32]) {
+    w.begin_array()
+    for i in 0..vals.len() {
+        w.f32(vals[i])
+    }
+    w.end_array()
+}
+
+pub fn export_glb_bytes(scene: Scene, cache: VisualCache) -> Vec<u8> fails { packs.Error } {
+    let b = GlbBuffer.new()
+    let meshes: Vec<GlbMesh> = []
+    let nodes: Vec<GlbNode> = []
+    let mesh_variants = Map.new<str, u64>()
+    let attributes = Map.new<u64, GlbAttrs>()
+    let textures: Vec<GlbTexture> = []
+    let images: Vec<GlbImage> = []
+    let texture_map = Map.new<u64, u64>()
+
+    let used_set = Set.new<u64>()
+    for ii in 0..scene.instances.len() {
+        let inst = scene.instances[ii]
+        let subs = cache.meshes[inst.mesh_id].submeshes
+        for si in 0..subs.len() {
+            let mat = match inst.material_overrides.lookup(subs[si].material) {
+                .Some(ov) => ov,
+                .None => subs[si].material,
+            }
+            let _ = used_set.insert(mat)
+        }
+    }
+    let used = used_set.items()
+    used.sort()
+
+    for ui in 0..used.len() {
+        let id = used[ui]
+        let sel = selected_textures(cache.materials[id])
+        for bi in 0..sel.len() {
+            let binding = sel[bi]
+            if texture_map.contains(binding.texture) {
+                continue
+            }
+            let tex = cache.textures[binding.texture]
+            let (w, h, pixels) = try {
+                tex.rgba8()?
+            } catch {
+                packs.Error { msg } => fail packs.err("GLB texture ${tex.name}: $msg"),
+            }
+            if binding.role == .Normal {
+                let bc5 = match tex.data {
+                    .Dds { format: .BC5RgUnorm, .. } | .Dds { format: .BC5RgSnorm, .. } => true,
+                    _ => false,
+                }
+                let reconstruct_z = bc5 || binding.bitmap_usage == .Some(11u8)
+                let npix = pixels.len() / 4
+                for pi in 0..npix {
+                    let off = pi * 4
+                    let r = pixels[off]
+                    let g = pixels[off + 1]
+                    let bl = pixels[off + 2]
+                    let a = pixels[off + 3]
+                    let x: u8 = r
+                    let y: u8 = g
+                    if !bc5 {
+                        if binding.bitmap_usage == .Some(19u8) || binding.bitmap_usage == .Some(20u8) {
+                            x = r
+                            y = a
+                        } else if binding.bitmap_usage == .Some(26u8) || binding.bitmap_usage == .Some(27u8) {
+                            x = a
+                            y = g
+                        }
+                    }
+                    let z: u8 = if reconstruct_z {
+                        let fx = x.to_f32() / 127.5 - 1.0
+                        let fy = y.to_f32() / 127.5 - 1.0
+                        let d = 1.0 - fx * fx - fy * fy
+                        let clamped = if d > 0.0 { d } else { 0.0 }
+                        std.f32.round((std.f32.sqrt(clamped) * 0.5 + 0.5) * 255.0).to_u8()
+                    } else {
+                        bl
+                    }
+                    pixels[off] = x
+                    pixels[off + 1] = y
+                    pixels[off + 2] = z
+                    pixels[off + 3] = 255u8
+                }
+            }
+            let png = try {
+                image.png_encode(image.Image { w, h, pixels: move pixels })?
+            } catch {
+                e => fail packs.err("GLB PNG encode ${tex.name}: $e"),
+            }
+            let view = b.view(png.view_of(), .None)
+            let img_idx = images.len()
+            images.push(GlbImage { name: tex.name.clone(), buffer_view: view })
+            texture_map.insert(binding.texture, img_idx)
+            textures.push(GlbTexture { source: img_idx })
+        }
+    }
+
+    let materials: Vec<GlbMaterial> = []
+    let material_map = Map.new<u64, u64>()
+    for ui in 0..used.len() {
+        let id = used[ui]
+        let m = cache.materials[id]
+        let base_color: [f32; 4] = match m.base_color {
+            .Some(bc) => bc,
+            .None => [1.0, 1.0, 1.0, 1.0],
+        }
+        let albedo_tex: Option<u64> = .None
+        let normal_tex: Option<u64> = .None
+        let emissive_tex: Option<u64> = .None
+        let sel = selected_textures(m)
+        for bi in 0..sel.len() {
+            let binding = sel[bi]
+            let .Some(tex_idx) = texture_map.lookup(binding.texture) else {
+                continue
+            }
+            if binding.role == .Albedo {
+                albedo_tex = .Some(tex_idx)
+            } else if binding.role == .Normal {
+                normal_tex = .Some(tex_idx)
+            } else if binding.role == .Emissive {
+                emissive_tex = .Some(tex_idx)
+            }
+        }
+        material_map.insert(id, materials.len())
+        materials.push(GlbMaterial {
+            name: m.name.clone(),
+            surface_id: m.surface_id,
+            gameplay_id: m.gameplay_id,
+            base_color,
+            albedo_tex,
+            normal_tex,
+            emissive_tex,
+        })
+    }
+
+    for ii in 0..scene.instances.len() {
+        let instance = scene.instances[ii]
+        let key = variant_key(instance.mesh_id, instance.material_overrides)
+        let mesh_index: u64 = match mesh_variants.lookup(key) {
+            .Some(idx) => idx,
+            .None => {
+                let m = cache.meshes[instance.mesh_id]
+                let attrs: GlbAttrs = match attributes.lookup(instance.mesh_id) {
+                    .Some(a) => a,
+                    .None => {
+                        let pos_acc = b.floats3(m.positions.view_of(), true)
+                        let norm_acc: Option<u64> = if m.normals.len() == m.positions.len() {
+                            .Some(b.floats3(m.normals.view_of(), false))
+                        } else {
+                            .None
+                        }
+                        let texcoords: Vec<(u64, u64)> = []
+                        for ch in 0..m.uvs.len() {
+                            if m.uvs[ch].len() == m.positions.len() {
+                                texcoords.push((ch, b.floats2(m.uvs[ch].view_of())))
+                            }
+                        }
+                        let color0: Option<u64> = if !m.colors.is_empty() && m.colors[0].len() == m.positions.len() {
+                            .Some(b.floats4(m.colors[0].view_of()))
+                        } else {
+                            .None
+                        }
+                        let a = GlbAttrs { position: pos_acc, normal: norm_acc, texcoords, color0 }
+                        attributes.insert(instance.mesh_id, a.clone())
+                        a
+                    },
+                }
+                let primitives: Vec<GlbPrimitive> = []
+                for si in 0..m.submeshes.len() {
+                    let s = m.submeshes[si]
+                    let mat = match instance.material_overrides.lookup(s.material) {
+                        .Some(ov) => ov,
+                        .None => s.material,
+                    }
+                    let first = s.first_index.to_u64()
+                    let end = first + s.index_count.to_u64()
+                    let indices = b.indices(m.indices[first..end])
+                    let .Some(mat_idx) = material_map.lookup(mat) else {
+                        fail packs.err("GLB material $mat missing")
+                    }
+                    primitives.push(GlbPrimitive {
+                        attrs: attrs.clone(),
+                        indices,
+                        material: mat_idx,
+                    })
+                }
+                let idx = meshes.len()
+                meshes.push(GlbMesh { name: m.name.clone(), primitives })
+                mesh_variants.insert(key, idx)
+                idx
+            },
+        }
+        let t = instance.transform
+        nodes.push(GlbNode {
+            name: instance.name.clone(),
+            mesh: mesh_index,
+            matrix: [
+                t[0], t[3], t[6], 0.0,
+                t[1], t[4], t[7], 0.0,
+                t[2], t[5], t[8], 0.0,
+                t[9], t[10], t[11], 1.0,
+            ],
+        })
+    }
+
+    // Serialize glTF 2.0 JSON chunk
+    let w = std.json.Writer.new()
+    w.begin_object()
+
+    w.key("asset")
+    w.begin_object()
+    w.field_str("version", "2.0")
+    w.field_str("generator", "tmassets")
+    w.end_object()
+
+    w.field_u64("scene", 0)
+
+    w.key("scenes")
+    w.begin_array()
+    w.begin_object()
+    w.key("nodes")
+    w.begin_array()
+    for i in 0..nodes.len() {
+        w.u64(i)
+    }
+    w.end_array()
+    w.end_object()
+    w.end_array()
+
+    w.key("nodes")
+    w.begin_array()
+    for i in 0..nodes.len() {
+        let nd = nodes[i]
+        w.begin_object()
+        w.field_str("name", nd.name)
+        w.field_u64("mesh", nd.mesh)
+        w.key("matrix")
+        write_f32_array(mut w, nd.matrix)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("meshes")
+    w.begin_array()
+    for i in 0..meshes.len() {
+        let gm = meshes[i]
+        w.begin_object()
+        w.field_str("name", gm.name)
+        w.key("primitives")
+        w.begin_array()
+        for pi in 0..gm.primitives.len() {
+            let pr = gm.primitives[pi]
+            w.begin_object()
+            w.key("attributes")
+            w.begin_object()
+            w.field_u64("POSITION", pr.attrs.position)
+            if pr.attrs.normal is .Some(nacc) {
+                w.field_u64("NORMAL", nacc)
+            }
+            for ti in 0..pr.attrs.texcoords.len() {
+                let (ch, acc) = pr.attrs.texcoords[ti]
+                w.field_u64("TEXCOORD_$ch", acc)
+            }
+            if pr.attrs.color0 is .Some(cacc) {
+                w.field_u64("COLOR_0", cacc)
+            }
+            w.end_object()
+            w.field_u64("indices", pr.indices)
+            w.field_u64("material", pr.material)
+            w.field_u64("mode", 4)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("materials")
+    w.begin_array()
+    for i in 0..materials.len() {
+        let gm = materials[i]
+        w.begin_object()
+        w.field_str("name", gm.name)
+        w.field_bool("doubleSided", true)
+        w.key("extras")
+        w.begin_object()
+        match gm.surface_id {
+            .Some(sid) => w.field_u64("surfaceId", sid.to_u64()),
+            .None => w.field_null("surfaceId"),
+        }
+        match gm.gameplay_id {
+            .Some(gid) => w.field_u64("gameplayId", gid.to_u64()),
+            .None => w.field_null("gameplayId"),
+        }
+        w.end_object()
+        if gm.normal_tex is .Some(nt) {
+            w.key("normalTexture")
+            w.begin_object()
+            w.field_u64("index", nt)
+            w.end_object()
+        }
+        if gm.emissive_tex is .Some(et) {
+            w.key("emissiveTexture")
+            w.begin_object()
+            w.field_u64("index", et)
+            w.end_object()
+            w.key("emissiveFactor")
+            write_f32_array(mut w, [1.0, 1.0, 1.0])
+        }
+        w.key("pbrMetallicRoughness")
+        w.begin_object()
+        w.key("baseColorFactor")
+        write_f32_array(mut w, gm.base_color)
+        w.field_f32("metallicFactor", 0.0)
+        w.field_f32("roughnessFactor", 0.8)
+        if gm.albedo_tex is .Some(at) {
+            w.key("baseColorTexture")
+            w.begin_object()
+            w.field_u64("index", at)
+            w.end_object()
+        }
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("textures")
+    w.begin_array()
+    for i in 0..textures.len() {
+        w.begin_object()
+        w.field_u64("source", textures[i].source)
+        w.field_u64("sampler", 0)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("images")
+    w.begin_array()
+    for i in 0..images.len() {
+        w.begin_object()
+        w.field_str("name", images[i].name)
+        w.field_u64("bufferView", images[i].buffer_view)
+        w.field_str("mimeType", "image/png")
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("samplers")
+    w.begin_array()
+    w.begin_object()
+    w.field_u64("magFilter", 9729)
+    w.field_u64("minFilter", 9987)
+    w.field_u64("wrapS", 10497)
+    w.field_u64("wrapT", 10497)
+    w.end_object()
+    w.end_array()
+
+    w.key("buffers")
+    w.begin_array()
+    w.begin_object()
+    w.field_u64("byteLength", b.bytes.len())
+    w.end_object()
+    w.end_array()
+
+    w.key("bufferViews")
+    w.begin_array()
+    for i in 0..b.views.len() {
+        let v = b.views[i]
+        w.begin_object()
+        w.field_u64("buffer", 0)
+        w.field_u64("byteOffset", v.byte_offset)
+        w.field_u64("byteLength", v.byte_length)
+        if v.target is .Some(t) {
+            w.field_u64("target", t.to_u64())
+        }
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("accessors")
+    w.begin_array()
+    for i in 0..b.accessors.len() {
+        let a = b.accessors[i]
+        w.begin_object()
+        w.field_u64("bufferView", a.buffer_view)
+        w.field_u64("componentType", a.component_type.to_u64())
+        w.field_u64("count", a.count)
+        w.field_str("type", a.kind)
+        if a.min_max is .Some(mm) {
+            w.key("min")
+            write_f32_array(mut w, mm[0])
+            w.key("max")
+            write_f32_array(mut w, mm[1])
+        }
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("extras")
+    w.begin_object()
+    w.key("diagnostics")
+    w.begin_array()
+    for i in 0..scene.diagnostics.len() {
+        let d = scene.diagnostics[i]
+        w.begin_object()
+        w.field_str("feature", d.feature)
+        w.field_str("asset", d.asset)
+        w.field_str("message", d.message)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+
+    w.end_object()
+
+    let doc = std.bytes.Bytes.into_vec(move w.finish_bytes())
+    while (doc.len() % 4) != 0 {
+        doc.push(0x20u8)
+    }
+    while (b.bytes.len() % 4) != 0 {
+        b.bytes.push(0u8)
+    }
+
+    let total_len = (12 + 8 + doc.len() + 8 + b.bytes.len()).to_u32()
+    let out = Vec.with_capacity<u8>(total_len.to_u64())
+    push_u32_le(mut out, 0x4654_6c67u32) // "glTF"
+    push_u32_le(mut out, 2u32)
+    push_u32_le(mut out, total_len)
+    push_u32_le(mut out, doc.len().to_u32())
+    push_u32_le(mut out, 0x4e4f_534au32) // "JSON"
+    out.push_bytes(doc.view_of())
+    push_u32_le(mut out, b.bytes.len().to_u32())
+    push_u32_le(mut out, 0x004e_4942u32) // "BIN\0"
+    out.push_bytes(b.bytes.view_of())
+    out
+}
+
+pub fn export_gltf(
+    path: str,
+    scene: Scene,
+    cache: VisualCache,
+) needs { std.sys.Fs } fails { packs.Error } {
+    let out = export_glb_bytes(scene, cache)?
+    try {
+        std.sys.Fs.write(path, out)?
+    } catch {
+        e => fail packs.err("writing $path: $e"),
+    }
+}
+
+test "export_glb_roundtrip_with_dds_texture" {
+    // Build a minimal 1-triangle scene with a BC1 DDS albedo texture and verify GLB output.
+    let dds: Vec<u8> = Vec.filled(136, 0u8)
+    dds[0] = 0x44
+    dds[1] = 0x44
+    dds[2] = 0x53
+    dds[3] = 0x20
+    write_u32_le(mut dds, 4, 124)
+    write_u32_le(mut dds, 8, 0x81007)
+    write_u32_le(mut dds, 12, 4)
+    write_u32_le(mut dds, 16, 4)
+    write_u32_le(mut dds, 20, 8)
+    write_u32_le(mut dds, 76, 32)
+    write_u32_le(mut dds, 80, 4)
+    write_u32_le(mut dds, 108, 0x1000)
+    dds[84] = 0x44
+    dds[85] = 0x58
+    dds[86] = 0x54
+    dds[87] = 0x31
+    dds[128] = 0x00
+    dds[129] = 0xF8
+    let tex = Texture.decode("albedo.dds", move dds)?
+
+    let cache = VisualCache.empty()
+    cache.meshes.push(Mesh {
+        name: "tri",
+        positions: [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        normals: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+        uvs: [[[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]],
+        indices: [0, 1, 2],
+        submeshes: [Submesh { first_index: 0, index_count: 3, material: 0, lod_mask: 1 }],
+        ..Mesh.default()
+    })
+    cache.materials.push(Material {
+        name: "mat0",
+        surface_id: .Some(1u8),
+        gameplay_id: .Some(0u8),
+        textures: [TextureBinding {
+            sampler: "BaseColor",
+            role: TextureRole.Albedo,
+            texture: 0,
+            bitmap_usage: .None,
+        }],
+        base_color: .None,
+    })
+    cache.textures.push(move tex)
+    let scene = Scene {
+        instances: [Instance {
+            name: "inst0",
+            mesh_id: 0,
+            transform: IDENTITY,
+            material_overrides: Map.new(),
+        }],
+        ..Scene.default()
+    }
+    let glb = export_glb_bytes(scene, cache)?
+    assert glb.len() > 28
+    assert read_u32_le(glb.view_of(), 0) == 0x4654_6c67u32
+    assert read_u32_le(glb.view_of(), 4) == 2u32
+    assert read_u32_le(glb.view_of(), 8).to_u64() == glb.len()
+    let json_len = read_u32_le(glb.view_of(), 12).to_u64()
+    assert read_u32_le(glb.view_of(), 16) == 0x4e4f_534au32
+    let bin_hdr = 20 + json_len
+    assert read_u32_le(glb.view_of(), bin_hdr + 4) == 0x004e_4942u32
+    // Verify the JSON parses cleanly!
+    let json_slice = glb[20..bin_hdr]
+    let cur = std.json.Cursor.new(json_slice)
+    let asset = cur.field("asset")?
+    assert asset.str_or("version", "")? == "2.0"
+}

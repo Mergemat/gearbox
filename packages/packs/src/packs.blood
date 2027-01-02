@@ -1,0 +1,256 @@
+namespace packs.packs
+
+const HEX_UPPER: [u8; 16] = [
+    0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37,
+    0x38, 0x39, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46,
+]
+
+pub fn name_hash(name: str) -> str {
+    let lower = std.text.ascii_lower_str(name)
+    let b = std.bytes.of_str(lower)
+    let d = Vec.with_capacity<u8>(17)
+    d.push((b.len() & 0xFF).to_u8())
+    let digest = packs.md5.md5(b.view_of())
+    for i in 0..16u64 {
+        d.push(digest[i])
+    }
+    let out = Vec.with_capacity<u8>(d.len() * 2)
+    for i in 0..d.len() {
+        let x = d[i]
+        out.push(HEX_UPPER[(x % 16).to_u64()])
+        out.push(HEX_UPPER[(x / 16).to_u64()])
+    }
+    out.into_str_lossy()
+}
+
+pub fn environment(collection: Option<str>) -> Option<str> {
+    let .Some(c) = collection else {
+        return .None
+    }
+    match c {
+        "26" | "Stadium" => .Some("Stadium"),
+        "25" => .Some("Stadium256"),
+        "15" => .Some("GreenCoast"),
+        "16" => .Some("RedIsland"),
+        "28" => .Some("BlueBay"),
+        "29" => .Some("WhiteShore"),
+        "10003" | "Vehicles" => .Some("Vehicles"),
+        _ => .None,
+    }
+}
+
+fn hex_nibble(c: u8) -> u8 {
+    if c >= 0x30 && c <= 0x39 {
+        c - 0x30
+    } else if c >= 0x41 && c <= 0x46 {
+        c - 0x41 + 10
+    } else if c >= 0x61 && c <= 0x66 {
+        c - 0x61 + 10
+    } else {
+        assert false
+        0
+    }
+}
+
+fn parse_key_hex(hex: str) -> [u8; 16] {
+    let b = std.bytes.of_str(hex)
+    let base: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 {
+        let hi = hex_nibble(b[2 * i])
+        let lo = hex_nibble(b[2 * i + 1])
+        base[i] = (hi << 4) | lo
+    }
+    packs.pak.key_from_base(base)
+}
+
+pub fn keys() -> Map<str, [u8; 16]> {
+    let m = Map.new<str, [u8; 16]>()
+    m.insert("stadium", parse_key_hex("5B985F4CC43013C458A4C99A4B285E1E"))
+    m.insert("maniaplanet", parse_key_hex("24283C7980351AAB426F880FBA61817C"))
+    m.insert("maniaplanet_core", parse_key_hex("24283C7980351AAB426F880FBA61817C"))
+    m.insert("maniaplanet_modelssport", parse_key_hex("24283C7980351AAB426F880FBA61817C"))
+    m.insert("skins_stadiumprestige", parse_key_hex("24283C7980351AAB426F880FBA61817C"))
+    m.insert("bluebay", parse_key_hex("105C22EB2CFAC821DF2282E634B453BD"))
+    m.insert("greencoast", parse_key_hex("105C22EB2CFAC821DF2282E634B453BD"))
+    m.insert("redisland", parse_key_hex("105C22EB2CFAC821DF2282E634B453BD"))
+    m.insert("whiteshore", parse_key_hex("105C22EB2CFAC821DF2282E634B453BD"))
+    m.insert("resource", parse_key_hex("087480148E51B70DD83AF2D86F974FEF"))
+    m.insert("titles", parse_key_hex("29E6D9E44FB38ED1BC1F21E400FF273F"))
+    m.insert("trackmania.title.pack", parse_key_hex("50106CD3E964B316CAA0780F4949737D"))
+    m
+}
+
+pub fn key(pack: str) -> Option<[u8; 16]> {
+    let lower = std.text.ascii_lower_str(pack)
+    match lower {
+        "stadium" => .Some(parse_key_hex("5B985F4CC43013C458A4C99A4B285E1E")),
+        "maniaplanet"
+        | "maniaplanet_core"
+        | "maniaplanet_modelssport"
+        | "skins_stadiumprestige" => .Some(parse_key_hex("24283C7980351AAB426F880FBA61817C")),
+        "bluebay" | "greencoast" | "redisland" | "whiteshore" => {
+            .Some(parse_key_hex("105C22EB2CFAC821DF2282E634B453BD"))
+        },
+        "resource" => .Some(parse_key_hex("087480148E51B70DD83AF2D86F974FEF")),
+        "titles" => .Some(parse_key_hex("29E6D9E44FB38ED1BC1F21E400FF273F")),
+        "trackmania.title.pack" => .Some(parse_key_hex("50106CD3E964B316CAA0780F4949737D")),
+        _ => .None,
+    }
+}
+
+pub fn block_name(path: str) -> str {
+    let norm = path.replace("\\", "/")
+    let parts = norm.split("/")
+    let f = if parts.len() > 0 { parts[parts.len() - 1] } else { path }
+    let dots = f.split(".")
+    if dots.len() > 0 { dots[0].clone() } else { f.clone() }
+}
+
+pub fn path_key(p: str) -> str {
+    std.text.ascii_lower_str(p.replace("/", "\\"))
+}
+
+fn trim_end_matches_str(s: str, suffix: str) -> str {
+    let cur = s.clone()
+    while suffix.len() > 0 && cur.ends_with(suffix) {
+        cur = cur[0..(cur.len() - suffix.len())].clone()
+    }
+    cur
+}
+
+@derive(Copy, Eq, Show)
+pub struct FileRef {
+    pub pak: u64,
+    pub file: u64,
+}
+
+pub struct PackSet {
+    pub paks: Vec<packs.pak.Pak>,
+    priv index: Map<str, FileRef>,
+}
+
+pub fn PackSet.open(dir: str) -> PackSet needs { std.sys.Fs } fails { packs.Error } {
+    let dir_entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        e => fail packs.err("reading $dir: $e"),
+    }
+    let entries: Vec<str> = []
+    for i in 0..dir_entries.len() {
+        let name = dir_entries[i].name
+        let lower = std.text.ascii_lower_str(name)
+        if lower.ends_with(".pak") || lower.ends_with(".pack.gbx") {
+            entries.push(std.path.join(dir, name))
+        }
+    }
+    entries.sort()
+    let key_map = keys()
+    let paks: Vec<packs.pak.Pak> = []
+    for i in 0..entries.len() {
+        let p = entries[i]
+        let .Ok(name) = try std.path.file_name(p) else {
+            continue
+        }
+        let fname = std.text.ascii_lower_str(name)
+        let stem = trim_end_matches_str(trim_end_matches_str(fname, ".pak"), ".gbx")
+        let pak = packs.pak.Pak.open(p, .None)?
+        match key_map.lookup(stem) {
+            .Some(k) => {
+                try {
+                    pak.set_key(k)?
+                } catch {
+                    packs.Error { msg } => fail packs.err("$p: $msg"),
+                }
+            },
+            .None => {
+                if (pak.header_flags & 1) == 0 && (pak.header_flags & 3) != 0 {
+                    let _ = try pak.set_key([0u8; 16])
+                } else {
+                    continue
+                }
+            },
+        }
+        paks.push(move pak)
+    }
+    let total_files: u64 = 0
+    for pi in 0..paks.len() {
+        total_files = total_files + paks[pi].files.len()
+    }
+    let index = Map.with_capacity<str, FileRef>(total_files)
+    for pi in 0..paks.len() {
+        let nfolders = paks[pi].folders.len()
+        let folder_keys = Vec.with_capacity<str>(nfolders)
+        for fi in 0..nfolders {
+            folder_keys.push(path_key(paks[pi].folder_path(.Some(fi))))
+        }
+        let nfiles = paks[pi].files.len()
+        for fi in 0..nfiles {
+            let name_key = path_key(paks[pi].files[fi].name)
+            let pk: str = match paks[pi].files[fi].folder {
+                .Some(fidx) => "${folder_keys[fidx]}${name_key}",
+                .None => name_key,
+            }
+            if !index.contains(pk) {
+                index.insert(pk, FileRef { pak: pi, file: fi })
+            }
+        }
+    }
+    PackSet { paks: move paks, index: move index }
+}
+
+pub fn PackSet.find(ps: PackSet, path: str) -> Option<FileRef> {
+    let p = path_key(path)
+    if ps.index.lookup(p) is .Some(r) {
+        return .Some(r)
+    }
+    let parts = p.split("\\")
+    let k = parts.len()
+    while k > 0 {
+        k = k - 1
+        let dir = ""
+        for i in 0..k {
+            dir.push(parts[i])
+            dir.push("\\")
+        }
+        let tail: Vec<str> = []
+        for i in k..parts.len() {
+            tail.push(parts[i].clone())
+        }
+        let name = std.text.join(tail, "\\")
+        let hashed = std.text.ascii_lower_str(name_hash(name))
+        let candidate = "${dir}${hashed}"
+        if ps.index.lookup(candidate) is .Some(r) {
+            return .Some(r)
+        }
+    }
+    .None
+}
+
+pub fn PackSet.read(ps: PackSet, r: FileRef) -> Vec<u8> needs { std.sys.Fs } fails { packs.Error } {
+    if r.pak >= ps.paks.len() {
+        fail packs.err("pack index ${r.pak} out of range")
+    }
+    packs.unpack.unpack(ps.paks[r.pak], r.file)?
+}
+
+pub fn PackSet.read_path(ps: PackSet, path: str) -> Vec<u8> needs { std.sys.Fs } fails { packs.Error } {
+    let .Some(r) = ps.find(path) else {
+        fail packs.err("$path: not in any pack")
+    }
+    ps.read(r)?
+}
+
+pub fn PackSet.files(ps: PackSet) -> Vec<(FileRef, packs.pak.PakFile)> {
+    let out: Vec<(FileRef, packs.pak.PakFile)> = []
+    for pi in 0..ps.paks.len() {
+        let nfiles = ps.paks[pi].files.len()
+        for fi in 0..nfiles {
+            out.push((FileRef { pak: pi, file: fi }, ps.paks[pi].files[fi].clone()))
+        }
+    }
+    out
+}
+
+test "name_hash_matches_pack" {
+    assert name_hash("TuningsSport.VehicleTunings.Gbx") == "F1979CFDD90ED1A48C1487A4B3B395D9B3"
+}

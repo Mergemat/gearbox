@@ -1,0 +1,192 @@
+namespace engine.vehicle.ghost
+
+@derive(Copy, Eq, Show)
+pub struct Contact {
+    pub pose: engine.math.Iso = engine.math.ISO_IDENTITY,
+    pub velocity: engine.math.Vec3 = engine.math.VEC3_ZERO,
+}
+
+pub fn overlap(bounds: engine.math.Aabb, a: engine.math.Iso, b: engine.math.Iso) -> Option<(engine.math.Vec3, f32)> {
+    let ac = a.transform_y_first(bounds.center)
+    let bc = b.transform_point(bounds.center)
+    let delta = bc.sub(ac)
+    let axes_a = [a.rot.col(0), a.rot.col(1), a.rot.col(2)]
+    let axes_b = [b.rot.col(0), b.rot.col(1), b.rot.col(2)]
+    let r: [[f32; 3]; 3] = [
+        [axes_a[0].dot_yxz(axes_b[0]), axes_a[0].dot_yxz(axes_b[1]), axes_a[0].dot_yxz(axes_b[2])],
+        [axes_a[1].dot_yxz(axes_b[0]), axes_a[1].dot_yxz(axes_b[1]), axes_a[1].dot_yxz(axes_b[2])],
+        [axes_a[2].dot_yxz(axes_b[0]), axes_a[2].dot_yxz(axes_b[1]), axes_a[2].dot_yxz(axes_b[2])],
+    ]
+    let abs: [[f32; 3]; 3] = [
+        [std.f32.abs(r[0][0]), std.f32.abs(r[0][1]), std.f32.abs(r[0][2])],
+        [std.f32.abs(r[1][0]), std.f32.abs(r[1][1]), std.f32.abs(r[1][2])],
+        [std.f32.abs(r[2][0]), std.f32.abs(r[2][1]), std.f32.abs(r[2][2])],
+    ]
+    let t: [f32; 3] = [
+        axes_a[0].dot_yxz(delta),
+        axes_a[1].dot_yxz(delta),
+        axes_a[2].dot_yxz(delta),
+    ]
+    let h = bounds.half
+    let best = std.f32.MIN
+    let normal = engine.math.VEC3_ZERO
+    for i in 0..3u64 {
+        let separation = std.f32.abs(t[i]) - (h.x * abs[i][0] + h.at(i) + h.y * abs[i][1] + h.z * abs[i][2])
+        if 0.0 < separation {
+            return .None
+        }
+        if best < separation {
+            best = separation
+            normal = if t[i] < 0.0 { axes_a[i].neg() } else { axes_a[i] }
+        }
+    }
+    for j in 0..3u64 {
+        let d = axes_b[j].dot_yxz(delta)
+        let separation = std.f32.abs(d) - (h.y * abs[1][j] + h.x * abs[0][j] + h.z * abs[2][j] + h.at(j))
+        if 0.0 < separation {
+            return .None
+        }
+        if best < separation {
+            best = separation
+            normal = if d < 0.0 { axes_b[j].neg() } else { axes_b[j] }
+        }
+    }
+    let eps: f32 = 0.00001
+    for i in 0..3u64 {
+        for j in 0..3u64 {
+            abs[i][j] = abs[i][j] + eps
+        }
+    }
+    let uv_table: [[u64; 2]; 3] = [[1, 2], [0, 2], [0, 1]]
+    for i in 0..3u64 {
+        let p = (i + 1) % 3
+        let q = (i + 2) % 3
+        for j in 0..3u64 {
+            let u = uv_table[j][0]
+            let v = uv_table[j][1]
+            let d = t[q] * r[p][j] - t[p] * r[q][j]
+            let radius = h.at(p) * abs[q][j] + h.at(q) * abs[p][j] + h.at(u) * abs[i][v] + h.at(v) * abs[i][u]
+            let separation = std.f32.abs(d) - radius
+            if eps < separation {
+                return .None
+            }
+            let axis = engine.math.VEC3_ZERO
+            axis.set(p, -r[q][j])
+            axis.set(q, r[p][j])
+            let length = std.f32.sqrt(axis.dot(axis))
+            if length > eps {
+                let sep = separation / length
+                if best < sep * 1.05 {
+                    axis = engine.math.Vec3.new(axis.x / length, axis.y / length, axis.z / length)
+                    normal = engine.math.Vec3.new(
+                        a.rot.rows[0].dot_yxz(axis),
+                        a.rot.rows[1].dot_yxz(axis),
+                        a.rot.rows[2].dot_yxz(axis),
+                    )
+                    if d < 0.0 {
+                        normal = normal.neg()
+                    }
+                    best = sep
+                }
+            }
+        }
+    }
+    .Some((normal, -best))
+}
+
+pub fn response(
+    bounds: engine.math.Aabb,
+    mut body: engine.dyna.BodyState,
+    contacts: [Contact],
+    remaining: f32,
+) -> bool {
+    if contacts.len() == 0 {
+        return false
+    }
+    let speed = std.f32.sqrt(body.vel.dot(body.vel))
+    let up = body.rot.col(1)
+    let forward = body.rot.col(2)
+    let sum = engine.math.VEC3_ZERO
+    let turn: f32 = 0.0
+    let total: f32 = 0.0
+    let maximum: f32 = 0.0
+    for contact in contacts {
+        let ghost_speed = std.f32.sqrt(contact.velocity.dot(contact.velocity))
+        let weight = if ghost_speed <= speed {
+            1.0
+        } else {
+            (speed - ghost_speed * 0.9) / (ghost_speed - ghost_speed * 0.9)
+        }
+        if weight <= 0.00001 {
+            continue
+        }
+        let pose = engine.math.Iso.new(contact.pose.rot, contact.pose.pos.sub(contact.velocity.scale(remaining)))
+        let .Some(hit) = overlap(bounds, engine.math.Iso.new(body.rot, body.pos), pose) else {
+            continue
+        }
+        let (n0, depth) = hit
+        let depth_w = if depth / 0.15 >= 1.0 { 1.0 } else { depth / 0.15 }
+        let w = weight * depth_w
+        let n = n0.sub(up.scale(n0.dot_yxz(up)))
+        let correction = n.scale(-speed * 0.1)
+        let gf0 = contact.pose.rot.col(2)
+        let gf = gf0.sub(up.scale(gf0.dot_yxz(up)))
+        let fwd = forward.sub(up.scale(forward.dot_yxz(up)))
+        let cross = engine.math.Vec3.new(
+            fwd.y * gf.z - fwd.z * gf.y,
+            fwd.z * gf.x - fwd.x * gf.z,
+            fwd.x * gf.y - fwd.y * gf.x,
+        )
+        let length = std.f32.sqrt(cross.dot(cross))
+        let angle = if length > 0.00001 {
+            engine.math.angle_approx(length, fwd.dot_yxz(gf))
+        } else {
+            0.0
+        }
+        if cross.dot_yxz(up) < 0.0 {
+            angle = -angle
+        }
+        total = total + w
+        turn = turn + angle * 0.1 * w
+        sum = sum.add(correction.add(contact.velocity).scale(w))
+        if maximum < w {
+            maximum = w
+        }
+    }
+    if total > 0.001 {
+        let inverse = 1.0 / total
+        let velocity = sum.scale(inverse).sub(body.vel).scale(maximum).add(body.vel)
+        let length = std.f32.sqrt(velocity.dot(velocity))
+        if speed < length {
+            velocity = velocity.scale(speed / length)
+        }
+        body.vel = velocity
+        body.ang_vel = body.ang_vel.add(up.scale(turn * inverse))
+        true
+    } else {
+        maximum != 0.0
+    }
+}
+
+test "tilted boxes edge contact" {
+    let bounds = engine.math.Aabb.new(engine.math.Vec3.new(0.0, 0.6, 0.1), engine.math.Vec3.new(1.0, 0.6, 2.1))
+    let body = engine.math.Iso.from_array([
+        -0.853163600, -0.261091173, 0.451601535,
+        -0.344319761, 0.932203352, -0.111538440,
+        -0.391862780, -0.250655800, -0.885220826,
+        752.428589, 29.2648754, 787.520264,
+    ])
+    let other = engine.math.Iso.from_array([
+        -0.869734108, 0.00307221711, 0.493511468,
+        -0.131082475, 0.962624729, -0.237004206,
+        -0.475794464, -0.270821303, -0.836824894,
+        755.743652, 28.2769547, 785.662781,
+    ])
+    let hit = overlap(bounds, body, other)
+    assert hit is .Some(_)
+    if hit is .Some(pair) {
+        let (normal, depth) = pair
+        assert normal == engine.math.Vec3.new(0.8903426, 0.12066798, 0.43901017)
+        assert depth == 0.04222954
+    }
+}

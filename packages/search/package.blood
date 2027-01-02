@@ -1,0 +1,11 @@
+Package {
+    name: "search"
+    deps: [
+        Dep { name: "engine" }
+        Dep { name: "run" }
+        Dep { name: "world" }
+    ]
+    test_deps: [
+        Dep { name: "packs" }
+    ]
+}

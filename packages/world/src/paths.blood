@@ -1,0 +1,20 @@
+namespace world.paths
+
+pub fn map_stem(path: str) -> Option<str> {
+    let name_res = try std.path.file_name(path)
+    let .Ok(name) = name_res else { return .None }
+    let suffix_len: u64 = 8 // ".map.gbx"
+    if name.len() < suffix_len {
+        return .None
+    }
+    let n = name.len() - suffix_len
+    if !name.is_char_boundary(n) {
+        return .None
+    }
+    let tail = name[n..name.len()]
+    if std.text.eq_ignore_ascii_case(tail, ".map.gbx") {
+        .Some(name[0..n].clone())
+    } else {
+        .None
+    }
+}

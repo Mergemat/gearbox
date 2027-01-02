@@ -1,0 +1,204 @@
+namespace engine.dyna.kinematic
+
+const F32_PI: f32 = 3.1415927
+
+@derive(Copy, Eq, Show)
+pub enum Easing {
+    Constant,
+    Linear,
+    Square,
+    Decelerate,
+    InOut,
+    Unknown(u8),
+}
+
+@inline
+pub fn Easing.default() -> Easing {
+    Easing.Constant
+}
+
+pub fn Easing.from_code(code: u8) -> Easing {
+    match code {
+        0 => Easing.Constant,
+        1 => Easing.Linear,
+        2 => Easing.Square,
+        3 => Easing.Decelerate,
+        4 => Easing.InOut,
+        n => Easing.Unknown(n),
+    }
+}
+
+pub fn Easing.code(e: Easing) -> u8 {
+    match e {
+        .Constant => 0,
+        .Linear => 1,
+        .Square => 2,
+        .Decelerate => 3,
+        .InOut => 4,
+        .Unknown(n) => n,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Segment {
+    pub easing: Easing = Easing.Constant,
+    pub reversed: u8 = 0,
+    pub duration: u32 = 0,
+}
+
+@inline
+pub fn Segment.default() -> Segment {
+    Segment { easing: Easing.Constant, reversed: 0, duration: 0 }
+}
+
+@derive(Eq, Show)
+pub struct MotionCurve {
+    pub segments: Vec<Segment> = [],
+    pub cached_duration: u32 = 0,
+}
+
+@inline
+pub fn MotionCurve.default() -> MotionCurve {
+    MotionCurve { segments: [], cached_duration: 0 }
+}
+
+@overflow(wrap)
+pub fn MotionCurve.duration(mut c: MotionCurve) -> u32 {
+    if c.segments.is_empty() {
+        return 1000u32
+    }
+    if c.cached_duration == 0u32 {
+        let total: u32 = 0u32
+        let i: u64 = 0
+        while i < c.segments.len() {
+            total = total + c.segments[i].duration
+            i = i + 1
+        }
+        c.cached_duration = total
+    }
+    c.cached_duration
+}
+
+pub fn MotionCurve.eval(c: MotionCurve, time: f32) -> f32 {
+    let start: u32 = 0u32
+    let i: u64 = 0
+    while i < c.segments.len() {
+        let segment = c.segments[i]
+        let end = engine.numeric.wrap_add_u32(segment.duration, start)
+        if end.to_f32() > time {
+            let x = (time - start.to_f32()) / segment.duration.to_f32()
+            let known = true
+            let y: f32 = 0.0
+            match segment.easing {
+                .Constant => { y = 0.0 },
+                .Linear => { y = x },
+                .Square => { y = x * x },
+                .Decelerate => { y = -((x - 2.0) * x) },
+                .InOut => { y = engine.math.ease_in_out(x) },
+                .Unknown(_) => { known = false },
+            }
+            if !known {
+                start = end
+                i = i + 1
+                continue
+            }
+            return if segment.reversed != 0u8 { 1.0 - y } else { y }
+        }
+        start = end
+        i = i + 1
+    }
+    0.0
+}
+
+@derive(Eq, Show)
+pub struct KinematicModel {
+    pub translation: MotionCurve = MotionCurve { segments: [], cached_duration: 0 },
+    pub translation_axis: u8 = 0,
+    pub translation_start: f32 = 0.0,
+    pub translation_end: f32 = 0.0,
+    pub rotation: MotionCurve = MotionCurve { segments: [], cached_duration: 0 },
+    pub rotation_axis: u8 = 0,
+    pub rotation_start: f32 = 0.0,
+    pub rotation_end: f32 = 0.0,
+}
+
+@inline
+pub fn KinematicModel.default() -> KinematicModel {
+    KinematicModel {
+        translation: MotionCurve.default(),
+        translation_axis: 0,
+        translation_start: 0.0,
+        translation_end: 0.0,
+        rotation: MotionCurve.default(),
+        rotation_axis: 0,
+        rotation_start: 0.0,
+        rotation_end: 0.0,
+    }
+}
+
+pub fn KinematicModel.transform(mut m: KinematicModel, now: i64, speed: f32) -> engine.math.Iso {
+    let pos = engine.math.VEC3_ZERO
+    let d_trans = m.translation.duration()
+    if d_trans != 0u32 {
+        let value = m.translation.eval(phase(now, d_trans, speed))
+        pos.set(
+            m.translation_axis.to_u64(),
+            (m.translation_end - m.translation_start) * value + m.translation_start,
+        )
+    }
+    let d_rot = m.rotation.duration()
+    let quat = if d_rot == 0u32 {
+        engine.math.QUAT_IDENTITY
+    } else {
+        let value = m.rotation.eval(phase(now, d_rot, speed))
+        let axis = engine.math.VEC3_ZERO
+        axis.set(m.rotation_axis.to_u64(), 1.0)
+        let degrees = (m.rotation_end - m.rotation_start) * value + m.rotation_start
+        let angle = degrees / 180.0 * F32_PI
+        let (s, c) = engine.math.sincos_precise(angle * 0.5)
+        engine.math.Quat.new(c, s * axis.x, s * axis.y, s * axis.z)
+    }
+    engine.math.Iso.from_quat_pos(quat, pos)
+}
+
+@overflow(wrap)
+pub fn phase(now: i64, duration: u32, speed: f32) -> f32 {
+    let x = (duration.to_f32() * speed / 1000.0).to_f64() * -1.0e9
+    let offset = engine.math.cvtt64d(x)
+    let rem = (now - offset) % (duration.to_i64() * 1000000i64)
+    (rem.to_f64() * 1.0e-9).to_f32() * 1000.0
+}
+
+@derive(Eq, Show)
+pub struct Motion {
+    pub model: KinematicModel = KinematicModel {
+        translation: MotionCurve { segments: [], cached_duration: 0 },
+        translation_axis: 0,
+        translation_start: 0.0,
+        translation_end: 0.0,
+        rotation: MotionCurve { segments: [], cached_duration: 0 },
+        rotation_axis: 0,
+        rotation_start: 0.0,
+        rotation_end: 0.0,
+    },
+    pub phase: f32 = 0.0,
+    pub current: engine.math.Iso = engine.math.ISO_IDENTITY,
+    pub past: engine.math.Iso = engine.math.ISO_IDENTITY,
+}
+
+@inline
+pub fn Motion.default() -> Motion {
+    Motion {
+        model: KinematicModel.default(),
+        phase: 0.0,
+        current: engine.math.ISO_IDENTITY,
+        past: engine.math.ISO_IDENTITY,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct KinematicConstraint {
+    pub body: engine.dyna.BodyHandle = engine.dyna.BodyHandle { raw: 0 },
+    pub placement: engine.math.Iso = engine.math.ISO_IDENTITY,
+    pub animation: u32 = 0,
+}

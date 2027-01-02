@@ -1,0 +1,326 @@
+namespace gbx.replay
+
+pub const CLASS_REPLAY: u32 = 0x03093000
+pub const CLASS_GHOST: u32 = 0x03092000
+pub const CLASS_ENT_RECORD_DATA: u32 = 0x0911F000
+
+@derive(Copy, Eq, Show)
+pub struct ChunkRange {
+    pub id: u32,
+    pub start: u64,
+    pub end: u64,
+}
+
+pub struct Replay {
+    pub map_uid: Option<str> = .None,
+    pub author_login: Option<str> = .None,
+    pub author_nickname: Option<str> = .None,
+    pub map_gbx: Option<Vec<u8>> = .None,
+    pub map_parameters: Option<Vec<u8>> = .None,
+    pub ghosts: Vec<Ghost> = [],
+}
+
+pub struct Ghost {
+    pub nickname: Option<str> = .None,
+    pub login: Option<str> = .None,
+    pub player_model: Option<str> = .None,
+    pub race_time_ms: Option<i32> = .None,
+    pub respawns: Option<i32> = .None,
+    pub checkpoints_ms: Vec<Option<i32>> = [],
+    pub validate_map_uid: Option<str> = .None,
+    pub exe_version: Option<str> = .None,
+    pub exe_checksum: Option<u32> = .None,
+    pub validation_seed: Option<i32> = .None,
+    pub start_landmark: Option<u32> = .None,
+    pub validate_with_clones: bool = false,
+    pub race_settings: Option<str> = .None,
+    pub inputs: Vec<gbx.inputs.PlayerInputs> = [],
+    pub record: Option<gbx.record.RecordData> = .None,
+    pub record_entity_indices: Vec<u32> = [],
+    pub chunks: Vec<ChunkRange> = [],
+}
+
+pub fn Ghost.default() -> Ghost {
+    Ghost {}
+}
+
+pub fn Ghost.record_entity_list(g: Ghost) -> Vec<view gbx.record.Entity> from { g } {
+    let out: Vec<view gbx.record.Entity> = []
+    if g.record is .Some(rec) {
+        let count = if g.record_entity_indices.is_empty() {
+            rec.entities.len()
+        } else {
+            g.record_entity_indices.len()
+        }
+        for i in 0..count {
+            let idx = if i < g.record_entity_indices.len() {
+                g.record_entity_indices[i].to_u64()
+            } else {
+                i
+            }
+            if rec.entities.get_view(idx) is .Some(ent) {
+                out.push(ent)
+            }
+        }
+    }
+    out
+}
+
+pub fn Replay.embedded_map(rep: Replay) -> gbx.map.Map fails { gbx.Error } {
+    let .Some(bytes) = rep.map_gbx else {
+        fail gbx.err("replay has no embedded map")
+    }
+    let map = gbx.map.Map.parse(bytes)?
+    if rep.map_parameters is .Some(params) {
+        let r = gbx.reader.Reader.new(params)
+        map.read_parameters_node(mut r)?
+    }
+    map
+}
+
+pub fn Replay.parse(file: [u8]) -> Replay fails { gbx.Error } {
+    let c = gbx.container.Container.parse(file)?
+    let replay = Replay {}
+    if c.class_id == CLASS_GHOST {
+        let r = gbx.reader.Reader.from_vec(move c.body)
+        let g = parse_ghost(mut r)?
+        replay.map_uid = g.validate_map_uid.clone()
+        replay.ghosts.push(move g)
+        return replay
+    }
+    if c.class_id != CLASS_REPLAY {
+        fail gbx.err("not a replay or ghost (class ${c.class_id})")
+    }
+    if c.header_chunk(0x03093000) is .Some(h) {
+        let res: Option<Option<str>> = try parse_header_basic(h)
+        if res is .Some(uid) {
+            replay.map_uid = uid
+        }
+    }
+
+    let r = gbx.reader.Reader.from_vec(move c.body)
+    r.chunks("CGameCtnReplayRecord") { mut r, id, skippable =>
+        match id {
+            0x03093002 => {
+                replay.map_gbx = .Some(r.data_vec()?)
+            },
+            0x03093014 => {
+                if r.u32()? != 10 {
+                    fail gbx.err("unexpected list version")
+                }
+                let n = r.len()?
+                for _ in 0..n {
+                    let node = read_node(mut r)?
+                    if node is .Some(.Ghost(g)) {
+                        replay.ghosts.push(g.into_inner())
+                    }
+                }
+                let _ = r.i32()?
+                let extra = r.len()?
+                r.skip(extra * 8)?
+            },
+            0x03093015 => {
+                gbx.map.media_node(mut r)?
+            },
+            0x03093018 => {
+                let _ = r.id()?
+                let _ = r.i32()?
+                replay.author_login = .Some(r.string()?)
+                replay.author_nickname = .Some(r.string()?)
+            },
+            0x03093024 => {
+                let _ = r.u32()?
+                if read_node(mut r)?.is_some() {
+                    fail gbx.err("unexpected data tape node")
+                }
+                let _ = read_node(mut r)?
+            },
+            0x03093029 if skippable => {
+                replay.map_parameters = .Some(r.bytes_vec(r.remaining())?)
+            },
+            _ => return false,
+        }
+        true
+    }?
+    replay
+}
+
+fn parse_header_basic(h: [u8]) -> Option<str> fails { gbx.Error } {
+    let r = gbx.reader.Reader.new(h)
+    let version = r.u32()?
+    if version < 2 {
+        fail gbx.err("replay header version $version < 2")
+    }
+    let ident = r.ident()?
+    ident[0].clone()
+}
+
+enum Node {
+    Ghost(Box<Ghost>),
+    Record(gbx.record.RecordData),
+}
+
+fn read_node(mut r: gbx.reader.Reader) -> Option<Node> fails { gbx.Error } {
+    let class_id = match r.node_ref()? {
+        .Null => return .None,
+        .Shared(index) => fail gbx.err("shared node reference #$index not supported"),
+        .New(cls) => cls,
+    }
+    match class_id {
+        0x03092000 => .Some(.Ghost(Box.new(parse_ghost(mut r)?))),
+        0x0911F000 => .Some(.Record(gbx.record.parse_node_chunks(mut r)?)),
+        _ => fail gbx.err("unsupported node class $class_id"),
+    }
+}
+
+pub fn parse_ghost(mut r: gbx.reader.Reader) -> Ghost fails { gbx.Error } {
+    let g = Ghost.default()
+    r.chunks("CGameCtnGhost") { mut r, id, skippable =>
+        let start = r.pos()
+        let handled = ghost_chunk(mut r, id, mut g)?
+        let end = if skippable { r.buf_len() } else { r.pos() }
+        g.chunks.push(ChunkRange { id, start, end })
+        handled
+    }?
+    g
+}
+
+fn ghost_chunk(mut r: gbx.reader.Reader, id: u32, mut g: Ghost) -> bool fails { gbx.Error } {
+    match id {
+        0x03092000 => {
+            let version = r.u32()?
+            let appearance = if version >= 9 { r.i32()? } else { 0 }
+            let ident = r.ident()?
+            g.player_model = ident[0].clone()
+            let _ = r.vec3()?
+            let skins = r.len()?
+            for _ in 0..skins {
+                let _ = r.pack_desc()?
+            }
+            if r.bool32()? {
+                skip_badge(mut r)?
+            }
+            if appearance >= 1 {
+                let _ = r.string()?
+            }
+            g.nickname = .Some(r.string()?)
+            let _ = r.string()?
+            if version >= 2 {
+                let _ = r.string()?
+            }
+            if version >= 4 {
+                let _ = r.i32()?
+            }
+            if version >= 5 {
+                let node = read_node(mut r)?
+                if node is .Some(.Record(rec)) {
+                    g.record = .Some(move rec)
+                }
+                let n = r.len()?
+                let indices = Vec.with_capacity<u32>(n)
+                for _ in 0..n {
+                    indices.push(r.u32()?)
+                }
+                g.record_entity_indices = move indices
+            }
+            return true
+        },
+        0x03092005 => { g.race_time_ms = r.opt_i32()? },
+        0x03092008 => { g.respawns = r.opt_i32()? },
+        0x0309200A => { let _ = r.i32()? },
+        0x0309200B => {
+            let n = r.len()?
+            for _ in 0..n {
+                g.checkpoints_ms.push(r.opt_i32()?)
+                let _ = r.i32()?
+            }
+        },
+        0x0309200C => { let _ = r.i32()? },
+        0x0309200E => { let _ = r.id()? },
+        0x0309200F => { g.login = .Some(r.string()?) },
+        0x03092010 => { g.validate_map_uid = r.id()? },
+        0x0309201C => { r.skip(32)? },
+        0x0309201D => {
+            let version = r.u32()?
+            let n = r.len()?
+            for _ in 0..n {
+                let input_version = r.i32()?
+                let _ = r.i32()?
+                let start_offset_ms: Option<i32> = if version >= 4 { r.opt_i32()? } else { .None }
+                let ticks = r.len()?
+                let data = r.data_vec()?
+                g.inputs.push(gbx.inputs.PlayerInputs {
+                    version: input_version,
+                    start_offset_ms,
+                    ticks,
+                    data,
+                })
+            }
+        },
+        0x03092025 => {
+            if r.u32()? == 0 {
+                return false
+            }
+            let _events_duration = r.i32()?
+            let _ = r.i32()?
+            let names = r.len()?
+            for _ in 0..names {
+                let _ = r.id()?
+            }
+            let events = r.len()?
+            let _ = r.i32()?
+            r.skip(events * 9)?
+            g.exe_version = .Some(r.string()?)
+            g.exe_checksum = .Some(r.u32()?)
+            let _ = r.i32()?
+            let _ = r.i32()?
+            g.race_settings = .Some(r.string()?)
+            g.validation_seed = .Some(r.i32()?)
+            let _ = r.bool32()?
+        },
+        0x0309202A => {
+            let _ = r.u32()?
+            let lm = r.i32()?
+            g.start_landmark = if lm >= 0 { .Some(lm.to_u32()) } else { .None }
+        },
+        0x0309202D => {
+            if r.u32()? != 0 {
+                return false
+            }
+            let _ = r.data()?
+            r.skip(5 * 4)?
+            let _ = r.data()?
+            r.skip(32 + 4)?
+            let lm = r.i32()?
+            g.start_landmark = if lm >= 0 { .Some(lm.to_u32()) } else { .None }
+            r.skip(4)?
+            g.validate_with_clones = (r.u32()? & 0x10) != 0
+            let _ = r.data()?
+        },
+        0x0303F006 => {
+            let _ = r.bool32()?
+            let _ = r.len()?
+            let _ = r.data()?
+        },
+        _ => return false,
+    }
+    true
+}
+
+pub fn skip_badge(mut r: gbx.reader.Reader) fails { gbx.Error } {
+    let version = r.i32()?
+    let _ = r.vec3()?
+    if version == 0 {
+        let _ = r.i32()?
+        let _ = r.string()?
+    }
+    let stickers = r.len()?
+    for _ in 0..stickers {
+        let _ = r.string()?
+        let _ = r.string()?
+    }
+    let layers = r.len()?
+    for _ in 0..layers {
+        let _ = r.string()?
+    }
+}

@@ -7,11 +7,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use gearbox_engine::collision::ItemEvents;
 use gearbox_engine::consumer::PhysicalTriangle;
 use gearbox_engine::race::Race;
-use gearbox_engine::static_world::{Geometry, StaticWorld};
-use gearbox_engine::tree::AabbQuery;
 use gearbox_engine::{Aabb, Session, Vec3, gameplay};
 
 use crate::ground::{Ground, MIN_NORMAL_Y};
@@ -244,7 +241,7 @@ impl Cloud {
     /// The level's tiles that may hold dots between `inner` and `outer` of `center`, into `found`.
     fn tiles_around(
         &self,
-        statics: &StaticWorld,
+        session: &Session,
         level: usize,
         center: [f32; 3],
         [inner, outer]: [f32; 2],
@@ -273,7 +270,7 @@ impl Cloud {
             }
             near < outer * outer && (level >= COLUMNS || far >= inner * inner)
         };
-        let world = statics.tree.bounds;
+        let world = session.world.statics.tree.bounds;
         let heights = [world.center.y - world.half.y, world.center.y + world.half.y];
         if level >= NEAR {
             let tiles = &self.far[level - NEAR];
@@ -308,7 +305,7 @@ impl Cloud {
         }
         for at in missing {
             // Built outside the lock: a tile is a pure function of the map, so a race only repeats work.
-            let tile = Tile::new(near_tile(statics, level, keys[at]).into());
+            let tile = Tile::new(near_tile(session, level, keys[at]).into());
             found[at] = self.near.lock().unwrap().entry((level, keys[at])).or_insert(tile).clone();
         }
     }
@@ -343,7 +340,7 @@ impl Cloud {
                 let budget = ((surfaces as f32 * share).round() as usize - before + carry).min(left);
                 let found = &mut shells[level];
                 let (low, high) = (inner * inner, outer * outer);
-                self.tiles_around(&session.world.statics, level, car.position, [inner, outer], tiles);
+                self.tiles_around(session, level, car.position, [inner, outer], tiles);
                 // Branch-free, as about half the dots face away: each dot is written past the kept ones and kept by
                 // moving the end. Only surfaces facing the car count; a road's underside can't be driven.
                 // A run's box bounds its dots' distances as rounded, so skipping runs keeps exactly the same dots.
@@ -739,7 +736,7 @@ fn add(best: &mut impl Voxels, v: &[[f32; 3]; 3], surface: u8, play: u8, size: f
 
 /// A near level's tile from the engine's collision trees: the static surfaces over the tile, then each mesh's
 /// triangles there, as `Session::static_triangles` places them.
-fn near_tile(statics: &StaticWorld, level: usize, tile: [i32; 3]) -> Vec<Dot> {
+fn near_tile(session: &Session, level: usize, tile: [i32; 3]) -> Vec<Dot> {
     let side = TILES[level];
     let size = LEVELS[level];
     let area = [tile.map(|t| t as f32 * side), tile.map(|t| (t + 1) as f32 * side)];
@@ -748,25 +745,8 @@ fn near_tile(statics: &StaticWorld, level: usize, tile: [i32; 3]) -> Vec<Dot> {
         Vec3::new(side * 0.5 + 0.5, side * 0.5 + 0.5, side * 0.5 + 0.5),
     );
     let mut best = Grid::new(area, size);
-    for id in AabbQuery::new(&statics.tree.nodes, column) {
-        let Some(surface) = statics.surfaces.get(id as usize) else { continue };
-        if statics.items[surface.item as usize].flags.contains(ItemEvents::CONTACT_TIME) {
-            continue;
-        }
-        let Geometry::Mesh(mesh) = &statics.shapes[surface.shape as usize].geometry else { continue };
-        let iso = surface.iso;
-        let local = Aabb::new(
-            iso.rot.transpose_mul_vec(column.center - iso.pos),
-            iso.rot.transpose().abs() * column.half,
-        );
-        for t in AabbQuery::new(&mesh.tree.nodes, local) {
-            let Some(triangle) = mesh.triangles.get(t as usize) else { continue };
-            if triangle.verts.iter().any(|&i| i as usize >= mesh.vertices.len()) {
-                continue;
-            }
-            let v = triangle.verts.map(|i| iso.transform_point(mesh.vertices[i as usize]).to_array());
-            add(&mut best, &v, triangle.surface, triangle.gameplay, size, area);
-        }
+    for triangle in session.static_triangles_in_aabb(column) {
+        add(&mut best, &triangle.v, triangle.surface, triangle.gameplay, size, area);
     }
     best.into_dots()
 }

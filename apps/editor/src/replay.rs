@@ -41,7 +41,7 @@ pub fn replays_for_map(map: &Path) -> Vec<PathBuf> {
             is_run(p) && p.file_name().unwrap_or_default().to_string_lossy().starts_with(&prefix)
         }));
     }
-    let uid = std::fs::read(map).ok().and_then(|b| gearbox_gbx::Map::parse(&b).ok()).and_then(|m| m.uid);
+    let uid = std::fs::read(map).ok().and_then(|b| gearbox_gbx::Map::parse(&b).ok()).and_then(|m| m.uid.clone());
     if let (Some(uid), Some(dir)) = (uid, map.parent()) {
         let small = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.len() < 64 << 20);
         out.extend(files(dir).filter(|p| {

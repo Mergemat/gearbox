@@ -1,0 +1,408 @@
+namespace world.statics.model
+
+@derive(Copy, Eq, Show)
+pub enum GeometrySource {
+    Block,
+    Clip,
+}
+
+pub struct Geometry {
+    pub size: [u32; 3] = [1, 1, 1],
+    pub units: Vec<[i32; 3]> = [],
+    pub clip_faces: Vec<packs.blockinfo.UnitClips> = [],
+    pub ground: Vec<([i32; 2], packs.zones.Ground)> = [],
+    pub ground_offset: i32 = 0,
+    pub class_id: u32 = 0,
+    pub kind: GeometrySource = GeometrySource.Block,
+    pub clip_type: u32 = 0,
+    pub offset: packs.placement.VariantOffset = packs.placement.VariantOffset {},
+    pub cell: [f32; 3] = [32.0, 8.0, -64.0],
+}
+
+pub fn Geometry.terrain(g: Geometry) -> bool {
+    g.class_id == 0x0304_f000 || g.class_id == 0x0305_0000 || g.class_id == 0x0314_c000
+}
+
+struct VariantMeta {
+    units: Vec<[i32; 3]> = [],
+    clip_faces: Vec<packs.blockinfo.UnitClips> = [],
+    ground: Vec<([i32; 2], packs.zones.Ground)> = [],
+    ground_offset: i32 = 0,
+    terrain: Vec<packs.blockinfo.AutoTerrain> = [],
+    environment: str = "",
+    size: [u32; 3] = [1, 1, 1],
+    mobils: Vec<Vec<packs.placement.VariantOffset>> = [],
+}
+
+struct VariantEntry {
+    class_id: u32 = 0,
+    kind: GeometrySource = GeometrySource.Block,
+    clip_type: u32 = 0,
+    meta: VariantMeta = VariantMeta {},
+}
+
+pub struct Catalog {
+    entries: Vec<VariantEntry> = [],
+    variants: Map<CatalogKey, u64> = Map.new(),
+    pub cell: [f32; 3] = packs.placement.CELL,
+    environment: str = "",
+    zones: packs.zones.Zones = packs.zones.Zones.default(),
+    zones_loaded: bool = false,
+}
+
+fn size_of(units: [[i32; 3]]) -> [u32; 3] {
+    let out: [u32; 3] = [1, 1, 1]
+    for u in units {
+        for k in 0..3u64 {
+            let v = engine.numeric.wrap_add_u32(u[k].to_u32(), 1)
+            if v > out[k] {
+                out[k] = v
+            }
+        }
+    }
+    out
+}
+
+fn first_segment(path: str, fb: str) -> str {
+    let parts = path.split("\\")
+    if !parts.is_empty() { parts[0].clone() } else { fb.clone() }
+}
+
+fn Catalog.add_block(mut cat: Catalog, assets: packs.assets.Assets, env: str, name: str) {
+    let .Some(block) = assets.block_in(name, env).block() else { return }
+    let kind = if packs.blockinfo.is_clip(block.class_id) {
+        GeometrySource.Clip
+    } else {
+        GeometrySource.Block
+    }
+    let block_env = first_segment(block.path, env)
+    let lower = std.text.ascii_lower_str(name)
+    for variant in block.variants {
+        let key = CatalogKey {
+            name: lower.clone(),
+            ground: variant.ground,
+            index: variant.index.to_u8(),
+        }
+        if cat.variants.contains(key) {
+            continue
+        }
+        let mobils: Vec<Vec<packs.placement.VariantOffset>> = Vec.with_capacity(variant.mobils.len())
+        for grp in variant.mobils {
+            let g: Vec<packs.placement.VariantOffset> = Vec.with_capacity(grp.len())
+            for m in grp {
+                g.push(packs.placement.VariantOffset {
+                    pos: m.geom_translation ?? [0.0f32, 0.0, 0.0],
+                    deg: m.geom_rotation ?? [0.0f32, 0.0, 0.0],
+                })
+            }
+            mobils.push(move g)
+        }
+        let idx = cat.entries.len()
+        cat.entries.push(VariantEntry {
+            class_id: block.class_id,
+            kind,
+            clip_type: block.clip_type,
+            meta: VariantMeta {
+                clip_faces: [],
+                ground: [],
+                ground_offset: 0,
+                terrain: [],
+                environment: block_env.clone(),
+                units: variant.units.clone(),
+                size: size_of(variant.units.view_of()),
+                mobils,
+            },
+        })
+        cat.variants.insert(move key, idx)
+    }
+}
+
+pub fn Catalog.from_assets(assets: packs.assets.Assets, env: str) -> Catalog {
+    let cat = Catalog {
+        entries: [],
+        variants: Map.new(),
+        cell: packs.placement.CELL,
+        environment: env.clone(),
+        zones: packs.zones.Zones.default(),
+        zones_loaded: false,
+    }
+    let names_set: Set<str> = Set.new()
+    for nm in assets.block_names() {
+        let _ = names_set.insert(nm.clone())
+    }
+    let cb_keys = assets.index.custom_blocks.keys_view()
+    for i in 0..cb_keys.len() {
+        let _ = names_set.insert(cb_keys[i].clone())
+    }
+    let names = names_set.items_view().to_vec()
+    names.sort()
+    for name in names {
+        cat.add_block(assets, env, name)
+    }
+    cat
+}
+
+pub fn Catalog.for_map(assets: packs.assets.Assets, map: gbx.map.Map, env: str) -> Catalog {
+    let seen: Set<str> = Set.new()
+    let names: Vec<str> = []
+    for i in 0..map.blocks.len() {
+        let bname = map.blocks[i].name
+        let lower = std.text.ascii_lower_str(bname)
+        if seen.insert(lower.clone()) {
+            names.push(lower)
+        }
+        if bname.ends_with("_CustomBlock") && assets.block_waypoint(bname, env).is_some() {
+            let base_name = bname[0..(bname.len() - 12)].clone()
+            if (try map.embedded.item_file_index(base_name)) is .Ok(file_idx) {
+                let block = map.blocks[i]
+                let mobil: [u64; 3] = [
+                    gbx.map.block_variant(block.flags).to_u64(),
+                    block.variant.to_u64(),
+                    block.sub_variant.to_u64(),
+                ]
+                if (try packs.spawn.block_item_waypoint(
+                    map.embedded.files[file_idx].data.view_of(),
+                    block.is_ground(),
+                    mobil,
+                )) is .Ok((nm, _)) {
+                    let nm_lower = std.text.ascii_lower_str(nm)
+                    if seen.insert(nm_lower.clone()) {
+                        names.push(nm_lower)
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..map.baked_blocks.len() {
+        let lower = std.text.ascii_lower_str(map.baked_blocks[i].name)
+        if seen.insert(lower.clone()) {
+            names.push(lower)
+        }
+    }
+    if world.statics.packs.decoration(assets, map) is .Some(deco) {
+        if deco.map.is_some() {
+            for i in 0..deco.blocks.len() {
+                let lower = std.text.ascii_lower_str(deco.blocks[i].0)
+                if seen.insert(lower.clone()) {
+                    names.push(lower)
+                }
+            }
+        }
+    }
+    let cb_keys = assets.index.custom_blocks.keys_view()
+    for i in 0..cb_keys.len() {
+        let lower = std.text.ascii_lower_str(cb_keys[i])
+        if seen.insert(lower.clone()) {
+            names.push(lower)
+        }
+    }
+    let cat = Catalog {
+        entries: Vec.with_capacity(names.len() * 2),
+        variants: Map.with_capacity(names.len() * 2),
+        cell: packs.placement.CELL,
+        environment: env.clone(),
+        zones: packs.zones.Zones.default(),
+        zones_loaded: false,
+    }
+    for name in names {
+        cat.add_block(assets, env, name)
+    }
+    cat
+}
+
+pub fn Catalog.load_placement_metadata(
+    mut cat: Catalog,
+    assets: packs.assets.Assets,
+    map: gbx.map.Map,
+    env: str,
+    ps: packs.packs.PackSet,
+) needs { std.sys.Fs } fails { world.Error } {
+    let seen: Set<str> = Set.new()
+    let added_clips: Set<str> = Set.new()
+    for pass in 0..2u64 {
+        let count = if pass == 0 { map.blocks.len() } else { map.baked_blocks.len() }
+        for bi in 0..count {
+            let block = if pass == 0 { map.blocks[bi] } else { map.baked_blocks[bi] }
+            if block.free.is_none() && !block.is_ghost() {
+                continue
+            }
+            let lower_name = std.text.ascii_lower_str(block.name)
+            if !seen.insert(lower_name.clone()) {
+                continue
+            }
+            let .Some(info) = assets.block_in(block.name, env).block() else { continue }
+            if packs.blockinfo.is_clip(info.class_id) {
+                continue
+            }
+            let bytes = match try ps.read_path(info.path) {
+                .Ok(b) => b,
+                .Err(e) => fail world.Error.new(e.msg),
+            }
+            let layout = match try packs.nodes.layout(bytes.view_of()) {
+                .Ok(l) => l,
+                .Err(e) => fail world.Error.new(e.msg),
+            }
+            let parsed = match try packs.blockinfo.read_block_info(bytes.view_of(), layout, info.path) {
+                .Ok(p) => p,
+                .Err(e) => fail world.Error.new(e.msg),
+            }
+            let info_env = first_segment(info.path, env)
+            for variant in parsed.variants {
+                let ground_flag = variant.kind == packs.blockinfo.VariantKind.Ground
+                let key = CatalogKey {
+                    name: lower_name.clone(),
+                    ground: ground_flag,
+                    index: variant.index.to_u8(),
+                }
+                if cat.variants.lookup(key) is .Some(entry_idx) {
+                    let faces = variant.clip_faces.clone()
+                    for ui in 0..faces.len() {
+                        for fi in 0..6u64 {
+                            for ni in 0..faces[ui].faces[fi].len() {
+                                if faces[ui].faces[fi][ni] is .Some(nm) {
+                                    let resolved = match assets.index.blocks.get_view(nm) {
+                                        .Some(blk) => match blk.name {
+                                            .Some(bn) => bn.clone(),
+                                            .None => packs.assets.block_name(nm),
+                                        },
+                                        .None => packs.assets.block_name(nm),
+                                    }
+                                    let clip_bname = packs.assets.block_name(resolved)
+                                    let clip_lower = std.text.ascii_lower_str(clip_bname)
+                                    if added_clips.insert(clip_lower) {
+                                        cat.add_block(assets, env, clip_bname)
+                                    }
+                                    faces[ui].faces[fi][ni] = .Some(resolved)
+                                }
+                            }
+                        }
+                    }
+                    let (columns, offset): (Vec<packs.blockinfo.AutoTerrain>, i32) = match variant.ground_archive {
+                        .Some(at) => {
+                            if !cat.zones_loaded {
+                                cat.zones = match try packs.zones.Zones.load(ps) {
+                                    .Ok(z) => z,
+                                    .Err(e) => fail world.Error.new(e.msg),
+                                }
+                                cat.zones_loaded = true
+                            }
+                            match try packs.blockinfo.auto_terrain(bytes.view_of(), layout, info.path, at) {
+                                .Ok(pair) => pair,
+                                .Err(e) => fail world.Error.new(e.msg),
+                            }
+                        },
+                        .None => ([], 0i32),
+                    }
+                    let g_list: Vec<([i32; 2], packs.zones.Ground)> = []
+                    for col in columns {
+                        if col.target.is_some() {
+                            let gr = packs.zones.Ground.of(cat.zones, info_env, col, offset)
+                            g_list.push(([col.coord[0], col.coord[2]], move gr))
+                        }
+                    }
+                    cat.entries[entry_idx].meta.clip_faces = move faces
+                    cat.entries[entry_idx].meta.ground_offset = offset
+                    cat.entries[entry_idx].meta.ground = move g_list
+                    cat.entries[entry_idx].meta.terrain = move columns
+                }
+            }
+        }
+    }
+}
+
+pub fn Catalog.contains(cat: Catalog, key: BlockKey) -> bool {
+    cat.variants.contains(key.catalog_key())
+}
+
+pub fn Catalog.covers_terrain(
+    cat: Catalog,
+    block: gbx.map.Block,
+    unit: [i32; 3],
+    terrain: gbx.map.Block,
+) -> bool fails { world.Error } {
+    let key = BlockKey.of(block)
+    let .Some(entry_idx) = cat.variants.lookup(key.catalog_key()) else {
+        return false
+    }
+    let entry = cat.entries[entry_idx]
+    let height = terrain.coord[1]
+    if block.coord[1] + unit[1] != height {
+        return false
+    }
+    if !block.is_ghost() {
+        return true
+    }
+    let col_opt: Option<packs.blockinfo.AutoTerrain> = .None
+    for c in entry.meta.terrain {
+        if c.coord[0] == unit[0] && c.coord[2] == unit[2] {
+            col_opt = .Some(c.clone())
+            break
+        }
+    }
+    let .Some(column) = col_opt else {
+        return false
+    }
+    let ground = packs.zones.Ground.of(cat.zones, entry.meta.environment, column, entry.meta.ground_offset)
+    let expected: i32 = match ground {
+        .None => return false,
+        .Level(h) => h,
+        .Frontier { side, .. } => side,
+        .Transition(heights) => {
+            let mn = heights[0]
+            for i in 1..heights.len() {
+                if heights[i] < mn { mn = heights[i] }
+            }
+            mn
+        },
+        .Unsupported(why) => fail world.Error.new(why),
+    }
+    if block.coord[1] + expected != height {
+        return false
+    }
+    match try cat.zones.terrain_matches(
+        cat.environment,
+        column,
+        block.dir.to_u32(),
+        terrain.name,
+        terrain.variant.to_u32(),
+        terrain.dir.to_u32(),
+    ) {
+        .Ok(v) => v,
+        .Err(e) => fail world.Error.new(e.msg),
+    }
+}
+
+pub fn Catalog.geometry(cat: Catalog, key: BlockKey) -> Option<Geometry> {
+    let .Some(entry_idx) = cat.variants.lookup(key.catalog_key()) else {
+        return .None
+    }
+    let entry = cat.entries[entry_idx]
+    let offset = packs.placement.VariantOffset {}
+    let gi = key.variant.to_u64()
+    if gi < entry.meta.mobils.len() {
+        let grp = entry.meta.mobils[gi]
+        let si = key.sub_variant.to_u64()
+        if si < grp.len() {
+            offset = grp[si]
+        } else if !grp.is_empty() {
+            offset = grp[0]
+        }
+    }
+    let final_offset = if entry.kind == GeometrySource.Clip && entry.clip_type == 0 {
+        packs.placement.VariantOffset {}
+    } else {
+        offset
+    }
+    .Some(Geometry {
+        size: entry.meta.size,
+        units: entry.meta.units.clone(),
+        clip_faces: entry.meta.clip_faces.clone(),
+        ground: entry.meta.ground.clone(),
+        ground_offset: entry.meta.ground_offset,
+        class_id: gbx.classid.remap_class_id(entry.class_id),
+        kind: entry.kind,
+        clip_type: entry.clip_type,
+        cell: cat.cell,
+        offset: final_offset,
+    })
+}

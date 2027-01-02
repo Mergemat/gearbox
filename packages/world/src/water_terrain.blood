@@ -1,0 +1,68 @@
+namespace world.water
+
+@derive(Copy, Eq, Hash)
+struct WaterCoord {
+    x: i32,
+    y: i32,
+    z: i32,
+}
+
+fn wc3(a: [i32; 3]) -> WaterCoord {
+    WaterCoord { x: a[0], y: a[1], z: a[2] }
+}
+
+pub fn terrain_columns(
+    map: gbx.map.Map,
+    ps: packs.packs.PackSet,
+    cell: [f32; 3],
+    environment: str,
+    ground_water: Map<WaterCoord, bool>,
+) -> Vec<engine.world_water.Column> needs { std.sys.Fs } fails { world.Error } {
+    let tw = match try packs.water.terrain(ps, environment) {
+        .Ok(w) => w,
+        .Err(e) => fail world.Error.new(e.msg),
+    }
+    let empty = engine.world_water.Column { surface: 0.0, bottom: 1.0, material: std.u32.MAX }
+    let total = map.size[0].to_u64() * map.size[2].to_u64()
+    let columns = Vec.filled(total, empty)
+    for pass in 0..2u64 {
+        let count = if pass == 0 { map.blocks.len() } else { map.baked_blocks.len() }
+        for bi in 0..count {
+            let block = if pass == 0 { map.blocks[bi] } else { map.baked_blocks[bi] }
+            if block.free.is_some() || block.is_ghost() || !block.is_ground() {
+                continue
+            }
+            let is_water_block = false
+            for wb in tw.blocks {
+                if wb == block.name {
+                    is_water_block = true
+                    break
+                }
+            }
+            if !is_water_block {
+                continue
+            }
+            let x = block.coord[0]
+            let y = block.coord[1]
+            let z = block.coord[2]
+            if x < 0 || z < 0 || x >= map.size[0] || z >= map.size[2] {
+                continue
+            }
+            let y0 = if y > 0 { y } else { 0 }
+            let covered = match ground_water.lookup(WaterCoord { x, y: y0, z }) {
+                .Some(v) => v,
+                .None => ground_water.lookup(WaterCoord { x, y: 0, z }) ?? false,
+            }
+            if covered {
+                continue
+            }
+            let height = y.to_f32() * cell[1] + cell[2]
+            columns[(z * map.size[0] + x).to_u64()] = engine.world_water.Column {
+                surface: height + tw.surface,
+                bottom: height + tw.bottom,
+                material: 0,
+            }
+        }
+    }
+    columns
+}

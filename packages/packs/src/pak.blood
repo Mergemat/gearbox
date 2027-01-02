@@ -1,0 +1,732 @@
+namespace packs.pak
+
+pub const HEADER_KEY: [u8; 16] = [
+    0x56, 0xee, 0xcb, 0xbb, 0xde, 0xb6, 0xbc, 0x90, 0xa1, 0x7d, 0xfc, 0xeb, 0x76, 0x1d, 0x59, 0xce,
+]
+
+const HEX_UPPER: [u8; 16] = [
+    0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37,
+    0x38, 0x39, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46,
+]
+
+pub fn key_from_base(base: [u8; 16]) -> [u8; 16] {
+    let s = Vec.with_capacity<u8>(40)
+    for i in 0..16u64 {
+        let b = base[i]
+        s.push(HEX_UPPER[(b >> 4).to_u64()])
+        s.push(HEX_UPPER[(b & 0x0F).to_u64()])
+    }
+    s.push_str("NadeoPak")
+    packs.md5.md5(s)
+}
+
+pub fn key_from_services(ms_key: [u8; 16], checksum: [u8; 32]) -> [u8; 16] {
+    let k: [u8; 16] = [0u8; 16]
+    for i in 0..8u64 {
+        k[i] = ms_key[15 - i] ^ checksum[i]
+        k[i + 8] = ms_key[7 - i] ^ checksum[i + 16]
+    }
+    k
+}
+
+@derive(Eq, Show)
+pub struct Folder {
+    pub parent: Option<u64>,
+    pub name: str,
+}
+
+@derive(Eq, Show)
+pub struct PakFile {
+    pub folder: Option<u64>,
+    pub name: str,
+    pub unknown: u32,
+    pub uncompressed_size: u32,
+    pub compressed_size: u32,
+    pub offset: u32,
+    pub class_id: u32,
+    pub flags: u64,
+}
+
+pub fn PakFile.is_compressed(f: PakFile) -> bool {
+    (f.flags & 0x3c) != 0
+}
+
+pub fn PakFile.dont_use_dummy_write(f: PakFile) -> bool {
+    (f.flags & 0x100000000) != 0
+}
+
+pub fn PakFile.is_public(f: PakFile) -> bool {
+    (f.flags & 0x2000000000000) != 0
+}
+
+pub fn PakFile.force_no_crypt(f: PakFile) -> bool {
+    (f.flags & 0x4000000000000) != 0
+}
+
+pub fn PakFile.is_encrypted(f: PakFile) -> bool {
+    !f.force_no_crypt() && !f.is_public()
+}
+
+fn read_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1].to_u32() << 8)
+        | (b[off + 2].to_u32() << 16)
+        | (b[off + 3].to_u32() << 24)
+}
+
+fn read_u64_le(b: [u8], off: u64) -> u64 {
+    b[off].to_u64()
+        | (b[off + 1].to_u64() << 8)
+        | (b[off + 2].to_u64() << 16)
+        | (b[off + 3].to_u64() << 24)
+        | (b[off + 4].to_u64() << 32)
+        | (b[off + 5].to_u64() << 40)
+        | (b[off + 6].to_u64() << 48)
+        | (b[off + 7].to_u64() << 56)
+}
+
+fn u64_to_le_bytes(v: u64) -> [u8; 8] {
+    [
+        (v & 0xFF).to_u8(),
+        ((v >> 8) & 0xFF).to_u8(),
+        ((v >> 16) & 0xFF).to_u8(),
+        ((v >> 24) & 0xFF).to_u8(),
+        ((v >> 32) & 0xFF).to_u8(),
+        ((v >> 40) & 0xFF).to_u8(),
+        ((v >> 48) & 0xFF).to_u8(),
+        ((v >> 56) & 0xFF).to_u8(),
+    ]
+}
+
+struct Plain {
+    b: Vec<u8>,
+    pos: u64,
+}
+
+fn Plain.bytes(mut p: Plain, n: u64) -> [u8] from { p } fails { packs.Error } {
+    if n > p.b.len() - p.pos {
+        fail packs.err("pak header truncated")
+    }
+    let start = p.pos
+    p.pos = start + n
+    p.b.view_of()[start..p.pos]
+}
+
+fn Plain.u32(mut p: Plain) -> u32 fails { packs.Error } {
+    let s = p.bytes(4)?
+    read_u32_le(s, 0)
+}
+
+fn Plain.u64(mut p: Plain) -> u64 fails { packs.Error } {
+    let s = p.bytes(8)?
+    read_u64_le(s, 0)
+}
+
+fn Plain.string(mut p: Plain) -> str fails { packs.Error } {
+    let n = p.u32()?.to_u64()
+    if n >= (1u64 << 20) {
+        fail packs.err("bad string length $n")
+    }
+    let raw = p.bytes(n)?.to_vec()
+    raw.into_str_lossy()
+}
+
+pub struct DecReader {
+    priv src: Vec<u8>,
+    priv src_pos: u64,
+    pub cipher: packs.crypto.Cipher,
+    priv block: [u8; 8],
+    priv block_pos: u64,
+}
+
+pub fn DecReader.new(src: [u8], move cipher: packs.crypto.Cipher) -> DecReader {
+    DecReader {
+        src: src.to_vec(),
+        src_pos: 0,
+        cipher: move cipher,
+        block: [0u8; 8],
+        block_pos: 8,
+    }
+}
+
+pub fn DecReader.from_vec(move src: Vec<u8>, move cipher: packs.crypto.Cipher) -> DecReader {
+    DecReader {
+        src: move src,
+        src_pos: 0,
+        cipher: move cipher,
+        block: [0u8; 8],
+        block_pos: 8,
+    }
+}
+
+pub fn DecReader.dummy_write(mut d: DecReader, bytes: [u8]) {
+    d.cipher.dummy_write(bytes)
+}
+
+pub fn DecReader.byte(mut d: DecReader) -> u8 fails { packs.Error } {
+    if d.block_pos == 8 {
+        if d.src.len() - d.src_pos < 8 {
+            fail packs.err("encrypted data truncated")
+        }
+        let c = read_u64_le(d.src.view_of(), d.src_pos)
+        d.src_pos = d.src_pos + 8
+        d.block = u64_to_le_bytes(d.cipher.next_block(c))
+        d.block_pos = 0
+    }
+    let b = d.block[d.block_pos]
+    d.block_pos = d.block_pos + 1
+    b
+}
+
+pub fn DecReader.read_vec(mut d: DecReader, n: u64) -> Vec<u8> fails { packs.Error } {
+    let out = Vec.with_capacity<u8>(n)
+    for _ in 0..n {
+        let b = d.byte()?
+        out.push(b)
+    }
+    out
+}
+
+pub fn DecReader.skip(mut d: DecReader, n: u64) fails { packs.Error } {
+    for _ in 0..n {
+        let _ = d.byte()?
+    }
+}
+
+pub fn DecReader.read_16(mut d: DecReader) -> [u8; 16] fails { packs.Error } {
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 {
+        out[i] = d.byte()?
+    }
+    out
+}
+
+pub fn DecReader.read_48(mut d: DecReader) -> [u8; 48] fails { packs.Error } {
+    let out: [u8; 48] = [0u8; 48]
+    for i in 0..48u64 {
+        out[i] = d.byte()?
+    }
+    out
+}
+
+pub fn DecReader.u32(mut d: DecReader) -> u32 fails { packs.Error } {
+    let b0 = d.byte()?.to_u32()
+    let b1 = d.byte()?.to_u32()
+    let b2 = d.byte()?.to_u32()
+    let b3 = d.byte()?.to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+pub fn DecReader.u64(mut d: DecReader) -> u64 fails { packs.Error } {
+    let lo = d.u32()?.to_u64()
+    let hi = d.u32()?.to_u64()
+    lo | (hi << 32)
+}
+
+pub fn DecReader.string(mut d: DecReader) -> str fails { packs.Error } {
+    let n = d.u32()?.to_u64()
+    if n >= (1u64 << 16) {
+        fail packs.err("bad string length $n")
+    }
+    let v = d.read_vec(n)?
+    v.into_str_lossy()
+}
+
+fn char_count(s: str) -> u64 {
+    let count: u64 = 0
+    let pos: u64 = 0
+    while pos < s.len() {
+        let dec = std.text.decode_char(s, pos)
+        pos = pos + dec.len
+        count = count + 1
+    }
+    count
+}
+
+fn encode_utf16_le(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let pos: u64 = 0
+    while pos < s.len() {
+        let dec = std.text.decode_char(s, pos)
+        let cp: u32 = dec.c
+        pos = pos + dec.len
+        if cp <= 0xFFFF {
+            out.push((cp & 0xFF).to_u8())
+            out.push(((cp >> 8) & 0xFF).to_u8())
+        } else {
+            let u = cp - 0x10000
+            let hi = 0xD800u32 + (u >> 10)
+            let lo = 0xDC00u32 + (u & 0x3FF)
+            out.push((hi & 0xFF).to_u8())
+            out.push(((hi >> 8) & 0xFF).to_u8())
+            out.push((lo & 0xFF).to_u8())
+            out.push(((lo >> 8) & 0xFF).to_u8())
+        }
+    }
+    out
+}
+
+fn read_up_to(fd: std.os.Fd, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { packs.Error } {
+    let out = std.bytes.Bytes.with_capacity(len)
+    let done: u64 = 0
+    while done < len {
+        let want = len - done
+        let n = try {
+            std.sys.Fs.read_at(fd, at + done, want, mut out)?
+        } catch {
+            _ => fail packs.err("io error reading pack at offset ${at + done}"),
+        }
+        if n == 0 {
+            break
+        }
+        done = done + n
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn read_exact_at(fd: std.os.Fd, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { packs.Error } {
+    try {
+        std.sys.Fs.read_exact_at(fd, at, len)?
+    } catch {
+        _ => fail packs.err("unexpected EOF reading $len bytes at offset $at"),
+    }
+}
+
+pub struct Pak {
+    pub path: str,
+    pub len: u64,
+    pub version: u32,
+    pub checksum: [u8; 32],
+    pub header_flags: u32,
+    pub header_max_size: u32,
+    pub title_id: str,
+    pub usage_sub_dir: str,
+    pub creation_build_info: str,
+    priv header_iv_offset: u64,
+    priv header: Vec<u8>,
+    priv key: Option<[u8; 16]>,
+    priv bf: Option<packs.crypto.Blowfish>,
+    pub gbx_headers_start: u32,
+    pub file_size: u32,
+    pub flags: u32,
+    pub folders: Vec<Folder>,
+    pub files: Vec<PakFile>,
+}
+
+fn is_nadeo_pak(head: [u8]) -> bool {
+    head.len() >= 8
+        && head[0] == 0x4E
+        && head[1] == 0x61
+        && head[2] == 0x64
+        && head[3] == 0x65
+        && head[4] == 0x6F
+        && head[5] == 0x50
+        && head[6] == 0x61
+        && head[7] == 0x6B
+}
+
+pub fn Pak.open(path: str, key: Option<[u8; 16]>) -> Pak needs { std.sys.Fs } fails { packs.Error } {
+    let fd = try {
+        std.sys.Fs.open(path, .Read)?
+    } catch {
+        _ => fail packs.err("opening $path"),
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+
+    let head = read_up_to(fd, 0, 0x4000)?
+    if !is_nadeo_pak(head.view_of()) {
+        fail packs.err("$path: not a NadeoPak")
+    }
+    let r = Plain { b: move head, pos: 8 }
+    let version = r.u32()?
+    if version != 18 {
+        fail packs.err("$path: pack version $version, only 18 is supported")
+    }
+    let checksum_slice = r.bytes(32)?
+    let checksum: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        checksum[i] = checksum_slice[i]
+    }
+    let header_flags = r.u32()?
+    let header_max_size = r.u32()?
+    let _ = r.u32()?
+    for _ in 0..4u64 {
+        let _ = r.string()?
+    }
+    let _manialink = r.string()?
+    let _download = r.string()?
+    let _date = r.u64()?
+    let _comment = r.string()?
+    let _xml = r.string()?
+    let title_id = r.string()?
+    let usage_sub_dir = r.string()?
+    let creation_build_info = r.string()?
+    let _ = r.bytes(16)?
+    let included = r.u32()?
+    for _ in 0..included.to_u64() {
+        let _ = r.bytes(32)?
+        let _ = r.string()?
+        let _ = r.u32()?
+        for _ in 0..5u64 {
+            let _ = r.string()?
+        }
+        let _ = r.u64()?
+        let _ = r.string()?
+        let _ = r.u32()?
+    }
+    let header_iv_offset = r.pos
+    let len = try {
+        std.sys.Fs.size(fd)?
+    } catch {
+        _ => fail packs.err("statting $path"),
+    }
+    if header_max_size.to_u64() > len {
+        fail packs.err("pack header exceeds file size")
+    }
+    let header = read_up_to(fd, 0, header_max_size.to_u64())?
+
+    let pak = Pak {
+        path: path.clone(),
+        len,
+        version,
+        checksum,
+        header_flags,
+        header_max_size,
+        title_id,
+        usage_sub_dir,
+        creation_build_info,
+        header_iv_offset,
+        header,
+        key: .None,
+        bf: .None,
+        gbx_headers_start: 0,
+        file_size: 0,
+        flags: 0,
+        folders: [],
+        files: [],
+    }
+    if key is .Some(k) {
+        pak.set_key(k)?
+    }
+    pak
+}
+
+pub fn Pak.key(p: Pak) -> Option<[u8; 16]> {
+    p.key
+}
+
+fn Pak.header_key(p: Pak, key: [u8; 16]) -> [u8; 16] {
+    let hk: [u8; 16] = if (p.header_flags & 1) != 0 { key } else { [0u8; 16] }
+    if (p.header_flags & 2) != 0 {
+        for i in 0..16u64 {
+            hk[i] = hk[i] ^ HEADER_KEY[i]
+        }
+    }
+    hk
+}
+
+fn Pak.header_cipher_src(p: Pak) -> (u64, [u8]) from { p } fails { packs.Error } {
+    let o = p.header_iv_offset
+    if p.header.len() < o || p.header.len() - o < 8 {
+        fail packs.err("header truncated")
+    }
+    let iv = read_u64_le(p.header.view_of(), o)
+    let avail = p.header.len() - o - 8
+    let end = o + 8 + (avail / 8) * 8
+    (iv, p.header.view_of()[(o + 8)..end])
+}
+
+pub fn Pak.check_key(p: Pak, key: [u8; 16]) -> bool {
+    let hk = p.header_key(key)
+    let bf = packs.crypto.Blowfish.new(hk)
+    p.check_header_cipher(bf)
+}
+
+pub fn Pak.check_header_cipher(p: Pak, bf: packs.crypto.Blowfish) -> bool {
+    let src_res: Result<(u64, Vec<u8>), packs.Error> = try {
+        let (iv, s) = p.header_cipher_src()?
+        (iv, s.to_vec())
+    }
+    let .Ok((iv, src)) = move src_res else {
+        return false
+    }
+    let d = DecReader.from_vec(move src, move packs.crypto.Cipher.new(bf, iv))
+    let b_res: Result<[u8; 48], packs.Error> = try d.read_48()
+    let .Ok(b) = b_res else {
+        return false
+    }
+    let size = b[44].to_u32()
+        | (b[45].to_u32() << 8)
+        | (b[46].to_u32() << 16)
+        | (b[47].to_u32() << 24)
+    size.to_u64() == p.len
+}
+
+pub fn Pak.set_key(mut p: Pak, key: [u8; 16]) fails { packs.Error } {
+    if (p.header_flags & 3) == 0 {
+        fail packs.err("unencrypted pack headers are not supported")
+    }
+    let (iv, src_slice) = p.header_cipher_src()?
+    let src_vec = src_slice.to_vec()
+    let hk = p.header_key(key)
+    let hbf = packs.crypto.Blowfish.new(hk)
+    let d = DecReader.from_vec(move src_vec, move packs.crypto.Cipher.new(hbf, iv))
+    let _md5 = d.read_16()?
+    let gbx_headers_start = d.u32()?
+    let _gbx_headers_size = d.u32()?
+    let _gbx_headers_compr = d.u32()?
+    d.skip(16)?
+    let file_size = d.u32()?
+    d.skip(16)?
+    let real = p.len
+    if file_size.to_u64() != real {
+        fail packs.err("${p.path}: wrong key (header says $file_size bytes, file has $real)")
+    }
+    let flags = d.u32()?
+    let nfolders = d.u32()?.to_u64()
+    if nfolders >= (1u64 << 20) {
+        fail packs.err("bad folder count")
+    }
+    let folders = Vec.with_capacity<Folder>(nfolders)
+    for _ in 0..nfolders {
+        let parent = d.u32()?.to_i32()
+        if parent.to_i64() >= nfolders.to_i64() {
+            fail packs.err("folder parent $parent out of range")
+        }
+        let name = d.string()?
+        if !name.ends_with("\\") && !name.ends_with("/") {
+            name.push("\\")
+        }
+        let parent_opt: Option<u64> = if parent >= 0 { .Some(parent.to_u64()) } else { .None }
+        folders.push(Folder { parent: parent_opt, name })
+    }
+    if folders.len() > 2 && char_count(folders[2].name) > 4 {
+        let utf16 = encode_utf16_le(folders[2].name)
+        d.cipher.dummy_write(utf16.view_of()[4..8])
+    }
+    let nfiles = d.u32()?.to_u64()
+    if nfiles >= (1u64 << 22) {
+        fail packs.err("bad file count")
+    }
+    let files = Vec.with_capacity<PakFile>(nfiles)
+    for _ in 0..nfiles {
+        let folder = d.u32()?.to_i32()
+        if folder.to_i64() >= nfolders.to_i64() {
+            fail packs.err("file folder $folder out of range")
+        }
+        let name = d.string()?
+        let unknown = d.u32()?
+        let uncompressed_size = d.u32()?
+        let compressed_size = d.u32()?
+        let offset = d.u32()?
+        let class_id = d.u32()?
+        let _ = d.u32()?
+        d.skip(16)?
+        let file_flags = d.u64()?
+        let folder_opt: Option<u64> = if folder >= 0 { .Some(folder.to_u64()) } else { .None }
+        files.push(PakFile {
+            folder: folder_opt,
+            name,
+            unknown,
+            uncompressed_size,
+            compressed_size,
+            offset,
+            class_id,
+            flags: file_flags,
+        })
+    }
+    p.gbx_headers_start = gbx_headers_start
+    p.file_size = file_size
+    p.flags = flags
+    p.folders = move folders
+    p.files = move files
+    p.key = .Some(key)
+    p.bf = .Some(packs.crypto.Blowfish.new(key))
+    p.header = []
+}
+
+pub fn Pak.folder_path(p: Pak, folder: Option<u64>) -> str {
+    let parts: Vec<str> = []
+    let f = folder
+    while f is .Some(i) {
+        parts.push(p.folders[i].name.clone())
+        f = p.folders[i].parent
+        if parts.len() > 64 {
+            break
+        }
+    }
+    parts.reverse()
+    std.text.join(parts, "")
+}
+
+pub fn Pak.file_path(p: Pak, i: u64) -> str {
+    let path = p.folder_path(p.files[i].folder)
+    path.push(p.files[i].name)
+    path
+}
+
+pub struct FileDecoder {
+    priv src: Vec<u8>,
+    priv src_pos: u64,
+    priv encrypted: bool,
+    priv cipher: packs.crypto.Cipher,
+    priv block: [u8; 8],
+    priv block_pos: u64,
+    pub lz: packs.lz4.Decoder,
+    priv plain: Vec<u8>,
+    pub entry: PakFile,
+    pub size: u64,
+}
+
+pub fn FileDecoder.new(pak: Pak, i: u64) -> FileDecoder needs { std.sys.Fs } fails { packs.Error } {
+    if i >= pak.files.len() {
+        fail packs.err("file index $i out of range for ${pak.path} (${pak.files.len()} files)")
+    }
+    let entry = pak.files[i].clone()
+    let at = pak.header_max_size.to_u64() + entry.offset.to_u64()
+
+    let fd = try {
+        std.sys.Fs.open(pak.path, .Read)?
+    } catch {
+        _ => fail packs.err("opening ${pak.path}"),
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+
+    let encrypted = entry.is_encrypted()
+    let data_at = at
+    let cipher = if encrypted {
+        let .Some(bf) = pak.bf else {
+            fail packs.err("pack key not set")
+        }
+        let iv_bytes = read_exact_at(fd, at, 8)?
+        let iv = read_u64_le(iv_bytes.view_of(), 0)
+        data_at = at + 8
+        packs.crypto.Cipher.new(bf, iv)
+    } else {
+        packs.crypto.Cipher.empty()
+    }
+
+    if data_at > pak.len {
+        fail packs.err("file offset past end of pack")
+    }
+    let available = pak.len - data_at
+    let comp = entry.compressed_size.to_u64()
+    if comp > available {
+        fail packs.err("file $i extends past end of pack")
+    }
+    let padded = ((comp + 7) / 8) * 8 + 8
+    let read_len = if padded < available { padded } else { available }
+    let buf = read_up_to(fd, data_at, read_len)?
+    let size = entry.uncompressed_size.to_u64()
+    let lz = if entry.is_compressed() {
+        packs.lz4.Decoder.with_capacity(packs.lz4.DICTIONARY.len() + size)
+    } else {
+        packs.lz4.Decoder.new()
+    }
+    let plain = if entry.is_compressed() {
+        []
+    } else {
+        Vec.with_capacity<u8>(size)
+    }
+
+    FileDecoder {
+        src: move buf,
+        src_pos: 0,
+        encrypted,
+        cipher: move cipher,
+        block: [0u8; 8],
+        block_pos: 8,
+        lz: move lz,
+        plain: move plain,
+        entry: move entry,
+        size,
+    }
+}
+
+fn FileDecoder.byte(mut d: FileDecoder) -> u8 fails { packs.Error } {
+    if !d.encrypted {
+        if d.src_pos >= d.src.len() {
+            fail packs.err("file data truncated")
+        }
+        let b = d.src[d.src_pos]
+        d.src_pos = d.src_pos + 1
+        return b
+    }
+    if d.block_pos == 8 {
+        if d.src.len() - d.src_pos < 8 {
+            fail packs.err("file data truncated")
+        }
+        let w = read_u64_le(d.src.view_of(), d.src_pos)
+        d.src_pos = d.src_pos + 8
+        let p = d.cipher.next_block(w)
+        d.block = u64_to_le_bytes(p)
+        d.block_pos = 0
+    }
+    let b = d.block[d.block_pos]
+    d.block_pos = d.block_pos + 1
+    b
+}
+
+pub fn FileDecoder.delivered(d: FileDecoder) -> u64 {
+    if !d.encrypted {
+        d.src_pos
+    } else {
+        d.src_pos - (8 - d.block_pos)
+    }
+}
+
+pub fn FileDecoder.output(d: FileDecoder) -> [u8] from { d } {
+    if d.entry.is_compressed() {
+        d.lz.output()
+    } else {
+        d.plain.view_of()
+    }
+}
+
+pub fn FileDecoder.done(d: FileDecoder) -> bool {
+    d.output().len() >= d.size
+}
+
+pub fn FileDecoder.pull(mut d: FileDecoder, n: u64) -> u64 fails { packs.Error } {
+    if d.done() {
+        fail packs.err("pull past end of file")
+    }
+    if d.entry.is_compressed() {
+        let lo = d.byte()?.to_u64()
+        let hi = d.byte()?.to_u64()
+        let len = lo | (hi << 8)
+        if len > packs.lz4.MAX_BLOCK {
+            fail packs.err("bad lz4 block length $len")
+        }
+        let b = Vec.with_capacity<u8>(len)
+        for _ in 0..len {
+            let x = d.byte()?
+            b.push(x)
+        }
+        let got = d.lz.block(b.view_of())?
+        if got != packs.lz4.BLOCK_OUT && d.lz.out_len() != d.size {
+            fail packs.err("short lz4 block ($got bytes)")
+        }
+        if d.lz.out_len() > d.size {
+            fail packs.err("lz4 output past file size")
+        }
+    } else {
+        let rem = d.size - d.plain.len()
+        let take = if n < rem { n } else { rem }
+        for _ in 0..take {
+            let b = d.byte()?
+            d.plain.push(b)
+        }
+    }
+    d.output().len()
+}
+
+pub fn FileDecoder.dummy_write(mut d: FileDecoder, bytes: [u8]) {
+    if d.encrypted {
+        d.cipher.dummy_write(bytes)
+    }
+}
+
+pub fn FileDecoder.is_encrypted(d: FileDecoder) -> bool {
+    d.encrypted
+}

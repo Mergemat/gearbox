@@ -1,0 +1,847 @@
+namespace packs.crystal_subdivision
+
+@derive(Copy, Eq, Hash, Show)
+struct EdgePair {
+    a: u32,
+    b: u32,
+}
+
+fn pair(a: u32, b: u32) -> EdgePair {
+    if a < b { EdgePair { a, b } } else { EdgePair { a: b, b: a } }
+}
+
+fn halfway(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        (b[0] - a[0]) * 0.5 + a[0],
+        (b[1] - a[1]) * 0.5 + a[1],
+        (b[2] - a[2]) * 0.5 + a[2],
+    ]
+}
+
+fn halfway_uv(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
+    [
+        (b[0] - a[0]) * 0.5 + a[0],
+        (b[1] - a[1]) * 0.5 + a[1],
+    ]
+}
+
+fn squared(d: [f32; 3]) -> f32 {
+    (d[0] * d[0] + d[1] * d[1]) + d[2] * d[2]
+}
+
+fn difference(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn scaled(p: [f32; 3], k: f32) -> [f32; 3] {
+    [p[0] * k, p[1] * k, p[2] * k]
+}
+
+@overflow(wrap)
+fn wrap_sub_u64(a: u64, b: u64) -> u64 {
+    a - b
+}
+
+struct Edges {
+    ends: Vec<[u32; 2]>,
+    by_pair: Map<EdgePair, u64>,
+}
+
+fn Edges.of(g: packs.crystal.Geometry) -> Edges {
+    let edges = Edges { ends: [], by_pair: Map.new<EdgePair, u64>() }
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        let _ = edges.add(e[0], e[1])
+    }
+    for i in 0..g.faces.len() {
+        let face = g.faces[i].0
+        if packs.crystal_modifiers.creatable(face.view_of()) {
+            edges.sides(face.view_of())
+        }
+    }
+    edges
+}
+
+fn Edges.without(e: Edges, removed: Set<u64>) -> Vec<[u32; 2]> {
+    let out: Vec<[u32; 2]> = []
+    for i in 0..e.ends.len() {
+        if !removed.contains(i) {
+            out.push(e.ends[i])
+        }
+    }
+    out
+}
+
+fn Edges.add(mut e: Edges, a: u32, b: u32) -> u64 {
+    e.ends.push([a, b])
+    let p = pair(a, b)
+    match e.by_pair.lookup(p) {
+        .Some(idx) => idx,
+        .None => {
+            let idx = e.ends.len() - 1
+            e.by_pair.insert(p, idx)
+            idx
+        },
+    }
+}
+
+fn Edges.find(mut e: Edges, a: u32, b: u32) -> u64 {
+    match e.by_pair.lookup(pair(a, b)) {
+        .Some(idx) => idx,
+        .None => e.add(a, b),
+    }
+}
+
+fn Edges.sides(mut e: Edges, face: [u32]) {
+    let n = face.len()
+    for i in 0..n {
+        let _ = e.find(face[i], face[(i + 1) % n])
+    }
+}
+
+struct Made {
+    corners: Vec<u32>,
+    material: i32,
+    uvs: Vec<[f32; 2]>,
+    group: u64,
+    age: (u32, u32),
+}
+
+struct Split {
+    edges: Edges,
+    middles: Map<u64, u32>,
+    split: Set<u64>,
+    removed: Vec<u64>,
+    made: Vec<Made>,
+}
+
+fn Split.of(g: packs.crystal.Geometry) -> Split {
+    Split {
+        edges: Edges.of(g),
+        middles: Map.new<u64, u32>(),
+        split: Set.new<u64>(),
+        removed: [],
+        made: [],
+    }
+}
+
+fn work_vertex(mut g: packs.crystal.Geometry, p: [f32; 3]) -> u32 {
+    g.positions.push(p)
+    g.positions.len().to_u32() - 1
+}
+
+fn work_middle(mut g: packs.crystal.Geometry, mut s: Split, edge: u64) -> u32 {
+    if s.middles.lookup(edge) is .Some(m) {
+        return m
+    }
+    let ends = s.edges.ends[edge]
+    let a = ends[0]
+    let b = ends[1]
+    let m = work_vertex(mut g, halfway(g.positions[a.to_u64()], g.positions[b.to_u64()]))
+    let _ = s.edges.add(m, a)
+    let _ = s.edges.add(m, b)
+    s.middles.insert(edge, m)
+    let _ = s.split.insert(edge)
+    m
+}
+
+fn work_face(
+    g: packs.crystal.Geometry,
+    mut s: Split,
+    mut age: (u32, u32),
+    move corners: Vec<u32>,
+    move uvs: Vec<[f32; 2]>,
+    f: u64,
+) {
+    s.edges.sides(corners.view_of())
+    let material = g.faces[f].1
+    s.made.push(Made {
+        corners: move corners,
+        material,
+        uvs: move uvs,
+        group: g.face_groups[f],
+        age,
+    })
+    age.1 = age.1 + 1
+}
+
+fn corner_uv_find(uvs: [[f32; 2]], face: [u32], v: u32) -> [f32; 2] {
+    for i in 0..face.len() {
+        if face[i] == v {
+            if i < uvs.len() {
+                return uvs[i]
+            } else {
+                return [0.0, 0.0]
+            }
+        }
+    }
+    [0.0, 0.0]
+}
+
+fn corner_uv_at(uvs: [[f32; 2]], c: u64) -> [f32; 2] {
+    if c < uvs.len() { uvs[c] } else { [0.0, 0.0] }
+}
+
+fn edge_uv_of(s: Split, uvs: [[f32; 2]], face: [u32], e: u64) -> [f32; 2] {
+    let ends = s.edges.ends[e]
+    halfway_uv(corner_uv_find(uvs, face, ends[0]), corner_uv_find(uvs, face, ends[1]))
+}
+
+fn subdivide_face(
+    mut g: packs.crystal.Geometry,
+    mut s: Split,
+    mut age: (u32, u32),
+    f: u64,
+) -> bool {
+    let face = g.faces[f].0.clone()
+    let uvs = g.face_uvs[f].clone()
+    let n = face.len()
+    let edges = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        edges.push(s.edges.find(face[i], face[(i + 1) % n]))
+    }
+    let any_nonzero = false
+    for i in 0..n {
+        let ends = s.edges.ends[edges[i]]
+        let pa = g.positions[ends[0].to_u64()]
+        let pb = g.positions[ends[1].to_u64()]
+        if std.f32.sqrt(squared(difference(pb, pa))) > 0.0 {
+            any_nonzero = true
+            break
+        }
+    }
+    if !any_nonzero {
+        return false
+    }
+    if n == 3 {
+        let m: [[f32; 3]; 3] = [[0.0; 3]; 3]
+        for i in 0..3u64 {
+            let ends = s.edges.ends[edges[i]]
+            m[i] = halfway(g.positions[ends[0].to_u64()], g.positions[ends[1].to_u64()])
+        }
+        let a = squared(difference(m[0], m[1]))
+        let b = squared(difference(m[0], m[2]))
+        let c = squared(difference(m[1], m[2]))
+        let short: Option<u64> = if a > b * 4.0 {
+            .Some(1)
+        } else if b > a * 4.0 {
+            .Some(2)
+        } else if b > c * 4.0 || a > c * 4.0 {
+            .Some(0)
+        } else {
+            .None
+        }
+        if short is .Some(sh) {
+            for j in 0..3u64 {
+                if j != sh {
+                    let _ = work_middle(mut g, mut s, edges[j])
+                }
+            }
+            let ci = (sh + 2) % 3
+            let next = edges[ci]
+            let prev = edges[(ci + 2) % 3]
+            let mn = match s.middles.lookup(next) { .Some(v) => v, .None => { assert false; 0u32 } }
+            let mp = match s.middles.lookup(prev) { .Some(v) => v, .None => { assert false; 0u32 } }
+            let un = edge_uv_of(s, uvs.view_of(), face.view_of(), next)
+            let up = edge_uv_of(s, uvs.view_of(), face.view_of(), prev)
+            work_face(
+                g,
+                mut s,
+                mut age,
+                [face[ci], mn, mp],
+                [corner_uv_at(uvs.view_of(), ci), un, up],
+                f,
+            )
+            let c1 = (ci + 1) % 3
+            let c2 = (ci + 2) % 3
+            work_face(
+                g,
+                mut s,
+                mut age,
+                [mn, face[c1], face[c2], mp],
+                [un, corner_uv_at(uvs.view_of(), c1), corner_uv_at(uvs.view_of(), c2), up],
+                f,
+            )
+        } else {
+            let mids: [u32; 3] = [0; 3]
+            let mid_uvs: [[f32; 2]; 3] = [[0.0; 2]; 3]
+            for i in 0..3u64 {
+                mids[i] = work_middle(mut g, mut s, edges[i])
+                mid_uvs[i] = edge_uv_of(s, uvs.view_of(), face.view_of(), edges[i])
+            }
+            let corners: [u32; 6] = [face[0], mids[0], face[1], mids[1], face[2], mids[2]]
+            let corner_uvs: [[f32; 2]; 6] = [
+                corner_uv_at(uvs.view_of(), 0),
+                mid_uvs[0],
+                corner_uv_at(uvs.view_of(), 1),
+                mid_uvs[1],
+                corner_uv_at(uvs.view_of(), 2),
+                mid_uvs[2],
+            ]
+            let tris: [[u64; 3]; 4] = [[0, 1, 5], [1, 2, 3], [3, 4, 5], [1, 3, 5]]
+            for ti in 0..4u64 {
+                let t = tris[ti]
+                work_face(
+                    g,
+                    mut s,
+                    mut age,
+                    [corners[t[0]], corners[t[1]], corners[t[2]]],
+                    [corner_uvs[t[0]], corner_uvs[t[1]], corner_uvs[t[2]]],
+                    f,
+                )
+            }
+        }
+    } else {
+        let mids: [u32; 4] = [0; 4]
+        let mid_uvs: [[f32; 2]; 4] = [[0.0; 2]; 4]
+        for i in 0..4u64 {
+            mids[i] = work_middle(mut g, mut s, edges[i])
+            mid_uvs[i] = edge_uv_of(s, uvs.view_of(), face.view_of(), edges[i])
+        }
+        let sum_m: [f32; 3] = [0.0, 0.0, 0.0]
+        for i in 0..4u64 {
+            let pm = g.positions[mids[i].to_u64()]
+            sum_m[0] = sum_m[0] + pm[0]
+            sum_m[1] = sum_m[1] + pm[1]
+            sum_m[2] = sum_m[2] + pm[2]
+        }
+        let center = scaled(sum_m, 0.25)
+        let z = work_vertex(mut g, center)
+        for i in 0..4u64 {
+            let _ = s.edges.add(mids[i], z)
+        }
+        let points: [[f32; 3]; 4] = [
+            g.positions[face[0].to_u64()],
+            g.positions[face[1].to_u64()],
+            g.positions[face[2].to_u64()],
+            g.positions[face[3].to_u64()],
+        ]
+        let face_uvs: [[f32; 2]; 4] = [
+            corner_uv_at(uvs.view_of(), 0),
+            corner_uv_at(uvs.view_of(), 1),
+            corner_uv_at(uvs.view_of(), 2),
+            corner_uv_at(uvs.view_of(), 3),
+        ]
+        let z_uv = quad_uv(points, face_uvs, center)
+        let corners: [u32; 9] = [
+            face[0], mids[0], face[1], mids[1], face[2], mids[2], face[3], mids[3], z,
+        ]
+        let corner_uvs: [[f32; 2]; 9] = [
+            face_uvs[0], mid_uvs[0], face_uvs[1], mid_uvs[1],
+            face_uvs[2], mid_uvs[2], face_uvs[3], mid_uvs[3], z_uv,
+        ]
+        let quads: [[u64; 4]; 4] = [[0, 1, 8, 7], [1, 2, 3, 8], [3, 4, 5, 8], [5, 6, 7, 8]]
+        for qi in 0..4u64 {
+            let q = quads[qi]
+            work_face(
+                g,
+                mut s,
+                mut age,
+                [corners[q[0]], corners[q[1]], corners[q[2]], corners[q[3]]],
+                [corner_uvs[q[0]], corner_uvs[q[1]], corner_uvs[q[2]], corner_uvs[q[3]]],
+                f,
+            )
+        }
+    }
+    true
+}
+
+fn triangle_uv(p: [[f32; 3]; 3], uv: [[f32; 2]; 3], q: [f32; 3]) -> [f32; 2] {
+    let u = difference(p[1], p[2])
+    let w = difference(p[0], p[2])
+    let d = difference(q, p[2])
+    let uu = (u[1] * u[1] + u[0] * u[0]) + u[2] * u[2]
+    let uw = (u[1] * w[1] + u[0] * w[0]) + u[2] * w[2]
+    let du = (d[0] * u[0] + u[1] * d[1]) + u[2] * d[2]
+    let dw = (d[0] * w[0] + w[1] * d[1]) + w[2] * d[2]
+    let ww = (w[1] * w[1] + w[0] * w[0]) + w[2] * w[2]
+    let s = (dw * uu - du * uw) / (ww * uu - uw * uw)
+    let t = (du - uw * s) / uu
+    [
+        ((uv[1][0] - uv[2][0]) * t + (uv[0][0] - uv[2][0]) * s) + uv[2][0],
+        ((uv[1][1] - uv[2][1]) * t + (uv[0][1] - uv[2][1]) * s) + uv[2][1],
+    ]
+}
+
+fn quad_uv(p: [[f32; 3]; 4], uv: [[f32; 2]; 4], q: [f32; 3]) -> [f32; 2] {
+    let a = difference(p[3], p[0])
+    let b = difference(p[1], p[0])
+    let c = difference(p[3], p[1])
+    let nx = a[2] * b[1] - a[1] * b[2]
+    let nz = a[1] * b[0] - a[0] * b[1]
+    let ny = a[0] * b[2] - a[2] * b[0]
+    let d = difference(q, p[1])
+    let side = ((nz * c[0] - nx * c[2]) * d[1] + (ny * c[2] - nz * c[1]) * d[0])
+        + (nx * c[1] - ny * c[0]) * d[2]
+    if side < 0.0 {
+        triangle_uv([p[2], p[3], p[1]], [uv[2], uv[3], uv[1]], q)
+    } else {
+        triangle_uv([p[0], p[1], p[3]], [uv[0], uv[1], uv[3]], q)
+    }
+}
+
+fn selected_faces(
+    geometry: [packs.crystal.Geometry],
+    groups: [packs.crystal_modifiers.GroupRef],
+    trigger: bool,
+) -> Vec<(u64, u64)> {
+    let faces: Vec<(u64, u64)> = []
+    for gi in 0..groups.len() {
+        let gr = groups[gi]
+        if gr.trigger != trigger {
+            continue
+        }
+        let g = geometry[gr.index]
+        let f = g.faces.len()
+        while f > 0 {
+            f = f - 1
+            if g.face_groups[f] == gr.group && packs.crystal_modifiers.creatable(g.faces[f].0.view_of()) {
+                faces.push((gr.index, f))
+            }
+        }
+    }
+    faces
+}
+
+fn add_faces(mut g: packs.crystal.Geometry, move made: Vec<Made>) {
+    for i in 0..made.len() {
+        let m = made[i]
+        let corners = m.corners.clone()
+        let uvs = m.uvs.clone()
+        g.normals.push(packs.crystal_deformation.face_normal(g.positions.view_of(), corners.view_of()))
+        g.faces.push((move corners, m.material))
+        g.face_uvs.push(move uvs)
+        g.face_groups.push(m.group)
+        g.ages.push(m.age)
+    }
+}
+
+fn sides_in_use(g: packs.crystal.Geometry) -> Set<EdgePair> {
+    let used = Set.new<EdgePair>()
+    for fi in 0..g.faces.len() {
+        let face = g.faces[fi].0
+        if packs.crystal_modifiers.creatable(face.view_of()) {
+            let n = face.len()
+            for i in 0..n {
+                let _ = used.insert(pair(face[i], face[(i + 1) % n]))
+            }
+        }
+    }
+    used
+}
+
+fn subdivide_list(
+    mut geometry: Vec<packs.crystal.Geometry>,
+    groups: [packs.crystal_modifiers.GroupRef],
+    trigger: bool,
+) {
+    let faces = selected_faces(geometry.view_of(), groups, trigger)
+    let age: (u32, u32) = (packs.crystal.next_age(geometry.view_of()), 0u32)
+    let splits = Vec.with_capacity<Option<Split>>(geometry.len())
+    for _ in 0..geometry.len() {
+        splits.push(.None)
+    }
+    for fi in 0..faces.len() {
+        let (index, f) = faces[fi]
+        let s: Split = match std.mem.replace(mut splits[index], .None) {
+            .Some(existing) => move existing,
+            .None => Split.of(geometry[index]),
+        }
+        if subdivide_face(mut geometry[index], mut s, mut age, f) {
+            s.removed.push(f)
+        }
+        splits[index] = .Some(move s)
+    }
+    for index in 0..splits.len() {
+        if std.mem.replace(mut splits[index], .None) is .Some(s) {
+            geometry[index].remove_faces(s.removed.view_of())
+            add_faces(mut geometry[index], move s.made)
+            let used = sides_in_use(geometry[index])
+            let unused = Set.new<u64>()
+            for ei in 0..s.edges.ends.len() {
+                if s.split.contains(ei) {
+                    let ends = s.edges.ends[ei]
+                    if !used.contains(pair(ends[0], ends[1])) {
+                        let _ = unused.insert(ei)
+                    }
+                }
+            }
+            geometry[index].edges = s.edges.without(unused)
+        }
+    }
+}
+
+pub fn subdivide(
+    mut c: packs.crystal.Crystal,
+    layers: [packs.crystal_modifiers.Layer],
+    refs: [(u32, Option<str>)],
+) {
+    let groups = packs.crystal_modifiers.selected_groups(layers, refs)
+    subdivide_list(mut c.geometry, groups.view_of(), false)
+    subdivide_list(mut c.triggers, groups.view_of(), true)
+}
+
+fn smooth_list(
+    mut geometry: Vec<packs.crystal.Geometry>,
+    groups: [packs.crystal_modifiers.GroupRef],
+    trigger: bool,
+) {
+    let faces = selected_faces(geometry.view_of(), groups, trigger)
+    let major = packs.crystal.next_age(geometry.view_of())
+    let ages = Vec.with_capacity<(u32, u32)>(faces.len())
+    for _ in 0..faces.len() {
+        ages.push((0u32, 0u32))
+    }
+    let next: u32 = 0
+    let p = faces.len()
+    while p > 0 {
+        p = p - 1
+        let (index, f) = faces[p]
+        ages[p] = (major, next)
+        next = next + geometry[index].faces[f].0.len().to_u32()
+    }
+    let raw_indices: Vec<u64> = []
+    for i in 0..faces.len() {
+        raw_indices.push(faces[i].0)
+    }
+    raw_indices.sort()
+    let indices: Vec<u64> = []
+    for i in 0..raw_indices.len() {
+        if indices.is_empty() || indices[indices.len() - 1] != raw_indices[i] {
+            indices.push(raw_indices[i])
+        }
+    }
+    for ii in 0..indices.len() {
+        let index = indices[ii]
+        let selected: Vec<(u64, (u32, u32))> = []
+        for fi in 0..faces.len() {
+            if faces[fi].0 == index {
+                selected.push((faces[fi].1, ages[fi]))
+            }
+        }
+        smooth_geometry(mut geometry[index], selected.view_of())
+    }
+}
+
+pub fn smooth(
+    mut c: packs.crystal.Crystal,
+    layers: [packs.crystal_modifiers.Layer],
+    refs: [(u32, Option<str>)],
+    levels: u32,
+) {
+    for _ in 0..levels.to_u64() {
+        let groups = packs.crystal_modifiers.selected_groups(layers, refs)
+        smooth_list(mut c.geometry, groups.view_of(), false)
+        smooth_list(mut c.triggers, groups.view_of(), true)
+    }
+}
+
+fn vec_contains_u64(v: [u64], x: u64) -> bool {
+    for i in 0..v.len() {
+        if v[i] == x {
+            return true
+        }
+    }
+    false
+}
+
+fn vec_contains_u32(v: [u32], x: u32) -> bool {
+    for i in 0..v.len() {
+        if v[i] == x {
+            return true
+        }
+    }
+    false
+}
+
+fn smooth_geometry(mut g: packs.crystal.Geometry, selected: [(u64, (u32, u32))]) {
+    let edges = Edges.of(g)
+    let chosen = Set.new<u64>()
+    for si in 0..selected.len() {
+        let _ = chosen.insert(selected[si].0)
+    }
+    let sides = Vec.with_capacity<Vec<u64>>(g.faces.len())
+    for fi in 0..g.faces.len() {
+        let face = g.faces[fi].0
+        if !packs.crystal_modifiers.creatable(face.view_of()) {
+            sides.push([])
+        } else {
+            let n = face.len()
+            let s = Vec.with_capacity<u64>(n)
+            for i in 0..n {
+                s.push(edges.find(face[i], face[(i + 1) % n]))
+            }
+            sides.push(move s)
+        }
+    }
+    let faces_of_edge = Vec.with_capacity<Vec<u64>>(edges.ends.len())
+    for _ in 0..edges.ends.len() {
+        faces_of_edge.push([])
+    }
+    let faces_of = Vec.with_capacity<Vec<u64>>(g.positions.len())
+    for _ in 0..g.positions.len() {
+        faces_of.push([])
+    }
+    for f in 0..g.faces.len() {
+        for si in 0..sides[f].len() {
+            let e = sides[f][si]
+            faces_of_edge[e].push(f)
+        }
+        let face = g.faces[f].0
+        if packs.crystal_modifiers.creatable(face.view_of()) {
+            for vi in 0..face.len() {
+                faces_of[face[vi].to_u64()].push(f)
+            }
+        }
+    }
+    let edges_of = Vec.with_capacity<Vec<u64>>(g.positions.len())
+    for _ in 0..g.positions.len() {
+        edges_of.push([])
+    }
+    for e in 0..edges.ends.len() {
+        let ends = edges.ends[e]
+        edges_of[ends[0].to_u64()].push(e)
+        edges_of[ends[1].to_u64()].push(e)
+    }
+    let edge_list: Vec<u64> = []
+    let vertex_list: Vec<u32> = []
+    for si in 0..selected.len() {
+        let f = selected[si].0
+        for ei in 0..sides[f].len() {
+            let e = sides[f][ei]
+            if !vec_contains_u64(edge_list.view_of(), e) {
+                edge_list.push(e)
+            }
+        }
+        let face = g.faces[f].0
+        for vi in 0..face.len() {
+            let v = face[vi]
+            if !vec_contains_u32(vertex_list.view_of(), v) {
+                vertex_list.push(v)
+            }
+        }
+    }
+    let in_edges = Set.new<u64>()
+    for ei in 0..edge_list.len() {
+        let _ = in_edges.insert(edge_list[ei])
+    }
+    let face_points = Map.new<u64, u32>()
+    for si in 0..selected.len() {
+        let f = selected[si].0
+        let face = g.faces[f].0
+        let s: [f32; 3] = [0.0, 0.0, 0.0]
+        for vi in 0..face.len() {
+            let p = g.positions[face[vi].to_u64()]
+            s[0] = s[0] + p[0]
+            s[1] = s[1] + p[1]
+            s[2] = s[2] + p[2]
+        }
+        let c = scaled(s, 1.0 / face.len().to_f32())
+        g.positions.push(c)
+        face_points.insert(f, g.positions.len().to_u32() - 1)
+    }
+    let edge_points = Map.new<u64, u32>()
+    let boundary = Set.new<u64>()
+    for ei in 0..edge_list.len() {
+        let e = edge_list[ei]
+        let ends = edges.ends[e]
+        let pa = g.positions[ends[0].to_u64()]
+        let pb = g.positions[ends[1].to_u64()]
+        let s: [f32; 3] = [pa[0] + pb[0], pa[1] + pb[1], pa[2] + pb[2]]
+        let around: Vec<u64> = []
+        let foe = faces_of_edge[e]
+        for fi in 0..foe.len() {
+            if chosen.contains(foe[fi]) {
+                around.push(foe[fi])
+            }
+        }
+        let divisor: f32 = 2.0
+        if around.len() == 2 {
+            for ai in 0..2u64 {
+                let fp = match face_points.lookup(around[ai]) { .Some(v) => v, .None => { assert false; 0u32 } }
+                let p = g.positions[fp.to_u64()]
+                s[0] = s[0] + p[0]
+                s[1] = s[1] + p[1]
+                s[2] = s[2] + p[2]
+            }
+            divisor = 4.0
+        } else if around.len() == 1 {
+            let _ = boundary.insert(e)
+        }
+        g.positions.push(scaled(s, 1.0 / divisor))
+        edge_points.insert(e, g.positions.len().to_u32() - 1)
+    }
+    for si in 0..selected.len() {
+        let f = selected[si].0
+        let fp = match face_points.lookup(f) { .Some(v) => v, .None => { assert false; 0u32 } }
+        for ei in 0..sides[f].len() {
+            let e = sides[f][ei]
+            let ep = match edge_points.lookup(e) { .Some(v) => v, .None => { assert false; 0u32 } }
+            let _ = edges.add(fp, ep)
+        }
+    }
+    let moved: Vec<(u32, [f32; 3])> = []
+    for vi in 0..vertex_list.len() {
+        let v = vertex_list[vi]
+        let around = faces_of[v.to_u64()]
+        let spokes = edges_of[v.to_u64()]
+        let p = g.positions[v.to_u64()]
+        let all_chosen = true
+        for ai in 0..around.len() {
+            if !chosen.contains(around[ai]) {
+                all_chosen = false
+                break
+            }
+        }
+        let all_in_edges = true
+        for si in 0..spokes.len() {
+            if !in_edges.contains(spokes[si]) {
+                all_in_edges = false
+                break
+            }
+        }
+        let interior = all_chosen && all_in_edges && around.len() == spokes.len()
+        if interior {
+            if around.len() < 3 {
+                continue
+            }
+            let fs: [f32; 3] = [0.0, 0.0, 0.0]
+            for ai in 0..around.len() {
+                let fp = match face_points.lookup(around[ai]) { .Some(x) => x, .None => { assert false; 0u32 } }
+                let pf = g.positions[fp.to_u64()]
+                fs[0] = fs[0] + pf[0]
+                fs[1] = fs[1] + pf[1]
+                fs[2] = fs[2] + pf[2]
+            }
+            let faces_avg = scaled(fs, 1.0 / around.len().to_f32())
+            let middles: [f32; 3] = [0.0, 0.0, 0.0]
+            for si in 0..spokes.len() {
+                let ends = edges.ends[spokes[si]]
+                let pa = g.positions[ends[0].to_u64()]
+                let pb = g.positions[ends[1].to_u64()]
+                middles[0] = middles[0] + (pa[0] + pb[0]) * 0.5
+                middles[1] = middles[1] + (pa[1] + pb[1]) * 0.5
+                middles[2] = middles[2] + (pa[2] + pb[2]) * 0.5
+            }
+            let k = spokes.len().to_f32()
+            let inverse = 1.0 / k
+            let weight = (spokes.len() - 3).to_f32()
+            let q: [f32; 3] = [0.0, 0.0, 0.0]
+            for i in 0..3u64 {
+                let m = inverse * middles[i]
+                q[i] = ((weight * p[i] + faces_avg[i]) + (m + m)) * inverse
+            }
+            moved.push((v, q))
+        } else {
+            let rim: Vec<u32> = []
+            for si in 0..spokes.len() {
+                let e = spokes[si]
+                if boundary.contains(e) {
+                    let ep = match edge_points.lookup(e) { .Some(x) => x, .None => { assert false; 0u32 } }
+                    rim.push(ep)
+                }
+            }
+            let s = p
+            for ri in 0..rim.len() {
+                let pm = g.positions[rim[ri].to_u64()]
+                s[0] = s[0] + pm[0]
+                s[1] = s[1] + pm[1]
+                s[2] = s[2] + pm[2]
+            }
+            let inverse = 1.0 / (rim.len() + 1).to_f32()
+            let q: [f32; 3] = [inverse * s[0], inverse * s[1], inverse * s[2]]
+            moved.push((v, q))
+        }
+    }
+    for mi in 0..moved.len() {
+        let (v, q) = moved[mi]
+        g.positions[v.to_u64()] = q
+    }
+    let kept = Set.new<u64>()
+    let ei = edge_list.len()
+    while ei > 0 {
+        ei = ei - 1
+        let e = edge_list[ei]
+        let ends = edges.ends[e]
+        let m = match edge_points.lookup(e) { .Some(x) => x, .None => { assert false; 0u32 } }
+        let _ = edges.add(ends[0], m)
+        let _ = edges.add(m, ends[1])
+        if boundary.contains(e) {
+            let has_unselected = false
+            let foe = faces_of_edge[e]
+            for fi in 0..foe.len() {
+                if !chosen.contains(foe[fi]) {
+                    has_unselected = true
+                    break
+                }
+            }
+            if has_unselected {
+                let _ = kept.insert(e)
+            }
+        }
+    }
+    let made: Vec<Made> = []
+    let si = selected.len()
+    while si > 0 {
+        si = si - 1
+        let (f, (major, first)) = selected[si]
+        let face = g.faces[f].0.clone()
+        let material = g.faces[f].1
+        let uvs = g.face_uvs[f]
+        let n = face.len()
+        let average: [f32; 2] = if uvs.is_empty() {
+            [0.0, 0.0]
+        } else {
+            let s: [f32; 2] = [0.0, 0.0]
+            for ui in 0..uvs.len() {
+                s[0] = s[0] + uvs[ui][0]
+                s[1] = s[1] + uvs[ui][1]
+            }
+            let inverse = 1.0 / n.to_f32()
+            [s[0] * inverse, s[1] * inverse]
+        }
+        let fp = match face_points.lookup(f) { .Some(x) => x, .None => { assert false; 0u32 } }
+        for i in 0..n {
+            let next = sides[f][i]
+            let prev = sides[f][(i + n - 1) % n]
+            let ep_next = match edge_points.lookup(next) { .Some(x) => x, .None => { assert false; 0u32 } }
+            let ep_prev = match edge_points.lookup(prev) { .Some(x) => x, .None => { assert false; 0u32 } }
+            let corners: Vec<u32> = [face[i], ep_next, fp, ep_prev]
+            edges.sides(corners.view_of())
+            let corner_uvs: Vec<[f32; 2]> = if uvs.is_empty() {
+                []
+            } else {
+                let u_cur = uvs[i]
+                let u_next = uvs[(i + 1) % n]
+                let before = wrap_sub_u64(i, 1) % n
+                let u_prev = uvs[before]
+                [
+                    u_cur,
+                    [(u_cur[0] + u_next[0]) * 0.5, (u_cur[1] + u_next[1]) * 0.5],
+                    average,
+                    [(u_cur[0] + u_prev[0]) * 0.5, (u_cur[1] + u_prev[1]) * 0.5],
+                ]
+            }
+            made.push(Made {
+                corners: move corners,
+                material,
+                uvs: move corner_uvs,
+                group: g.face_groups[f],
+                age: (major, first + i.to_u32()),
+            })
+        }
+    }
+    let removed = Vec.with_capacity<u64>(selected.len())
+    for k in 0..selected.len() {
+        removed.push(selected[k].0)
+    }
+    g.remove_faces(removed.view_of())
+    add_faces(mut g, move made)
+    let deleted = Set.new<u64>()
+    for k in 0..edge_list.len() {
+        if !kept.contains(edge_list[k]) {
+            let _ = deleted.insert(edge_list[k])
+        }
+    }
+    g.edges = edges.without(deleted)
+}

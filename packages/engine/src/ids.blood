@@ -1,0 +1,153 @@
+namespace engine.ids
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct VehicleId { pub raw: u32 = 0 }
+@inline
+pub fn VehicleId.new(index: u32) -> VehicleId { VehicleId { raw: index } }
+@inline
+pub fn VehicleId.index(id: VehicleId) -> u64 { id.raw.to_u64() }
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct SharedShapeId { pub raw: u32 = 0 }
+@inline
+pub fn SharedShapeId.new(index: u32) -> SharedShapeId { SharedShapeId { raw: index } }
+@inline
+pub fn SharedShapeId.index(id: SharedShapeId) -> u64 { id.raw.to_u64() }
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct OwnedShapeId { pub raw: u32 = 0 }
+@inline
+pub fn OwnedShapeId.new(index: u32) -> OwnedShapeId { OwnedShapeId { raw: index } }
+@inline
+pub fn OwnedShapeId.index(id: OwnedShapeId) -> u64 { id.raw.to_u64() }
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct SphereId { pub raw: u32 = 0 }
+@inline
+pub fn SphereId.new(index: u32) -> SphereId { SphereId { raw: index } }
+@inline
+pub fn SphereId.index(id: SphereId) -> u64 { id.raw.to_u64() }
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct EllipsoidId { pub raw: u32 = 0 }
+@inline
+pub fn EllipsoidId.new(index: u32) -> EllipsoidId { EllipsoidId { raw: index } }
+@inline
+pub fn EllipsoidId.index(id: EllipsoidId) -> u64 { id.raw.to_u64() }
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct BoxId { pub raw: u32 = 0 }
+@inline
+pub fn BoxId.new(index: u32) -> BoxId { BoxId { raw: index } }
+@inline
+pub fn BoxId.index(id: BoxId) -> u64 { id.raw.to_u64() }
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct CompoundInstanceId { pub raw: u32 = 0 }
+@inline
+pub fn CompoundInstanceId.new(index: u32) -> CompoundInstanceId { CompoundInstanceId { raw: index } }
+@inline
+pub fn CompoundInstanceId.index(id: CompoundInstanceId) -> u64 { id.raw.to_u64() }
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct StaticItemId { pub raw: u32 = 0 }
+@inline
+pub fn StaticItemId.new(index: u32) -> StaticItemId { StaticItemId { raw: index } }
+@inline
+pub fn StaticItemId.index(id: StaticItemId) -> u64 { id.raw.to_u64() }
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct DynamicItemId { pub raw: u32 = 0 }
+@inline
+pub fn DynamicItemId.new(index: u32) -> DynamicItemId { DynamicItemId { raw: index } }
+@inline
+pub fn DynamicItemId.index(id: DynamicItemId) -> u64 { id.raw.to_u64() }
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct SurfaceId { pub raw: u32 = 0 }
+@inline
+pub fn SurfaceId.new(index: u32) -> SurfaceId { SurfaceId { raw: index } }
+@inline
+pub fn SurfaceId.index(id: SurfaceId) -> u64 { id.raw.to_u64() }
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ShapeEntryId { pub raw: u32 = 0 }
+@inline
+pub fn ShapeEntryId.new(index: u32) -> ShapeEntryId { ShapeEntryId { raw: index } }
+@inline
+pub fn ShapeEntryId.index(id: ShapeEntryId) -> u64 { id.raw.to_u64() }
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ContinuousEntryId { pub raw: u32 = 0 }
+@inline
+pub fn ContinuousEntryId.new(index: u32) -> ContinuousEntryId { ContinuousEntryId { raw: index } }
+@inline
+pub fn ContinuousEntryId.index(id: ContinuousEntryId) -> u64 { id.raw.to_u64() }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ShapeId {
+    Shared(SharedShapeId),
+    Owned(OwnedShapeId),
+    Sphere(SphereId),
+    Ellipsoid(EllipsoidId),
+    Box(BoxId),
+    Compound(CompoundInstanceId),
+}
+
+@inline
+pub fn ShapeId.default() -> ShapeId {
+    ShapeId.Shared(SharedShapeId { raw: 0 })
+}
+
+@inline
+pub fn ShapeId.shared(id: ShapeId) -> Option<SharedShapeId> {
+    match id {
+        .Shared(x) => .Some(x),
+        _ => .None,
+    }
+}
+
+@inline
+pub fn ShapeId.owned(id: ShapeId) -> Option<OwnedShapeId> {
+    match id {
+        .Owned(x) => .Some(x),
+        _ => .None,
+    }
+}
+
+@inline
+pub fn ShapeId.compound(id: ShapeId) -> Option<CompoundInstanceId> {
+    match id {
+        .Compound(x) => .Some(x),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ItemId {
+    Static(StaticItemId),
+    Dynamic(DynamicItemId),
+}
+
+@inline
+pub fn ItemId.static_item(id: ItemId) -> Option<StaticItemId> {
+    match id {
+        .Static(x) => .Some(x),
+        _ => .None,
+    }
+}
+
+@inline
+pub fn ItemId.dynamic_item(id: ItemId) -> Option<DynamicItemId> {
+    match id {
+        .Dynamic(x) => .Some(x),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum EntryId {
+    Surface(SurfaceId),
+    Discrete(ShapeEntryId),
+    Continuous(ContinuousEntryId),
+}

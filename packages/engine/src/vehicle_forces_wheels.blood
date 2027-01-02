@@ -1,0 +1,153 @@
+namespace engine.vehicle.forces
+
+const AIR_SPIN_DECAY: f32 = 0.995
+const GROUND_SPIN_RETENTION: f32 = 0.95
+const GRIP_LIMIT_EPSILON: f32 = 1.00001
+
+const PEDAL_SPIN_LIMIT: f32 = 200.0
+const AIR_SPIN_RATE: f32 = 100.0
+const GROUND_SPIN_RATE: f32 = 50.0
+const FIXED_SPIN_SPEED_LIMIT: f32 = 50.0
+
+pub fn vehicle_update_wheel_spin(
+    mut v: engine.vehicle.Vehicle,
+    tuning: engine.vehicle.Tuning,
+    definition: engine.vehicle.WheelDefinition,
+    index: u64,
+    ground_speed: f32,
+    dt: f32,
+    now: u32,
+) {
+    let lock = vehicle_effect_mode_is(v, PedalMode.Cut)
+    let grip = if definition.steers { v.front_grip } else { v.rear_grip }
+    let wheel = v.wheels[index]
+    if wheel.contact == 0 {
+        airborne_spin(
+            mut wheel,
+            v.water_exit_until,
+            v.controls.brake,
+            v.controls.gas,
+            lock,
+            dt,
+            now,
+        )
+        v.wheels[index] = wheel
+        return
+    }
+    let special = wheel_has_boost_material(wheel)
+    if v.fixed_wheel_spin != 0
+        || (special && v.controls.gas > EPS && !lock && FIXED_SPIN_SPEED_LIMIT > ground_speed * KMH)
+    {
+        wheel.spin = tuning.fixed_spin_speed
+        v.wheels[index] = wheel
+        return
+    }
+    let radius = definition.radius
+    let brake = v.controls.brake
+    let gas = v.controls.gas
+    let push: f32 = 0.0
+    let target: f32 = 0.0
+    if brake > EPS {
+        push = if wheel.spin > 0.0 { -PEDAL_SPIN_LIMIT } else { -GROUND_SPIN_RATE }
+        target = brake * tuning.reverse_hold_speed / radius
+    } else if gas > EPS && !lock {
+        push = if 0.0 > wheel.spin { PEDAL_SPIN_LIMIT } else { GROUND_SPIN_RATE }
+        target = gas * tuning.forward_hold_speed / radius
+    }
+    let rolling = ground_speed / radius
+    let loose = 1.0 - grip
+    if std.f32.abs(rolling) > std.f32.abs(target) && sign_one(push * loose) == sign_one(rolling) {
+        target = rolling
+    }
+    push = push * loose
+    if lock {
+        wheel.spin = rolling
+        v.wheels[index] = wheel
+        return
+    }
+    let current = wheel.spin
+    let x = if EPS > std.f32.abs(push) {
+        (current - rolling) * GROUND_SPIN_RETENTION + rolling
+    } else {
+        let next = push * dt + current
+        if push > 0.0 { engine.math.minss(next, target) } else { engine.math.maxss(next, target) }
+    }
+    let k = engine.math.maxss(1.0 - loose / (GRIP_LIMIT_EPSILON - tuning.low_grip_threshold), 0.0)
+    wheel.spin = k * (rolling - x) + x
+    v.wheels[index] = wheel
+}
+
+pub fn suspension_forces(
+    vehicle: engine.vehicle.Vehicle,
+    mut dyna: engine.dyna.Dyna,
+    step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+) {
+    let index: u64 = 0
+    while index < geometry.wheels.len() {
+        suspension_force(vehicle, mut dyna, step, tuning, geometry, index)
+        index = index + 1
+    }
+}
+
+pub fn suspension_force(
+    vehicle: engine.vehicle.Vehicle,
+    mut dyna: engine.dyna.Dyna,
+    step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    index: u64,
+) {
+    if vehicle.suspension_requires_all_contacts != 0
+        && (vehicle.wheels[0].contact == 0
+            || vehicle.wheels[1].contact == 0
+            || vehicle.wheels[2].contact == 0
+            || vehicle.wheels[3].contact == 0)
+    {
+        return
+    }
+    if tuning.suspension_kind != 2 {
+        return
+    }
+    let wheel = vehicle.wheels[index]
+    if wheel.contact == 0 {
+        return
+    }
+    let damping = tuning.suspension_damping * wheel.suspension_rate
+    let force = (tuning.suspension_rest_length - wheel.suspension_length) * tuning.suspension_stiffness - damping
+    body_add_local_force_at(mut dyna, step, engine.math.Vec3.new(0.0, force, 0.0), geometry.wheels[index].anchor)
+}
+
+fn airborne_spin(
+    mut wheel: engine.vehicle.Wheel,
+    until: u32,
+    brake: f32,
+    gas: f32,
+    lock: bool,
+    dt: f32,
+    now: u32,
+) {
+    let limit: f32 = 0.0
+    let rate: f32 = 0.0
+    if until != std.u32.MAX && until > now {
+        limit = PEDAL_SPIN_LIMIT
+        rate = AIR_SPIN_RATE
+    } else if brake > EPS && !lock {
+        let x = 1.0 - brake
+        rate = -AIR_SPIN_RATE
+        limit = if x >= 0.0 { engine.math.minss(x, 1.0) } else { 0.0 }
+    } else if gas > EPS && !lock {
+        limit = gas * PEDAL_SPIN_LIMIT
+        rate = AIR_SPIN_RATE
+    } else {
+        wheel.spin = wheel.spin * AIR_SPIN_DECAY
+    }
+    if !(EPS > std.f32.abs(rate)) {
+        let x = rate * dt + wheel.spin
+        wheel.spin = x
+        if (rate > 0.0 && x > limit) || (0.0 > rate && limit > x) {
+            wheel.spin = limit
+        }
+    }
+}

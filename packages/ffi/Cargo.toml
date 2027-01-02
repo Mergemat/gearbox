@@ -1,0 +1,17 @@
+[package]
+name = "gearbox-ffi"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+publish = false
+description = "Rust C FFI bridge to the Blood Gearbox engine, packs, world, run, trace, and search staticlib"
+
+[dependencies]
+anyhow = "1"
+
+[lints]
+workspace = true

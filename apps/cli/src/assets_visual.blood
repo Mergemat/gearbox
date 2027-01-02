@@ -1,0 +1,142 @@
+namespace gearbox_cli.assets
+
+pub enum VisualModel {
+    Map(str),
+    Car(engine.vehicle.Car),
+}
+
+pub fn export_visual(
+    set: packs.packs.PackSet,
+    model: VisualModel,
+    out: str,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { gearbox_cli.Error } {
+    let cat = match try packs.catalog.cached(set) {
+        .Ok(c) => c,
+        .Err(e) => fail gearbox_cli.Error.new(e.msg),
+    }
+    let assets = packs.assets.Assets.from_catalog(cat)
+    let cache = packs.visual.VisualCache.new(set)
+    match model {
+        .Map(path) => {
+            let bytes = match try std.sys.Fs.read(path) {
+                .Ok(b) => b,
+                .Err(_) => fail gearbox_cli.Error.new("reading $path"),
+            }
+            let map = match try gbx.map.Map.parse(bytes.view_of()) {
+                .Ok(m) => m,
+                .Err(e) => fail gearbox_cli.Error.new(e.msg),
+            }
+            let scene = match try packs.visual.visual_scene(map, assets, mut cache) {
+                .Ok(sc) => sc,
+                .Err(e) => fail gearbox_cli.Error.new(e.msg),
+            }
+            match try cache.car(engine.vehicle.Car.Sport) {
+                .Ok(car) => {
+                    let origin: [f32; 3] = [0.0, 3.0, 0.0]
+                    let found = false
+                    for inst in scene.instances {
+                        if inst.name.contains("Start") {
+                            origin = [inst.transform[9], inst.transform[10] + 3.0, inst.transform[11]]
+                            found = true
+                            break
+                        }
+                    }
+                    if !found && !scene.instances.is_empty() {
+                        let first = scene.instances[0]
+                        origin = [first.transform[9], first.transform[10] + 3.0, first.transform[11]]
+                    }
+                    for inst in car.instances {
+                        let moved = inst.clone()
+                        moved.transform[9] = moved.transform[9] + origin[0]
+                        moved.transform[10] = moved.transform[10] + origin[1]
+                        moved.transform[11] = moved.transform[11] + origin[2]
+                        scene.instances.push(move moved)
+                    }
+                    for d in car.diagnostics {
+                        scene.diagnostics.push(d.clone())
+                    }
+                },
+                .Err(e) => gearbox_cli.eprintln("car: ${e.msg}"),
+            }
+            match try packs.visual.export_gltf(out, scene, cache) {
+                .Ok(_) => {},
+                .Err(e) => fail gearbox_cli.Error.new(e.msg),
+            }
+            gearbox_cli.println(stats_json(path, scene, cache))
+        },
+        .Car(car) => {
+            let car_scene = match try cache.car(car) {
+                .Ok(c) => c,
+                .Err(e) => fail gearbox_cli.Error.new(e.msg),
+            }
+            let sc = packs.visual.Scene {
+                instances: car_scene.instances,
+                diagnostics: car_scene.diagnostics,
+                ..packs.visual.Scene {}
+            }
+            match try packs.visual.export_gltf(out, sc, cache) {
+                .Ok(_) => {},
+                .Err(e) => fail gearbox_cli.Error.new(e.msg),
+            }
+        },
+    }
+}
+
+fn stats_json(name: str, scene: packs.visual.Scene, cache: packs.visual.VisualCache) -> str {
+    let meshes: Map<u64, bool> = Map.new()
+    let materials: Map<u64, bool> = Map.new()
+    let textures: Map<u64, bool> = Map.new()
+    let instanced_tris: u64 = 0
+    for inst in scene.instances {
+        let _ = meshes.insert(inst.mesh_id, true)
+        let mesh = cache.meshes[inst.mesh_id]
+        instanced_tris = instanced_tris + mesh.indices.len() / 3
+        for sm in mesh.submeshes {
+            let mid = inst.material_overrides.lookup(sm.material) ?? sm.material
+            let _ = materials.insert(mid, true)
+        }
+    }
+    let unique_tris: u64 = 0
+    for (mid, _) in meshes.entries() {
+        unique_tris = unique_tris + cache.meshes[mid].indices.len() / 3
+    }
+    for (mat_id, _) in materials.entries() {
+        for tb in cache.materials[mat_id].textures {
+            let _ = textures.insert(tb.texture, true)
+        }
+    }
+    let bounds_overlap: u64 = 0
+    for bc in scene.bounds_checks {
+        if bc.overlap {
+            bounds_overlap = bounds_overlap + 1
+        }
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"map\":")
+    b.push_str(std.json.encode(name))
+    b.push_str(",\"placements\":")
+    b.push_u64(scene.placements)
+    b.push_str(",\"decoded_placements\":")
+    b.push_u64(scene.decoded_placements)
+    b.push_str(",\"instances\":")
+    b.push_u64(scene.instances.len())
+    b.push_str(",\"meshes\":")
+    b.push_u64(meshes.len())
+    b.push_str(",\"unique_triangles\":")
+    b.push_u64(unique_tris)
+    b.push_str(",\"instanced_triangles\":")
+    b.push_u64(instanced_tris)
+    b.push_str(",\"materials\":")
+    b.push_u64(materials.len())
+    b.push_str(",\"textures\":")
+    b.push_u64(textures.len())
+    b.push_str(",\"bounds_checked\":")
+    b.push_u64(scene.bounds_checks.len())
+    b.push_str(",\"bounds_overlap\":")
+    b.push_u64(bounds_overlap)
+    b.push_str(",\"diagnostics\":")
+    b.push_u64(scene.diagnostics.len())
+    b.push_str("}")
+    let compact = (try b.to_str()).ok() ?? "{}"
+    (try std.json.format_pretty(compact)).ok() ?? compact
+}

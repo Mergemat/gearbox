@@ -1,0 +1,357 @@
+namespace ffi
+
+pub struct ByteBuf {
+    pub data: Vec<u8> = [],
+}
+
+pub fn box_shared<T: std.Portable + std.Storable>(move val: T) -> u64 {
+    match std.hot.try_box_new_shared(move val) {
+        .Ok(h) => h,
+        .Err(_) => 0u64,
+    }
+}
+
+pub fn box_bytes(move data: Vec<u8>) -> u64 {
+    box_shared(ByteBuf { data: move data })
+}
+
+pub fn box_str(s: str) -> u64 {
+    box_bytes(std.bytes.of_str(s))
+}
+
+pub fn bytes_to_str(b: [u8]) -> str {
+    let v = Vec.with_capacity<u8>(b.len())
+    for i in 0..b.len() {
+        v.push(b[i])
+    }
+    v.into_str_lossy()
+}
+
+pub fn slice_to_vec(b: [u8]) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(b.len())
+    for i in 0..b.len() {
+        v.push(b[i])
+    }
+    v
+}
+
+@export("gb_buf_len")
+pub fn gb_buf_len(handle: u64) -> u64 {
+    if handle == 0 {
+        return 0u64
+    }
+    std.hot.try_with_box<ByteBuf, u64>(handle, |buf| buf.data.len()) ?? 0u64
+}
+
+@export("gb_buf_copy")
+pub fn gb_buf_copy(handle: u64, mut dst: [u8]) -> u64 {
+    if handle == 0 {
+        return 0u64
+    }
+    let copied = std.hot.try_with_box<ByteBuf, u64>(handle, |buf| {
+        let n = if buf.data.len() < dst.len() { buf.data.len() } else { dst.len() }
+        for i in 0..n {
+            dst[i] = buf.data[i]
+        }
+        n
+    })
+    copied ?? 0u64
+}
+
+@export("gb_buf_drop")
+pub fn gb_buf_drop(handle: u64) {
+    if handle != 0 {
+        let _ = std.hot.try_box_drop<ByteBuf>(handle)
+    }
+}
+
+pub fn write_u8(mut b: std.bytes.Bytes, v: u8) {
+    b.push_byte(v)
+}
+
+pub fn write_u16(mut b: std.bytes.Bytes, v: u16) {
+    b.push_u16_le(v)
+}
+
+pub fn write_u32(mut b: std.bytes.Bytes, v: u32) {
+    b.push_u32_le(v)
+}
+
+pub fn write_i32(mut b: std.bytes.Bytes, v: i32) {
+    b.push_u32_le(v.to_u32())
+}
+
+pub fn write_u64(mut b: std.bytes.Bytes, v: u64) {
+    b.push_u64_le(v)
+}
+
+pub fn write_f32(mut b: std.bytes.Bytes, v: f32) {
+    b.push_u32_le(std.f32.to_bits(v))
+}
+
+pub fn write_f64(mut b: std.bytes.Bytes, v: f64) {
+    b.push_u64_le(std.f64.to_bits(v))
+}
+
+pub fn write_str(mut b: std.bytes.Bytes, s: str) {
+    let raw = std.bytes.of_str(s)
+    b.push_u32_le(raw.len().to_u32())
+    b.push_bytes(raw.view_of())
+}
+
+pub fn write_opt_str(mut b: std.bytes.Bytes, s: Option<str>) {
+    match s {
+        .Some(v) => {
+            b.push_byte(1u8)
+            write_str(mut b, v)
+        },
+        .None => b.push_byte(0u8),
+    }
+}
+
+pub fn write_bytes(mut b: std.bytes.Bytes, data: [u8]) {
+    b.push_u32_le(data.len().to_u32())
+    b.push_bytes(data)
+}
+
+pub struct BinErr {
+    pub msg: str = "",
+}
+
+pub struct BinReader {
+    pub pos: u64 = 0,
+}
+
+pub fn BinReader.u8(mut r: BinReader, data: [u8]) -> u8 fails { BinErr } {
+    if r.pos + 1 > data.len() { fail BinErr { msg: "unexpected eof" } }
+    let v = data[r.pos]
+    r.pos = r.pos + 1
+    v
+}
+
+pub fn BinReader.u32(mut r: BinReader, data: [u8]) -> u32 fails { BinErr } {
+    if r.pos + 4 > data.len() { fail BinErr { msg: "unexpected eof" } }
+    let i = r.pos
+    r.pos = i + 4
+    data[i].to_u32()
+        | (data[i + 1].to_u32() << 8)
+        | (data[i + 2].to_u32() << 16)
+        | (data[i + 3].to_u32() << 24)
+}
+
+pub fn BinReader.i32(mut r: BinReader, data: [u8]) -> i32 fails { BinErr } {
+    r.u32(data)?.to_i32()
+}
+
+pub fn BinReader.u64(mut r: BinReader, data: [u8]) -> u64 fails { BinErr } {
+    let lo = r.u32(data)?.to_u64()
+    let hi = r.u32(data)?.to_u64()
+    lo | (hi << 32)
+}
+
+pub fn BinReader.f32(mut r: BinReader, data: [u8]) -> f32 fails { BinErr } {
+    std.f32.from_bits(r.u32(data)?)
+}
+
+pub fn BinReader.f64(mut r: BinReader, data: [u8]) -> f64 fails { BinErr } {
+    std.f64.from_bits(r.u64(data)?)
+}
+
+pub fn BinReader.str(mut r: BinReader, data: [u8]) -> str fails { BinErr } {
+    let n = r.u32(data)?.to_u64()
+    if r.pos + n > data.len() { fail BinErr { msg: "unexpected eof" } }
+    let s = bytes_to_str(data[r.pos..r.pos + n])
+    r.pos = r.pos + n
+    s
+}
+
+@repr(C)
+@derive(Copy)
+pub struct GbBody {
+    pub rot: [f32; 9],
+    pub pos: [f32; 3],
+    pub quat: [f32; 4],
+    pub vel: [f32; 3],
+    pub ang_vel: [f32; 3],
+}
+
+@repr(C)
+@derive(Copy)
+pub struct GbWheelFrame {
+    pub contact: u8,
+    pub material: u8,
+    pub pad0: u16,
+    pub spin: f32,
+    pub steer: f32,
+    pub position: [f32; 3],
+    pub travel: f32,
+}
+
+@repr(C)
+@derive(Copy)
+pub struct GbFrame {
+    pub race_ms: i32,
+    pub model: u8,
+    pub has_finish: u8,
+    pub has_last_crossing: u8,
+    pub pad0: u8,
+    pub waypoints: u16,
+    pub effects: u16,
+    pub finish: u32,
+    pub last_crossing_waypoint: u32,
+    pub last_crossing_ms: u32,
+    pub body: [f32; 22],
+    pub wheels: [GbWheelFrame; 4],
+}
+
+@repr(C)
+@derive(Copy)
+pub struct GbNetWheel {
+    pub contact: u8,
+    pub material: u8,
+    pub slipping: u8,
+    pub pad0: u8,
+    pub slip: f32,
+    pub suspension_length: f32,
+    pub steering_angle: f32,
+    pub spin: f32,
+    pub suspension_rate: f32,
+    pub drive_coefficient: f32,
+    pub effect_level: f32,
+    pub contact_normal: [f32; 3],
+    pub wheel_layer: f32,
+}
+
+@repr(C)
+@derive(Copy)
+pub struct GbNetState {
+    pub body: GbBody,
+    pub vehicle_pos: [f32; 3],
+    pub clock_now: u32,
+    pub race_ms: i32,
+    pub rpm: f32,
+    pub gear: u8,
+    pub model_choice: u8,
+    pub car_id: u8,
+    pub turbo_active: u8,
+    pub boost_level: u8,
+    pub effect_cut: u8,
+    pub effect_flag_8: u8,
+    pub effect_flag_4: u8,
+    pub effect_flag_16: u8,
+    pub forced_speed_active: u8,
+    pub gearbox_state: u8,
+    pub reversing: u8,
+    pub drift_direction: i8,
+    pub drift_yaw_state: i8,
+    pub slip_armed: u8,
+    pub in_water: u8,
+    pub special_grip_blend_active: u8,
+    pub body_contact: u8,
+    pub pad0: u16,
+    pub suspension_rest_length: f32,
+    pub turbo_end: u32,
+    pub turbo_duration_ms: u32,
+    pub level_power_scale: f32,
+    pub level_power: f32,
+    pub level_power_base: f32,
+    pub steering: f32,
+    pub shift_remaining: f32,
+    pub grip_meter: f32,
+    pub special_grip_blend: f32,
+    pub drift_thrust_scale: f32,
+    pub immersion: f32,
+    pub forced_speed: f32,
+    pub steering_scale: f32,
+    pub grip_scale: f32,
+    pub vehicle_effect_speed_scale: f32,
+    pub gravity_effect_scale: f32,
+    pub drift_release_begin: u32,
+    pub drift_thrust_begin: u32,
+    pub thrust_boost_until: u32,
+    pub brake_history_count: u32,
+    pub controls_steer: f32,
+    pub controls_gas: f32,
+    pub controls_brake: f32,
+    pub ground_pull_duration_ms: u32,
+    pub boost_last_contact: u32,
+    pub frozen_until: u32,
+    pub respawn_count: u32,
+    pub wheels: [GbNetWheel; 4],
+}
+
+@repr(C)
+@derive(Copy)
+pub struct GbRayHit {
+    pub fraction: f32,
+    pub normal: [f32; 3],
+}
+
+@repr(C)
+@derive(Copy)
+pub struct GbPickHit {
+    pub point: [f32; 3],
+    pub normal: [f32; 3],
+    pub surface: u8,
+    pub gameplay: u8,
+    pub material: u16,
+    pub item: u64,
+    pub triangle: u32,
+    pub fraction: f32,
+}
+
+@repr(C)
+@derive(Copy)
+pub struct GbObservation {
+    pub speed: f32,
+    pub slip: f32,
+    pub pitch: f32,
+    pub wheels: [u8; 4],
+    pub body_contact: u8,
+    pub wall_contact: u8,
+    pub pad0: [u8; 2],
+}
+
+@repr(C)
+@derive(Copy)
+pub struct GbControls {
+    pub gas: f32,
+    pub brake: f32,
+    pub steer: f32,
+}
+
+@repr(C)
+@derive(Copy)
+pub struct GbPlaceCar {
+    pub rot: [f32; 9],
+    pub pos: [f32; 3],
+    pub vel: [f32; 3],
+    pub ang_vel: [f32; 3],
+}
+
+@repr(C)
+@derive(Copy)
+pub struct GbPosePlace {
+    pub pos: [f32; 3],
+    pub rot: [f32; 4],
+    pub vel: [f32; 3],
+    pub ang_vel: [f32; 3],
+}
+
+@repr(C)
+@derive(Copy)
+pub struct GbPose12 {
+    pub m: [f32; 12],
+}
+
+@repr(C)
+@derive(Copy)
+pub struct GbBounds6 {
+    pub b: [f32; 6],
+}
+
+@repr(C)
+@derive(Copy)
+pub struct GbBody22 {
+    pub values: [f32; 22],
+}

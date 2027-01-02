@@ -1,0 +1,88 @@
+namespace engine.race
+
+pub fn trigger_detect(
+    world: engine.world.World,
+    mut state: engine.world.State,
+    manager: u64,
+    dyna: engine.dyna.Dyna,
+    vehicle: engine.vehicle.Vehicle,
+    id: engine.ids.VehicleId,
+    step: CollisionStep,
+) -> Vec<TriggerContact> {
+    let .Some(vehicle_item) = vehicle.item else {
+        return []
+    }
+    if vehicle.body == std.u32.MAX
+        || ((vehicle.control_flags & 0xf) == 1 && engine.numeric.wrap_sub_u32(step.tick, vehicle.race_start).to_i32() < -50)
+    {
+        return []
+    }
+    let handle = engine.dyna.BodyHandle.new(vehicle.body)
+    let pose = dyna.state(handle).pose()
+    let shape = state.dynamic_item[vehicle_item.index()].shape
+    if step.scale != 1.0 {
+        engine.shape.scale_shape(mut state, shape, step.scale)
+    }
+    engine.collision.set_item_placement(world, mut state, manager, vehicle_item, pose)
+    let item_layer = state.dynamic_item[vehicle_item.index()].layer
+    let item_flags = state.dynamic_item[vehicle_item.index()].flags
+    let filter = engine.collision.QueryFilter {
+        lists: engine.collision.LISTS_SURFACES,
+        layers: engine.collision.layers.MASKS[item_layer.to_u64()],
+        excluded_flags: item_flags,
+        ignored: [.Some(engine.ids.ItemId.Dynamic(vehicle_item)), .None],
+        ..engine.collision.QueryFilter.default()
+    }
+    let contacts = state.collision_world[manager].contacts_for_item(
+        world,
+        state,
+        vehicle_item,
+        filter,
+        500,
+    )
+    if step.scale != 1.0 {
+        let inverse = 1.0 / step.scale
+        engine.shape.scale_shape(mut state, shape, inverse)
+        engine.collision.set_item_placement(world, mut state, manager, vehicle_item, pose)
+        for i in 0..contacts.len() {
+            let c = contacts.records[i]
+            c.rescale(pose, inverse)
+            contacts.records[i] = c
+        }
+    }
+    contacts.sort(world, state)
+    let out: Vec<TriggerContact> = []
+    for i in 0..contacts.len() {
+        let contact = contacts.records[i]
+        let a = engine.collision.entry(world, state, contact.source_entry())
+        let b = engine.collision.entry(world, state, contact.other_entry())
+        let a_ok = match a.item {
+            .Some(it) => it == engine.ids.ItemId.Dynamic(vehicle_item),
+            .None => false,
+        }
+        if !a_ok || a.tag != engine.static_world.NO_CHILD_TAG {
+            continue
+        }
+        let .Some(b_item_id) = b.item else { continue }
+        let .Some(static_id) = b_item_id.static_item() else { continue }
+        let item_idx = static_id.raw
+        let trigger = world.statics.items[item_idx.to_u64()]
+        if trigger.layer != engine.static_world.LAYER_TRIGGER {
+            continue
+        }
+        let time: u32 = if trigger.flags.contains(engine.collision.ITEM_EVENTS_CONTACT_TIME) {
+            dyna.contact_time_ms(
+                handle,
+                step.now_ns,
+                step.dt,
+                contact.point,
+                contact.penetration,
+                trigger.iso,
+            ).to_u32()
+        } else {
+            step.tick
+        }
+        out.push(TriggerContact { item: item_idx, vehicle: id, time })
+    }
+    out
+}

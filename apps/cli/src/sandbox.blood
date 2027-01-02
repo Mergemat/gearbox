@@ -1,0 +1,295 @@
+namespace gearbox_cli.sandbox
+
+const USAGE: str = "usage: gearbox sandbox MAP [--inputs FILE] [--at-ms MS] [--placement FILE] <inspect [--ticks N] [--output FILE] | pick --origin X,Y,Z --direction X,Y,Z>"
+
+fn push_f32_arr3(mut b: std.bytes.Bytes, v: [f32; 3]) {
+    b.push_str("[${v[0]},${v[1]},${v[2]}]")
+}
+
+fn push_f32_arr4(mut b: std.bytes.Bytes, v: [f32; 4]) {
+    b.push_str("[${v[0]},${v[1]},${v[2]},${v[3]}]")
+}
+
+fn push_pose_json(mut b: std.bytes.Bytes, p: search.pose.Pose) {
+    b.push_str("{\"position\":")
+    push_f32_arr3(mut b, p.position)
+    b.push_str(",\"rotation\":")
+    push_f32_arr4(mut b, p.rotation)
+    b.push_str(",\"velocity\":")
+    push_f32_arr3(mut b, p.velocity)
+    b.push_str("}")
+}
+
+fn push_hit_json(mut b: std.bytes.Bytes, hit: Option<search.picking.Hit>) {
+    match hit {
+        .Some(h) => {
+            b.push_str("{\"point\":")
+            push_f32_arr3(mut b, h.point)
+            b.push_str(",\"normal\":")
+            push_f32_arr3(mut b, h.normal)
+            b.push_str(",\"surface\":${h.surface},\"material\":${h.material},\"gameplay\":${h.gameplay},\"item\":${h.item},\"triangle\":${h.triangle},\"fraction\":${h.fraction}}")
+        },
+        .None => b.push_str("null"),
+    }
+}
+
+fn json_obj_get(keys: [str], values: [std.json.Value], key: str) -> Option<std.json.Value> {
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            return .Some(values[i].clone())
+        }
+    }
+    .None
+}
+
+fn json_get_f32(v: std.json.Value) -> f32 fails { gearbox_cli.Error } {
+    match v {
+        .Number { value } => {
+            let parsed: Option<f32> = try std.num.parse_f32(value.text)
+            let .Some(x) = parsed else { fail gearbox_cli.Error.new("invalid JSON number") }
+            x
+        },
+        _ => fail gearbox_cli.Error.new("expected JSON number"),
+    }
+}
+
+fn json_get_arr3(keys: [str], values: [std.json.Value], key: str) -> [f32; 3] fails { gearbox_cli.Error } {
+    let .Some(v) = json_obj_get(keys, values, key) else { fail gearbox_cli.Error.new("missing $key") }
+    match v {
+        .List { items } => {
+            if items.len() != 3 { fail gearbox_cli.Error.new("expected 3 numbers for $key") }
+            [json_get_f32(items[0])?, json_get_f32(items[1])?, json_get_f32(items[2])?]
+        },
+        _ => fail gearbox_cli.Error.new("expected array for $key"),
+    }
+}
+
+fn json_get_arr4(keys: [str], values: [std.json.Value], key: str) -> [f32; 4] fails { gearbox_cli.Error } {
+    let .Some(v) = json_obj_get(keys, values, key) else { fail gearbox_cli.Error.new("missing $key") }
+    match v {
+        .List { items } => {
+            if items.len() != 4 { fail gearbox_cli.Error.new("expected 4 numbers for $key") }
+            [json_get_f32(items[0])?, json_get_f32(items[1])?, json_get_f32(items[2])?, json_get_f32(items[3])?]
+        },
+        _ => fail gearbox_cli.Error.new("expected array for $key"),
+    }
+}
+
+fn parse_placement_json(text: str) -> search.pose.Placement fails { gearbox_cli.Error } {
+    let val = match try std.json.decode<std.json.Value>(text) {
+        .Ok(v) => v,
+        .Err(_) => fail gearbox_cli.Error.new("invalid placement JSON"),
+    }
+    let .Object { keys: rkeys, values: rvals } = val else { fail gearbox_cli.Error.new("expected placement JSON object") }
+    let .Some(.Object { keys: pkeys, values: pvals }) = json_obj_get(rkeys.view_of(), rvals.view_of(), "pose") else {
+        fail gearbox_cli.Error.new("missing pose object")
+    }
+    let pose = search.pose.Pose {
+        position: json_get_arr3(pkeys.view_of(), pvals.view_of(), "position")?,
+        rotation: json_get_arr4(pkeys.view_of(), pvals.view_of(), "rotation")?,
+        velocity: json_get_arr3(pkeys.view_of(), pvals.view_of(), "velocity")?,
+    }
+    let angular_velocity: [f32; 3] = if json_obj_get(rkeys.view_of(), rvals.view_of(), "angular_velocity").is_some() {
+        json_get_arr3(rkeys.view_of(), rvals.view_of(), "angular_velocity")?
+    } else {
+        [0.0, 0.0, 0.0]
+    }
+    let reset_contacts = match json_obj_get(rkeys.view_of(), rvals.view_of(), "reset_contacts") {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+    search.pose.Placement { pose, angular_velocity, reset_contacts }
+}
+
+fn parse_point(s: str) -> [f32; 3] fails { gearbox_cli.Error } {
+    let parts = s.split(",")
+    if parts.len() != 3 {
+        fail gearbox_cli.Error.new("expected X,Y,Z")
+    }
+    let out: [f32; 3] = [0.0, 0.0, 0.0]
+    for k in 0..3u64 {
+        let v_opt: Option<f32> = try std.num.parse_f32(parts[k])
+        let .Some(v) = v_opt else { fail gearbox_cli.Error.new("expected finite X,Y,Z") }
+        if !std.f32.is_finite(v) {
+            fail gearbox_cli.Error.new("expected finite X,Y,Z")
+        }
+        out[k] = v
+    }
+    out
+}
+
+fn take_opt(args: [str], mut i: u64, flag: str) -> Option<str> fails { gearbox_cli.Error } {
+    let arg = args[i]
+    let eq = "$flag="
+    if arg == flag {
+        i = i + 1
+        if i >= args.len() {
+            fail gearbox_cli.Error.new("$flag requires a value")
+        }
+        return .Some(args[i].clone())
+    }
+    if arg.starts_with(eq) {
+        return .Some(arg[eq.len()..arg.len()].clone())
+    }
+    .None
+}
+
+pub fn run(args: [str], game: Option<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { gearbox_cli.Error } {
+    if args.is_empty() || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
+        gearbox_cli.println(USAGE)
+        return
+    }
+    let map_opt: Option<str> = .None
+    let inputs_opt: Option<str> = .None
+    let at_ms: i32 = 0
+    let placement_opt: Option<str> = .None
+    let sub_idx: Option<u64> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "inspect" || a == "pick" {
+            sub_idx = .Some(i)
+            break
+        }
+        if take_opt(args, mut i, "--inputs")? is .Some(v) {
+            inputs_opt = .Some(v)
+        } else if take_opt(args, mut i, "--at-ms")? is .Some(v) {
+            let parsed: Option<i32> = try std.num.parse_i32(v)
+            let .Some(ms) = parsed else { fail gearbox_cli.Error.new("invalid --at-ms $v") }
+            at_ms = ms
+        } else if take_opt(args, mut i, "--placement")? is .Some(v) {
+            placement_opt = .Some(v)
+        } else if map_opt.is_none() {
+            map_opt = .Some(a.clone())
+        } else {
+            fail gearbox_cli.Error.new("unknown argument $a\n$USAGE")
+        }
+        i = i + 1
+    }
+    let .Some(map) = map_opt else { fail gearbox_cli.Error.new(USAGE) }
+    let .Some(si) = sub_idx else { fail gearbox_cli.Error.new(USAGE) }
+    let sub = args[si]
+
+    let inputs: Option<run.Run> = match inputs_opt {
+        .Some(p) => match try run.Run.read(p) {
+            .Ok(r) => .Some(r),
+            .Err(e) => fail gearbox_cli.Error.new(e.message),
+        },
+        .None => .None,
+    }
+    let located = match try packs.install.Game.locate(game) {
+        .Ok(g) => g,
+        .Err(e) => fail gearbox_cli.Error.new(e.msg),
+    }
+    let s = match try search.session.open(located.packs, map, inputs.clone()) {
+        .Ok(sess) => sess,
+        .Err(e) => fail gearbox_cli.Error.new(e.message),
+    }
+    if at_ms < s.race_ms() || (at_ms.to_i64() - s.race_ms().to_i64()) % 10 != 0 {
+        fail gearbox_cli.Error.new("invalid --at-ms")
+    }
+    while s.race_ms() < at_ms {
+        let c = match inputs {
+            .Some(t) => {
+                let idx = match try t.tick(s.race_ms()) {
+                    .Ok(k) => k,
+                    .Err(e) => fail gearbox_cli.Error.new(e.message),
+                }
+                if idx >= t.controls.len() {
+                    fail gearbox_cli.Error.new("prefix exceeds input coverage")
+                }
+                t.controls[idx]
+            },
+            .None => engine.session.Controls {},
+        }
+        s.step(c)
+    }
+    if placement_opt is .Some(p) {
+        let text_opt: Option<str> = try std.sys.Fs.read_text(p)
+        let .Some(text) = text_opt else { fail gearbox_cli.Error.new("reading $p") }
+        let placement = parse_placement_json(text)?
+        match try search.pose.place(mut s, placement) {
+            .Ok(_) => {},
+            .Err(e) => fail gearbox_cli.Error.new(e.message),
+        }
+    }
+
+    if sub == "pick" {
+        let origin_opt: Option<[f32; 3]> = .None
+        let dir_opt: Option<[f32; 3]> = .None
+        let j = si + 1
+        while j < args.len() {
+            if take_opt(args, mut j, "--origin")? is .Some(v) {
+                origin_opt = .Some(parse_point(v)?)
+            } else if take_opt(args, mut j, "--direction")? is .Some(v) {
+                dir_opt = .Some(parse_point(v)?)
+            } else {
+                fail gearbox_cli.Error.new("unknown argument ${args[j]}")
+            }
+            j = j + 1
+        }
+        let .Some(origin) = origin_opt else { fail gearbox_cli.Error.new("missing --origin") }
+        let .Some(direction) = dir_opt else { fail gearbox_cli.Error.new("missing --direction") }
+        let hit = search.picking.pick(s, origin, direction)
+        let b = std.bytes.Bytes.new()
+        push_hit_json(mut b, hit)
+        let compact = (try b.to_str()).ok() ?? "null"
+        let pretty = (try std.json.format_pretty(compact)).ok() ?? compact
+        gearbox_cli.println(pretty)
+        return
+    }
+
+    if sub == "inspect" {
+        let ticks: u64 = 0
+        let out_opt: Option<str> = .None
+        let j = si + 1
+        while j < args.len() {
+            if take_opt(args, mut j, "--ticks")? is .Some(v) {
+                let parsed: Option<u64> = try std.num.parse_u64(v)
+                let .Some(t) = parsed else { fail gearbox_cli.Error.new("invalid --ticks $v") }
+                ticks = t
+            } else if take_opt(args, mut j, "--output")? is .Some(v) {
+                out_opt = .Some(v)
+            } else {
+                fail gearbox_cli.Error.new("unknown argument ${args[j]}")
+            }
+            j = j + 1
+        }
+        let b = std.bytes.Bytes.new()
+        b.push_str("[")
+        for tick in 0..(ticks + 1) {
+            if tick > 0 { b.push_str(",") }
+            let pose = search.pose.Pose.from_body(search.Body.from_state(s.body()))
+            match try pose.validate() {
+                .Ok(_) => {},
+                .Err(e) => fail gearbox_cli.Error.new(e.message),
+            }
+            let ray = pose.position
+            ray[1] = ray[1] + 10.0
+            let ground = search.picking.pick(s, ray, [0.0, -1000.0, 0.0])
+            b.push_str("{\"tick\":$tick,\"ms\":${s.race_ms()},\"pose\":")
+            push_pose_json(mut b, pose)
+            b.push_str(",\"ground\":")
+            push_hit_json(mut b, ground)
+            b.push_str("}")
+            if tick < ticks {
+                s.step(engine.session.Controls {})
+            }
+        }
+        b.push_str("]")
+        let compact = (try b.to_str()).ok() ?? "[]"
+        let text = (try std.json.format_pretty(compact)).ok() ?? compact
+        if out_opt is .Some(p) {
+            let raw = std.bytes.of_str(text)
+            match try std.sys.Fs.write(p, raw) {
+                .Ok(_) => {},
+                .Err(_) => fail gearbox_cli.Error.new("writing $p"),
+            }
+        } else {
+            gearbox_cli.println(text)
+        }
+        return
+    }
+
+    fail gearbox_cli.Error.new(USAGE)
+}

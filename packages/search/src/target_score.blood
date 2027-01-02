@@ -1,0 +1,231 @@
+namespace search.target
+
+@derive(Eq, Show)
+pub enum Score {
+    Route {
+        times: Vec<i32>,
+        total: u64,
+        eta_ms: f64,
+        kmh: f64,
+        exit_ms: Option<f64>,
+        faster: Vec<f64>,
+        key: f64,
+        presses: u32,
+    },
+    Moment {
+        held: bool,
+        value: f64,
+        tie: f64,
+        presses: u32,
+    },
+}
+
+pub fn Score.reached(s: Score) -> bool {
+    match s {
+        .Route { times, total, .. } => times.len() == total,
+        .Moment { held, .. } => held,
+    }
+}
+
+pub fn Score.set_presses(mut s: Score, n: u32) {
+    match s {
+        .Route { times, total, eta_ms, kmh, exit_ms, faster, key, .. } => {
+            s = Score.Route {
+                times: times.clone(),
+                total,
+                eta_ms,
+                kmh,
+                exit_ms,
+                faster: faster.clone(),
+                key,
+                presses: n,
+            }
+        },
+        .Moment { held, value, tie, .. } => {
+            s = Score.Moment { held, value, tie, presses: n }
+        },
+    }
+}
+
+pub fn Score.times(s: Score) -> Option<Vec<i32>> {
+    match s {
+        .Route { times, .. } => .Some(times.clone()),
+        .Moment { .. } => .None,
+    }
+}
+
+fn cmp_u64(a: u64, b: u64) -> i32 {
+    if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+
+fn cmp_u32(a: u32, b: u32) -> i32 {
+    if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+
+fn cmp_i32(a: i32, b: i32) -> i32 {
+    if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+
+fn cmp_i32_slice(a: [i32], b: [i32]) -> i32 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        let c = cmp_i32(a[i], b[i])
+        if c != 0 {
+            return c
+        }
+    }
+    cmp_u64(a.len(), b.len())
+}
+
+pub fn Score.quality_cmp(a: Score, b: Score) -> i32 {
+    match a {
+        .Route { times: ta, total, eta_ms: ea, key: ka, faster: fa, presses: pa, .. } => {
+            match b {
+                .Route { times: tb, eta_ms: eb, key: kb, faster: fb, presses: pb, .. } => {
+                    let c = cmp_u64(ta.len(), tb.len())
+                    if c != 0 {
+                        return c
+                    }
+                    let c2 = if ta.len() < total {
+                        search.aim.total_cmp_f64(eb, ea)
+                    } else {
+                        let min_f = if fa.len() < fb.len() { fa.len() } else { fb.len() }
+                        let sp: i32 = 0
+                        for i in 0..min_f {
+                            let s = search.aim.total_cmp_f64(fa[i], fb[i])
+                            if s != 0 {
+                                sp = s
+                                break
+                            }
+                        }
+                        if sp != 0 {
+                            sp
+                        } else {
+                            let ck = search.aim.total_cmp_f64(kb, ka)
+                            if ck != 0 {
+                                ck
+                            } else {
+                                let last_c = if tb.is_empty() && ta.is_empty() {
+                                    0
+                                } else if tb.is_empty() {
+                                    -1
+                                } else if ta.is_empty() {
+                                    1
+                                } else {
+                                    cmp_i32(tb[tb.len() - 1], ta[ta.len() - 1])
+                                }
+                                if last_c != 0 {
+                                    last_c
+                                } else {
+                                    cmp_i32_slice(tb.view_of(), ta.view_of())
+                                }
+                            }
+                        }
+                    }
+                    if c2 != 0 {
+                        return c2
+                    }
+                    cmp_u32(pb, pa)
+                },
+                .Moment { .. } => 0,
+            }
+        },
+        .Moment { held: ha, value: va, tie: ta, presses: pa } => {
+            match b {
+                .Moment { held: hb, value: vb, tie: tb, presses: pb } => {
+                    if ha != hb {
+                        return if ha { 1 } else { -1 }
+                    }
+                    let cv = search.aim.total_cmp_f64(va, vb)
+                    if cv != 0 {
+                        return cv
+                    }
+                    let ct = search.aim.total_cmp_f64(ta, tb)
+                    if ct != 0 {
+                        return ct
+                    }
+                    cmp_u32(pb, pa)
+                },
+                .Route { .. } => 0,
+            }
+        },
+    }
+}
+
+pub fn Score.quality_ordering(a: Score, b: Score) -> std.Ordering {
+    let c = a.quality_cmp(b)
+    if c < 0 { std.Ordering.Less } else if c > 0 { std.Ordering.Greater } else { std.Ordering.Equal }
+}
+
+fn test_route_score(times: [i32], total: u64, eta: f64, key: f64) -> Score {
+    Score.Route {
+        times: times.to_vec(),
+        total,
+        eta_ms: eta,
+        kmh: 0.0,
+        exit_ms: .None,
+        faster: [],
+        key,
+        presses: 0,
+    }
+}
+
+test "reaching_more_goals_wins_then_the_sooner_estimate_then_the_key" {
+    let near_miss = test_route_score([1000i32], 2, 2100.0, 0.0)
+    let far_miss = test_route_score([1000i32], 2, 2600.0, 0.0)
+    let reached_slow = test_route_score([1000i32, 4000], 2, 4000.0, 4000.0)
+    let reached_fast = test_route_score([1200i32, 3000], 2, 3000.0, 3000.0)
+    assert near_miss.quality_cmp(far_miss) > 0
+    assert reached_slow.quality_cmp(near_miss) > 0
+    assert reached_fast.quality_cmp(reached_slow) > 0
+    let lost = test_route_score([1000i32], 2, std.f64.INFINITY, std.f64.INFINITY)
+    assert far_miss.quality_cmp(lost) > 0
+}
+
+test "a_tie_goes_to_the_line_with_fewer_presses_but_never_beats_time" {
+    let a = test_route_score([1000i32, 3000], 2, 3000.0, 3000.0)
+    a.set_presses(2)
+    let b = test_route_score([1000i32, 3000], 2, 3000.0, 3000.0)
+    b.set_presses(5)
+    assert a.quality_cmp(b) > 0
+    let c = test_route_score([1000i32, 2990], 2, 2990.0, 2990.0)
+    c.set_presses(9)
+    let d = test_route_score([1000i32, 3000], 2, 3000.0, 3000.0)
+    d.set_presses(0)
+    assert c.quality_cmp(d) > 0
+}
+
+test "a_faster_goal_anywhere_in_the_route_comes_before_the_arrival" {
+    let quick_but_slow = Score.Route {
+        times: [1000i32, 3000],
+        total: 2,
+        eta_ms: 3000.0,
+        kmh: 0.0,
+        exit_ms: .None,
+        faster: [180.0],
+        key: 2900.0,
+        presses: 0,
+    }
+    let late_but_fast = Score.Route {
+        times: [1000i32, 3000],
+        total: 2,
+        eta_ms: 3000.0,
+        kmh: 0.0,
+        exit_ms: .None,
+        faster: [200.0],
+        key: 3400.0,
+        presses: 0,
+    }
+    assert late_but_fast.quality_cmp(quick_but_slow) > 0
+    let faster_arrival = Score.Route {
+        times: [1000i32, 3000],
+        total: 2,
+        eta_ms: 3000.0,
+        kmh: 0.0,
+        exit_ms: .None,
+        faster: [200.0],
+        key: 3300.0,
+        presses: 0,
+    }
+    assert faster_arrival.quality_cmp(late_but_fast) > 0
+}

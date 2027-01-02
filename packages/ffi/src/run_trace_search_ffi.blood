@@ -1,0 +1,1222 @@
+namespace ffi
+
+shareable extern service Callback {
+    @indirect fn progress(fp: u64, ctx: u64, buf_h: u64) -> bool
+    @indirect fn cell(fp: u64, ctx: u64, idx: u64, buf_h: u64) -> bool
+}
+
+fn write_run_bin(mut b: std.bytes.Bytes, r: run.Run) {
+    write_i32(mut b, r.t0)
+    match r.seed {
+        .Some(s) => { write_u8(mut b, 1u8); write_u32(mut b, s) },
+        .None => write_u8(mut b, 0u8),
+    }
+    write_u32(mut b, r.controls.len().to_u32())
+    for c in r.controls {
+        write_f32(mut b, c.gas)
+        write_f32(mut b, c.brake)
+        write_f32(mut b, c.steer)
+    }
+    write_u32(mut b, r.actions.len().to_u32())
+    for a in r.actions {
+        write_u32(mut b, a)
+    }
+}
+
+fn read_run_bin(mut r: BinReader, data: [u8]) -> run.Run fails { BinErr } {
+    let t0 = r.i32(data)?
+    let has_seed = r.u8(data)? != 0
+    let seed: Option<u32> = if has_seed { .Some(r.u32(data)?) } else { .None }
+    let n_ctrl = r.u32(data)?.to_u64()
+    let controls = Vec.with_capacity<engine.session.Controls>(n_ctrl)
+    for _ in 0..n_ctrl {
+        let gas = r.f32(data)?
+        let brake = r.f32(data)?
+        let steer = r.f32(data)?
+        controls.push(engine.session.Controls { gas, brake, steer })
+    }
+    let n_act = r.u32(data)?.to_u64()
+    let actions = Vec.with_capacity<u32>(n_act)
+    for _ in 0..n_act {
+        actions.push(r.u32(data)?)
+    }
+    run.Run { t0, seed, controls, actions }
+}
+
+@export("gb_run_parse_bin")
+pub fn gb_run_parse_bin(text: [u8], mut err_out: u64) -> u64 {
+    err_out = 0u64
+    match try run.Run.parse(bytes_to_str(text)) {
+        .Ok(r) => {
+            let b = std.bytes.Bytes.new()
+            write_run_bin(mut b, r)
+            box_bytes(std.bytes.Bytes.into_vec(move b))
+        },
+        .Err(e) => {
+            err_out = box_str(e.message)
+            0u64
+        },
+    }
+}
+
+@export("gb_run_format_str")
+pub fn gb_run_format_str(run_bin: [u8], mut err_out: u64) -> u64 {
+    err_out = 0u64
+    let reader = BinReader {}
+    let parsed = match try read_run_bin(mut reader, run_bin) {
+        .Ok(r) => r,
+        .Err(e) => {
+            err_out = box_str(e.msg)
+            return 0u64
+        },
+    }
+    box_str(parsed.to_text())
+}
+
+@export("gb_record_read")
+pub fn gb_record_read(path: [u8], mut err_out: u64) -> u64 {
+    err_out = 0u64
+    provide { std.sys.SystemFs } {
+        match try run.Record.read(bytes_to_str(path)) {
+            .Ok(rec) => box_shared(move rec),
+            .Err(e) => {
+                err_out = box_str(e.message)
+                0u64
+            },
+        }
+    }
+}
+
+@export("gb_record_from_replay")
+pub fn gb_record_from_replay(replay_h: u64, mut err_out: u64) -> u64 {
+    err_out = 0u64
+    let res = std.hot.try_with_box<gbx.replay.Replay, Result<run.Record, str>>(replay_h, |rep| {
+        match try run.Record.from_replay(rep) {
+            .Ok(rec) => .Ok(rec),
+            .Err(e) => .Err(e.message),
+        }
+    })
+    match res {
+        .Some(.Ok(rec)) => box_shared(move rec),
+        .Some(.Err(msg)) => {
+            err_out = box_str(msg)
+            0u64
+        },
+        .None => {
+            err_out = box_str("invalid replay handle")
+            0u64
+        },
+    }
+}
+
+@export("gb_record_drop")
+pub fn gb_record_drop(rec_h: u64) {
+    if rec_h != 0 {
+        let _ = std.hot.try_box_drop<run.Record>(rec_h)
+    }
+}
+
+@export("gb_record_info_bin")
+pub fn gb_record_info_bin(rec_h: u64, mut err_out: u64) -> u64 {
+    err_out = 0u64
+    let res = std.hot.try_with_box<run.Record, Vec<u8>>(rec_h, |rec| {
+        let b = std.bytes.Bytes.new()
+        write_run_bin(mut b, rec.run)
+        write_i32(mut b, rec.time_ms)
+        write_u32(mut b, rec.checkpoints_ms.len().to_u32())
+        for cp in rec.checkpoints_ms { write_i32(mut b, cp) }
+        write_opt_str(mut b, rec.player)
+        write_opt_str(mut b, rec.build)
+        std.bytes.Bytes.into_vec(move b)
+    })
+    match move res {
+        .Some(v) => box_bytes(move v),
+        .None => {
+            err_out = box_str("invalid record handle")
+            0u64
+        },
+    }
+}
+
+@export("gb_record_open")
+pub fn gb_record_open(rec_h: u64, map_h: u64, packset_h: u64, mut err_out: u64) -> u64 {
+    err_out = 0u64
+    let .Some(rec) = std.hot.try_box_take<run.Record>(rec_h) else {
+        err_out = box_str("invalid record handle")
+        return 0u64
+    }
+    let .Some(map) = std.hot.try_box_take<gbx.map.Map>(map_h) else {
+        let _ = std.hot.try_box_put<run.Record>(rec_h, move rec)
+        err_out = box_str("invalid map handle")
+        return 0u64
+    }
+    let .Some(ps) = std.hot.try_box_take<packs.packs.PackSet>(packset_h) else {
+        let _ = std.hot.try_box_put<run.Record>(rec_h, move rec)
+        let _ = std.hot.try_box_put<gbx.map.Map>(map_h, move map)
+        err_out = box_str("invalid packset handle")
+        return 0u64
+    }
+    let out: u64 = provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        match try rec.open(map, ps) {
+            .Ok(sess) => box_shared(move sess),
+            .Err(e) => {
+                err_out = box_str(e.message)
+                0u64
+            },
+        }
+    }
+    let _ = std.hot.try_box_put<run.Record>(rec_h, move rec)
+    let _ = std.hot.try_box_put<gbx.map.Map>(map_h, move map)
+    let _ = std.hot.try_box_put<packs.packs.PackSet>(packset_h, move ps)
+    out
+}
+
+@export("gb_record_applied_bin")
+pub fn gb_record_applied_bin(rec_h: u64, map_h: u64, packset_h: u64, mut err_out: u64) -> u64 {
+    err_out = 0u64
+    let .Some(rec) = std.hot.try_box_take<run.Record>(rec_h) else {
+        err_out = box_str("invalid record handle")
+        return 0u64
+    }
+    let .Some(map) = std.hot.try_box_take<gbx.map.Map>(map_h) else {
+        let _ = std.hot.try_box_put<run.Record>(rec_h, move rec)
+        err_out = box_str("invalid map handle")
+        return 0u64
+    }
+    let .Some(ps) = std.hot.try_box_take<packs.packs.PackSet>(packset_h) else {
+        let _ = std.hot.try_box_put<run.Record>(rec_h, move rec)
+        let _ = std.hot.try_box_put<gbx.map.Map>(map_h, move map)
+        err_out = box_str("invalid packset handle")
+        return 0u64
+    }
+    let out: u64 = provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        match try rec.applied(map, ps) {
+            .Ok(r) => {
+                let b = std.bytes.Bytes.new()
+                write_run_bin(mut b, r)
+                box_bytes(std.bytes.Bytes.into_vec(move b))
+            },
+            .Err(e) => {
+                err_out = box_str(e.message)
+                0u64
+            },
+        }
+    }
+    let _ = std.hot.try_box_put<run.Record>(rec_h, move rec)
+    let _ = std.hot.try_box_put<gbx.map.Map>(map_h, move map)
+    let _ = std.hot.try_box_put<packs.packs.PackSet>(packset_h, move ps)
+    out
+}
+
+@export("gb_record_step")
+pub fn gb_record_step(rec_h: u64, sess_h: u64, tick: u64) -> bool {
+    let .Some(rec) = std.hot.try_box_take<run.Record>(rec_h) else {
+        return false
+    }
+    let ok = std.hot.try_with_box_mut<engine.session.Session, bool>(sess_h, |mut s| {
+        rec.step(mut s, tick)
+    })
+    let _ = std.hot.try_box_put<run.Record>(rec_h, move rec)
+    ok ?? false
+}
+
+fn write_tick_state_bin(mut b: std.bytes.Bytes, st: trace.TickState) {
+    write_i32(mut b, st.race_ms)
+    for k in 0..9u64 { write_f32(mut b, st.body.rotation[k].get()) }
+    for k in 0..3u64 { write_f32(mut b, st.body.position[k].get()) }
+    for k in 0..4u64 { write_f32(mut b, st.body.quaternion[k].get()) }
+    for k in 0..3u64 { write_f32(mut b, st.body.linear_velocity[k].get()) }
+    for k in 0..3u64 { write_f32(mut b, st.body.angular_velocity[k].get()) }
+    write_u32(mut b, st.vehicle.contact_flags)
+    for k in 0..3u64 { write_f32(mut b, st.vehicle.contact_normal[k].get()) }
+    write_f32(mut b, st.vehicle.rpm.get())
+    write_u8(mut b, st.vehicle.gear.to_u8())
+    for wi in 0..4u64 {
+        let w = st.vehicle.wheels[wi]
+        write_u8(mut b, w.contact.to_u8())
+        write_u8(mut b, w.material)
+        write_f32(mut b, w.spin.get())
+        write_f32(mut b, w.spin_rate.get())
+        write_f32(mut b, w.steer.get())
+        write_f32(mut b, w.suspension.get())
+        for k in 0..3u64 { write_f32(mut b, w.position[k].get()) }
+    }
+    match st.race {
+        .Some(r) => {
+            write_u8(mut b, 1u8)
+            write_u32(mut b, r.checkpoints.len().to_u32())
+            for cp in r.checkpoints { write_u32(mut b, cp) }
+            write_u32(mut b, r.laps)
+            match r.finish {
+                .Some(f) => { write_u8(mut b, 1u8); write_u32(mut b, f) },
+                .None => write_u8(mut b, 0u8),
+            }
+            write_u32(mut b, r.waypoints.len().to_u32())
+            for wp in r.waypoints { write_u32(mut b, wp) }
+        },
+        .None => write_u8(mut b, 0u8),
+    }
+}
+
+@export("gb_trace_read_bin")
+pub fn gb_trace_read_bin(path: [u8], mut err_out: u64) -> u64 {
+    err_out = 0u64
+    provide { std.sys.SystemFs } {
+        match try trace.Trace.read(bytes_to_str(path)) {
+            .Ok(tr) => {
+                let b = std.bytes.Bytes.new()
+                write_str(mut b, tr.case.id)
+                write_str(mut b, tr.case.map.file)
+                write_str(mut b, tr.case.map.path)
+                write_u64(mut b, tr.case.map.hash)
+                write_u64(mut b, tr.case.map.len)
+                match tr.case.map.tmx {
+                    .Some(id) => { write_u8(mut b, 1u8); write_u32(mut b, id) },
+                    .None => write_u8(mut b, 0u8),
+                }
+                write_str(mut b, tr.case.source)
+                write_i32(mut b, tr.case.t0)
+                match tr.case.seed {
+                    .Some(s) => { write_u8(mut b, 1u8); write_u32(mut b, s) },
+                    .None => write_u8(mut b, 0u8),
+                }
+                write_i32(mut b, tr.case.start_ms)
+                write_u32(mut b, tr.case.steps.len().to_u32())
+                for c in tr.case.steps {
+                    write_f32(mut b, c.gas)
+                    write_f32(mut b, c.brake)
+                    write_f32(mut b, c.steer)
+                }
+                write_str(mut b, tr.engine)
+                write_u32(mut b, tr.states.len().to_u32())
+                for st in tr.states {
+                    write_tick_state_bin(mut b, st)
+                }
+                box_bytes(std.bytes.Bytes.into_vec(move b))
+            },
+            .Err(e) => {
+                err_out = box_str(e.message)
+                0u64
+            },
+        }
+    }
+}
+
+@export("gb_trace_session_state_bin")
+pub fn gb_trace_session_state_bin(sess_h: u64) -> u64 {
+    let res = std.hot.try_with_box<engine.session.Session, Vec<u8>>(sess_h, |s| {
+        let st = trace.session_state(s)
+        let b = std.bytes.Bytes.new()
+        write_tick_state_bin(mut b, st)
+        std.bytes.Bytes.into_vec(move b)
+    })
+    match move res {
+        .Some(v) => box_bytes(move v),
+        .None => 0u64,
+    }
+}
+
+@export("gb_search_gates_bin")
+pub fn gb_search_gates_bin(sess_h: u64, mut err_out: u64) -> u64 {
+    err_out = 0u64
+    let res = std.hot.try_with_box<engine.session.Session, Result<Vec<u8>, str>>(sess_h, |s| {
+        match try search.gate.gates(s) {
+            .Ok(gs) => {
+                let b = std.bytes.Bytes.new()
+                write_u32(mut b, gs.len().to_u32())
+                for g in gs {
+                    write_u32(mut b, g.waypoint)
+                    write_u32(mut b, g.kind)
+                    write_u32(mut b, g.boxes.len().to_u32())
+                    for bx in g.boxes {
+                        write_f32(mut b, bx.min[0]); write_f32(mut b, bx.min[1]); write_f32(mut b, bx.min[2])
+                        write_f32(mut b, bx.max[0]); write_f32(mut b, bx.max[1]); write_f32(mut b, bx.max[2])
+                    }
+                }
+                .Ok(std.bytes.Bytes.into_vec(move b))
+            },
+            .Err(e) => .Err(e.message),
+        }
+    })
+    match res {
+        .Some(.Ok(v)) => box_bytes(move v),
+        .Some(.Err(msg)) => {
+            err_out = box_str(msg)
+            0u64
+        },
+        .None => {
+            err_out = box_str("invalid session handle")
+            0u64
+        },
+    }
+}
+
+@export("gb_search_pose_place")
+pub fn gb_search_pose_place(
+    sess_h: u64,
+    arg: GbPosePlace,
+    reset_contacts: bool,
+    mut err_out: u64,
+) -> bool {
+    err_out = 0u64
+    let pl = search.pose.Placement {
+        pose: search.pose.Pose { position: arg.pos, rotation: arg.rot, velocity: arg.vel },
+        angular_velocity: arg.ang_vel,
+        reset_contacts,
+    }
+    let res = std.hot.try_with_box_mut<engine.session.Session, Result<(), str>>(sess_h, |mut s| {
+        match try search.pose.place(mut s, pl) {
+            .Ok(_) => .Ok(()),
+            .Err(e) => .Err(e.message),
+        }
+    })
+    match res {
+        .Some(.Ok(_)) => true,
+        .Some(.Err(msg)) => {
+            err_out = box_str(msg)
+            false
+        },
+        .None => {
+            err_out = box_str("invalid session handle")
+            false
+        },
+    }
+}
+
+@export("gb_search_trick_observe")
+pub fn gb_search_trick_observe(
+    sess_h: u64,
+    body_in: GbBody22,
+    mut out: GbObservation,
+) -> bool {
+    let b = search.Body { values: body_in.values }
+    let res = std.hot.try_with_box<engine.session.Session, GbObservation>(sess_h, |s| {
+        let o = search.tricks.Observation.read(s, b)
+        GbObservation {
+            speed: o.speed.to_f32(),
+            slip: o.slip.to_f32(),
+            pitch: o.pitch,
+            wheels: [
+                if o.wheels[0] { 1u8 } else { 0u8 },
+                if o.wheels[1] { 1u8 } else { 0u8 },
+                if o.wheels[2] { 1u8 } else { 0u8 },
+                if o.wheels[3] { 1u8 } else { 0u8 },
+            ],
+            body_contact: if o.body_contact { 1u8 } else { 0u8 },
+            wall_contact: if o.wall_contact { 1u8 } else { 0u8 },
+            pad0: [0u8; 2],
+        }
+    })
+    match res {
+        .Some(obs) => {
+            out = obs
+            true
+        },
+        .None => false,
+    }
+}
+
+@export("gb_search_default_threads")
+pub fn gb_search_default_threads() -> u64 {
+    provide { std.tasks.PoolTasks } {
+        search.optimize.default_threads()
+    }
+}
+
+// --- Binary codecs for search Aim / Goal / Route / Target / Score / Line / Progress / Sweep ---
+
+fn read_pose_bin(mut r: BinReader, data: [u8]) -> search.pose.Pose fails { BinErr } {
+    let pos: [f32; 3] = [r.f32(data)?, r.f32(data)?, r.f32(data)?]
+    let rot: [f32; 4] = [r.f32(data)?, r.f32(data)?, r.f32(data)?, r.f32(data)?]
+    let vel: [f32; 3] = [r.f32(data)?, r.f32(data)?, r.f32(data)?]
+    search.pose.Pose { position: pos, rotation: rot, velocity: vel }
+}
+
+fn write_pose_bin(mut b: std.bytes.Bytes, p: search.pose.Pose) {
+    for k in 0..3u64 { write_f32(mut b, p.position[k]) }
+    for k in 0..4u64 { write_f32(mut b, p.rotation[k]) }
+    for k in 0..3u64 { write_f32(mut b, p.velocity[k]) }
+}
+
+fn read_placement_bin(mut r: BinReader, data: [u8]) -> search.pose.Placement fails { BinErr } {
+    let pose = read_pose_bin(mut r, data)?
+    let av: [f32; 3] = [r.f32(data)?, r.f32(data)?, r.f32(data)?]
+    let reset = r.u8(data)? != 0
+    search.pose.Placement { pose, angular_velocity: av, reset_contacts: reset }
+}
+
+fn write_placement_bin(mut b: std.bytes.Bytes, pl: search.pose.Placement) {
+    write_pose_bin(mut b, pl.pose)
+    for k in 0..3u64 { write_f32(mut b, pl.angular_velocity[k]) }
+    write_u8(mut b, if pl.reset_contacts { 1u8 } else { 0u8 })
+}
+
+fn read_trick_kind(v: u8) -> search.tricks.TrickKind {
+    match v {
+        0 => search.tricks.TrickKind.Nosebug,
+        1 => search.tricks.TrickKind.Bugslide,
+        2 => search.tricks.TrickKind.Uberbug,
+        _ => search.tricks.TrickKind.Any,
+    }
+}
+
+fn read_quantity_bin(mut r: BinReader, data: [u8]) -> search.aim.Quantity fails { BinErr } {
+    let tag = r.u8(data)?
+    match tag {
+        0 => search.aim.Quantity.Speed,
+        1 => search.aim.Quantity.Height,
+        2 => search.aim.Quantity.Distance([r.f32(data)?, r.f32(data)?, r.f32(data)?]),
+        3 => {
+            let yaw: Option<f32> = if r.u8(data)? != 0 { .Some(r.f32(data)?) } else { .None }
+            let pitch: Option<f32> = if r.u8(data)? != 0 { .Some(r.f32(data)?) } else { .None }
+            let roll: Option<f32> = if r.u8(data)? != 0 { .Some(r.f32(data)?) } else { .None }
+            search.aim.Quantity.Angle(yaw, pitch, roll)
+        },
+        4 => search.aim.Quantity.Yaw,
+        5 => search.aim.Quantity.Pitch,
+        6 => search.aim.Quantity.Roll,
+        _ => search.aim.Quantity.Trick(read_trick_kind(r.u8(data)?)),
+    }
+}
+
+fn read_measure_bin(mut r: BinReader, data: [u8]) -> search.aim.Measure fails { BinErr } {
+    let quantity = read_quantity_bin(mut r, data)?
+    let higher = r.u8(data)? != 0
+    search.aim.Measure { quantity, higher }
+}
+
+fn read_condition_bin(mut r: BinReader, data: [u8]) -> search.aim.Condition fails { BinErr } {
+    let tag = r.u8(data)?
+    match tag {
+        0 => search.aim.Condition.Above(read_quantity_bin(mut r, data)?, r.f32(data)?),
+        1 => search.aim.Condition.Below(read_quantity_bin(mut r, data)?, r.f32(data)?),
+        2 => {
+            let w = match r.u8(data)? {
+                0 => search.aim.Wheels.Front,
+                1 => search.aim.Wheels.Rear,
+                2 => search.aim.Wheels.All,
+                _ => search.aim.Wheels.Any,
+            }
+            let grounded = r.u8(data)? != 0
+            search.aim.Condition.Wheels(w, grounded)
+        },
+        _ => search.aim.Condition.Inside(
+            [r.f32(data)?, r.f32(data)?, r.f32(data)?],
+            [r.f32(data)?, r.f32(data)?, r.f32(data)?],
+        ),
+    }
+}
+
+fn read_aim_bin(mut r: BinReader, data: [u8]) -> search.aim.Aim fails { BinErr } {
+    let judged = if r.u8(data)? == 0 { search.aim.Judged.End } else { search.aim.Judged.Best }
+    let measure = read_measure_bin(mut r, data)?
+    let has_then = r.u8(data)? != 0
+    let then: Option<search.aim.Measure> = if has_then { .Some(read_measure_bin(mut r, data)?) } else { .None }
+    let n_conds = r.u32(data)?.to_u64()
+    let conditions = Vec.with_capacity<search.aim.Condition>(n_conds)
+    for _ in 0..n_conds {
+        conditions.push(read_condition_bin(mut r, data)?)
+    }
+    search.aim.Aim { judged, measure, conditions, then }
+}
+
+fn read_trigger_box_bin(mut r: BinReader, data: [u8]) -> search.goal.TriggerBox fails { BinErr } {
+    let center: [f32; 3] = [r.f32(data)?, r.f32(data)?, r.f32(data)?]
+    let half: [f32; 3] = [r.f32(data)?, r.f32(data)?, r.f32(data)?]
+    let rotation: [f32; 4] = [r.f32(data)?, r.f32(data)?, r.f32(data)?, r.f32(data)?]
+    search.goal.TriggerBox { center, half, rotation }
+}
+
+fn read_goal_bin(mut r: BinReader, data: [u8]) -> search.goal.Goal fails { BinErr } {
+    let tag = r.u8(data)?
+    match tag {
+        0 => {
+            let point: [f32; 3] = [r.f32(data)?, r.f32(data)?, r.f32(data)?]
+            let radius = r.f32(data)?
+            search.goal.Goal.Point(point, radius)
+        },
+        1 => {
+            let pose = read_pose_bin(mut r, data)?
+            let pt: [f32; 3] = [r.f32(data)?, r.f32(data)?, r.f32(data)?]
+            let at = r.f32(data)?
+            let has_vt = r.u8(data)? != 0
+            let vt: Option<[f32; 3]> = if has_vt { .Some([r.f32(data)?, r.f32(data)?, r.f32(data)?]) } else { .None }
+            let pw: [f32; 3] = [r.f32(data)?, r.f32(data)?, r.f32(data)?]
+            let aw = r.f32(data)?
+            let vw: [f32; 3] = [r.f32(data)?, r.f32(data)?, r.f32(data)?]
+            search.goal.Goal.Pose(search.pose.PoseGoal {
+                pose,
+                position_tolerance: pt,
+                angle_tolerance: at,
+                velocity_tolerance: vt,
+                position_weights: pw,
+                angle_weight: aw,
+                velocity_weights: vw,
+            })
+        },
+        2 => search.goal.Goal.Box(read_trigger_box_bin(mut r, data)?),
+        _ => {
+            let ordinal = r.u64(data)?
+            let wp = r.u32(data)?
+            let kind = r.u32(data)?
+            let n_boxes = r.u32(data)?.to_u64()
+            let boxes = Vec.with_capacity<search.gate.Bounds>(n_boxes)
+            for _ in 0..n_boxes {
+                let mn: [f32; 3] = [r.f32(data)?, r.f32(data)?, r.f32(data)?]
+                let mx: [f32; 3] = [r.f32(data)?, r.f32(data)?, r.f32(data)?]
+                boxes.push(search.gate.Bounds { min: mn, max: mx })
+            }
+            let n_also = r.u32(data)?.to_u64()
+            let also = Vec.with_capacity<u32>(n_also)
+            for _ in 0..n_also { also.push(r.u32(data)?) }
+            search.goal.Goal.Gate(ordinal, search.gate.Gate { waypoint: wp, kind, boxes }, also)
+        },
+    }
+}
+
+fn read_conditions_bin(mut r: BinReader, data: [u8]) -> search.goal.Conditions fails { BinErr } {
+    let min_speed: Option<f32> = if r.u8(data)? != 0 { .Some(r.f32(data)?) } else { .None }
+    let pitch: Option<[f32; 2]> = if r.u8(data)? != 0 { .Some([r.f32(data)?, r.f32(data)?]) } else { .None }
+    let slide: Option<[f32; 2]> = if r.u8(data)? != 0 { .Some([r.f32(data)?, r.f32(data)?]) } else { .None }
+    let min_crossings: Option<u32> = if r.u8(data)? != 0 { .Some(r.u32(data)?) } else { .None }
+    search.goal.Conditions { min_speed, pitch, slide, min_crossings }
+}
+
+fn read_judge_bin(mut r: BinReader, data: [u8]) -> search.target.Judge fails { BinErr } {
+    match r.u8(data)? {
+        0 => search.target.Judge.Time,
+        1 => search.target.Judge.Speed,
+        _ => search.target.Judge.Both(r.f64(data)?),
+    }
+}
+
+fn read_target_bin(
+    mut r: BinReader,
+    data: [u8],
+    fields_h: u64,
+) -> search.target.Target fails { BinErr } {
+    let tag = r.u8(data)?
+    if tag == 0 {
+        let n_goals = r.u32(data)?.to_u64()
+        let goals = Vec.with_capacity<search.goal.Goal>(n_goals)
+        for _ in 0..n_goals { goals.push(read_goal_bin(mut r, data)?) }
+        let n_conds = r.u32(data)?.to_u64()
+        let conditions = Vec.with_capacity<search.goal.Conditions>(n_conds)
+        for _ in 0..n_conds { conditions.push(read_conditions_bin(mut r, data)?) }
+        let n_judges = r.u32(data)?.to_u64()
+        let judges = Vec.with_capacity<search.target.Judge>(n_judges)
+        for _ in 0..n_judges { judges.push(read_judge_bin(mut r, data)?) }
+        let has_exit = r.u8(data)? != 0
+        let exit: Option<search.goal.Goal> = if has_exit { .Some(read_goal_bin(mut r, data)?) } else { .None }
+        let has_fields = r.u8(data)? != 0
+        let fields: Option<search.track.TrackFields> = if has_fields && fields_h != 0 {
+            std.hot.try_with_box<search.track.TrackFields, search.track.TrackFields>(fields_h, |tf| tf.clone())
+        } else {
+            .None
+        }
+        search.target.Target.Route(search.target.Route { goals, conditions, judges, exit, fields })
+    } else {
+        let aim = read_aim_bin(mut r, data)?
+        let at_ms = r.i32(data)?
+        search.target.Target.Moment { aim, at_ms }
+    }
+}
+
+fn write_score_bin(mut b: std.bytes.Bytes, sc: search.target.Score) {
+    match sc {
+        .Route { times, total, eta_ms, kmh, exit_ms, faster, key, presses } => {
+            write_u8(mut b, 0u8)
+            write_u32(mut b, times.len().to_u32())
+            for t in times { write_i32(mut b, t) }
+            write_u64(mut b, total)
+            write_f64(mut b, eta_ms)
+            write_f64(mut b, kmh)
+            match exit_ms {
+                .Some(t) => { write_u8(mut b, 1u8); write_f64(mut b, t) },
+                .None => write_u8(mut b, 0u8),
+            }
+            write_u32(mut b, faster.len().to_u32())
+            for f in faster { write_f64(mut b, f) }
+            write_f64(mut b, key)
+            write_u32(mut b, presses)
+        },
+        .Moment { held, value, tie, presses } => {
+            write_u8(mut b, 1u8)
+            write_u8(mut b, if held { 1u8 } else { 0u8 })
+            write_f64(mut b, value)
+            write_f64(mut b, tie)
+            write_u32(mut b, presses)
+        },
+    }
+}
+
+fn write_events_bin(mut b: std.bytes.Bytes, e: search.tricks.Events) {
+    write_u32(mut b, e.nosebug_ticks)
+    write_u32(mut b, e.bugslide_ticks)
+    write_u32(mut b, e.uberbug_ticks)
+}
+
+fn move_to_u8(m: search.optimize.Move) -> u8 {
+    match m {
+        .Polish => 0u8,
+        .Redrive => 1u8,
+        .Rebuild => 2u8,
+        .Fresh => 3u8,
+        .Clean => 4u8,
+        .Car => 5u8,
+    }
+}
+
+fn write_line_bin(mut b: std.bytes.Bytes, ln: search.optimize.Line) {
+    write_u64(mut b, ln.scored_until)
+    write_run_bin(mut b, ln.inputs)
+    write_score_bin(mut b, ln.score)
+    write_u32(mut b, ln.trail.len().to_u32())
+    for pt in ln.trail {
+        write_f32(mut b, pt[0]); write_f32(mut b, pt[1]); write_f32(mut b, pt[2])
+    }
+    match ln.made_by {
+        .Some(m) => { write_u8(mut b, 1u8); write_u8(mut b, move_to_u8(m)) },
+        .None => write_u8(mut b, 0u8),
+    }
+    write_u64(mut b, ln.id)
+    match ln.placement {
+        .Some(pl) => { write_u8(mut b, 1u8); write_placement_bin(mut b, pl) },
+        .None => write_u8(mut b, 0u8),
+    }
+    write_events_bin(mut b, ln.events)
+    for k in 0..22u64 { write_f32(mut b, ln.end.values[k]) }
+}
+
+fn write_progress_bin(mut b: std.bytes.Bytes, p: search.optimize.Progress) {
+    write_score_bin(mut b, p.initial)
+    write_u64(mut b, p.tries)
+    write_u32(mut b, p.lines.len().to_u32())
+    for ln in p.lines { write_line_bin(mut b, ln) }
+    write_u32(mut b, p.latest.len().to_u32())
+    for pair in p.latest {
+        write_u32(mut b, pair.0.len().to_u32())
+        for pt in pair.0 {
+            write_f32(mut b, pt[0]); write_f32(mut b, pt[1]); write_f32(mut b, pt[2])
+        }
+        write_u8(mut b, if pair.1 { 1u8 } else { 0u8 })
+    }
+    for i in 0..6u64 {
+        let (mv, st) = p.moves[i]
+        write_u8(mut b, move_to_u8(mv))
+        write_u32(mut b, st.tries)
+        write_u32(mut b, st.kept)
+        write_u32(mut b, st.best)
+        write_f64(mut b, st.share)
+        write_f64(mut b, st.secs)
+    }
+}
+
+@export("gb_search_track_cells_build")
+pub fn gb_search_track_cells_build(sess_h: u64, cell: f32, clearance: i32) -> u64 {
+    let res = std.hot.try_with_box<engine.session.Session, search.track.Cells>(sess_h, |s| {
+        let tris = s.static_triangles()
+        let raw = Vec.with_capacity<[[f32; 3]; 3]>(tris.len())
+        for t in tris { raw.push(t.v) }
+        search.track.Cells.build(raw.view_of(), cell, clearance)
+    })
+    match move res {
+        .Some(c) => box_shared(move c),
+        .None => 0u64,
+    }
+}
+
+fn decode_raw_tris_bin(data: [u8]) -> Vec<[[f32; 3]; 3]> fails { BinErr } {
+    let r = BinReader {}
+    let n = r.u32(data)?.to_u64()
+    let out = Vec.with_capacity<[[f32; 3]; 3]>(n)
+    for _ in 0..n {
+        let v0: [f32; 3] = [r.f32(data)?, r.f32(data)?, r.f32(data)?]
+        let v1: [f32; 3] = [r.f32(data)?, r.f32(data)?, r.f32(data)?]
+        let v2: [f32; 3] = [r.f32(data)?, r.f32(data)?, r.f32(data)?]
+        out.push([v0, v1, v2])
+    }
+    out
+}
+
+@export("gb_search_track_cells_build_tris")
+pub fn gb_search_track_cells_build_tris(tris_bin: [u8], cell: f32, clearance: i32) -> u64 {
+    let tris = match try decode_raw_tris_bin(tris_bin) {
+        .Ok(v) => v,
+        .Err(_) => return 0u64,
+    }
+    let c = search.track.Cells.build(tris.view_of(), cell, clearance)
+    box_shared(move c)
+}
+
+fn decode_one_goal_bin(data: [u8]) -> search.goal.Goal fails { BinErr } {
+    let r = BinReader {}
+    read_goal_bin(mut r, data)?
+}
+
+@export("gb_search_goal_field_for_goal")
+pub fn gb_search_goal_field_for_goal(
+    cells_h: u64,
+    goal_bin: [u8],
+    prev_h: u64,
+    mut err_out: u64,
+) -> u64 {
+    err_out = 0u64
+    let goal = match try decode_one_goal_bin(goal_bin) {
+        .Ok(g) => g,
+        .Err(e) => {
+            err_out = box_str(e.msg)
+            return 0u64
+        },
+    }
+    let prev: Option<search.track.GoalField> = if prev_h != 0 {
+        std.hot.try_with_box<search.track.GoalField, search.track.GoalField>(prev_h, |gf| gf.clone())
+    } else {
+        .None
+    }
+    let res = std.hot.try_with_box<search.track.Cells, search.track.GoalField>(cells_h, |cells| {
+        search.track.GoalField.for_goal(cells, goal, prev)
+    })
+    match move res {
+        .Some(gf) => box_shared(move gf),
+        .None => {
+            err_out = box_str("invalid cells handle")
+            0u64
+        },
+    }
+}
+
+@export("gb_search_goal_field_drop")
+pub fn gb_search_goal_field_drop(h: u64) {
+    if h != 0 { let _ = std.hot.try_box_drop<search.track.GoalField>(h) }
+}
+
+@export("gb_search_goal_field_distance_within")
+pub fn gb_search_goal_field_distance_within(
+    gf_h: u64,
+    cells_h: u64,
+    px: f32, py: f32, pz: f32,
+    reach: i32,
+    mut found_out: bool,
+) -> f64 {
+    found_out = false
+    let .Some(cells) = std.hot.try_box_take<search.track.Cells>(cells_h) else {
+        return 0.0
+    }
+    let res = std.hot.try_with_box<search.track.GoalField, Option<f64>>(gf_h, |gf| {
+        gf.distance_within(cells, [px, py, pz], reach)
+    })
+    let _ = std.hot.try_box_put<search.track.Cells>(cells_h, move cells)
+    match res {
+        .Some(.Some(d)) => {
+            found_out = true
+            d
+        },
+        _ => 0.0,
+    }
+}
+
+@export("gb_search_track_fields_from_goals")
+pub fn gb_search_track_fields_from_goals(
+    cells_h: u64,
+    goal_handles_bin: [u8],
+    reach: i32,
+) -> u64 {
+    let .Some(cells) = std.hot.try_with_box<search.track.Cells, search.track.Cells>(cells_h, |c| c.clone()) else {
+        return 0u64
+    }
+    let r = BinReader {}
+    let n = match try r.u32(goal_handles_bin) {
+        .Ok(v) => v.to_u64(),
+        .Err(_) => return 0u64,
+    }
+    let goals = Vec.with_capacity<Option<search.track.GoalField>>(n)
+    for _ in 0..n {
+        let gh = match try r.u64(goal_handles_bin) {
+            .Ok(v) => v,
+            .Err(_) => return 0u64,
+        }
+        if gh == 0 {
+            goals.push(.None)
+        } else {
+            let opt = std.hot.try_with_box<search.track.GoalField, search.track.GoalField>(gh, |gf| gf.clone())
+            goals.push(opt)
+        }
+    }
+    let tf = search.track.TrackFields { cells, goals: move goals, reach }
+    box_shared(move tf)
+}
+
+@export("gb_search_track_cells_clone")
+pub fn gb_search_track_cells_clone(h: u64) -> u64 {
+    match std.hot.try_with_box<search.track.Cells, search.track.Cells>(h, |c| c.clone()) {
+        .Some(c) => box_shared(move c),
+        .None => 0u64,
+    }
+}
+
+@export("gb_search_track_cells_drop")
+pub fn gb_search_track_cells_drop(h: u64) {
+    if h != 0 { let _ = std.hot.try_box_drop<search.track.Cells>(h) }
+}
+
+@export("gb_search_track_cells_len")
+pub fn gb_search_track_cells_len(h: u64) -> u64 {
+    std.hot.try_with_box<search.track.Cells, u64>(h, |c| c.len()) ?? 0u64
+}
+
+fn decode_goals_bin(data: [u8]) -> Vec<search.goal.Goal> fails { BinErr } {
+    let r = BinReader {}
+    let n = r.u32(data)?.to_u64()
+    let out = Vec.with_capacity<search.goal.Goal>(n)
+    for _ in 0..n { out.push(read_goal_bin(mut r, data)?) }
+    out
+}
+
+fn decode_points_bin(data: [u8]) -> Vec<[f32; 3]> fails { BinErr } {
+    let r = BinReader {}
+    let n = r.u32(data)?.to_u64()
+    let out = Vec.with_capacity<[f32; 3]>(n)
+    for _ in 0..n { out.push([r.f32(data)?, r.f32(data)?, r.f32(data)?]) }
+    out
+}
+
+fn decode_judge_req_bin(data: [u8], fields_h: u64) -> (run.Run, search.target.Target, search.target.Span, f32) fails { BinErr } {
+    let r = BinReader {}
+    let line = read_run_bin(mut r, data)?
+    let target = read_target_bin(mut r, data, fields_h)?
+    let from = r.u64(data)?
+    let end = r.u64(data)?
+    let until = r.u64(data)?
+    let look = r.f32(data)?
+    (line, target, search.target.Span { from, end, until }, look)
+}
+
+fn decode_optimize_req_bin(
+    data: [u8],
+    fields_h: u64,
+    move base_sess: engine.session.Session,
+) -> search.optimize.Problem<engine.session.Session> fails { BinErr } {
+    let r = BinReader {}
+    let target = read_target_bin(mut r, data, fields_h)?
+    let start = read_run_bin(mut r, data)?
+    let range_start = r.u64(data)?
+    let range_end = r.u64(data)?
+    let until = r.u64(data)?
+    let fixed: [bool; 3] = [r.u8(data)? != 0, r.u8(data)? != 0, r.u8(data)? != 0]
+    let digital_steer = r.u8(data)? != 0
+    let steer_limit: Option<f32> = if r.u8(data)? != 0 { .Some(r.f32(data)?) } else { .None }
+    let n_locked = r.u32(data)?.to_u64()
+    let locked = Vec.with_capacity<search.optimize.TickRange>(n_locked)
+    for _ in 0..n_locked {
+        let s = r.u64(data)?
+        let e = r.u64(data)?
+        locked.push(search.optimize.TickRange { start: s, end: e })
+    }
+    let has_placement = r.u8(data)? != 0
+    let placement: Option<search.pose.Placement> = if has_placement {
+        .Some(read_placement_bin(mut r, data)?)
+    } else {
+        .None
+    }
+    search.optimize.Problem {
+        origin: move base_sess,
+        target,
+        start,
+        range: search.optimize.TickRange { start: range_start, end: range_end },
+        until,
+        constraints: search.optimize.Constraints {
+            fixed,
+            digital_steer,
+            steer_limit,
+            locked,
+        },
+        placement,
+    }
+}
+
+fn decode_sweep_req_bin(data: [u8]) -> (run.Run, u64, search.setups.Sweep) fails { BinErr } {
+    let r = BinReader {}
+    let line = read_run_bin(mut r, data)?
+    let at = r.u64(data)?
+    let base = read_placement_bin(mut r, data)?
+    let n_sp = r.u32(data)?.to_u64()
+    let speeds_kmh = Vec.with_capacity<f32>(n_sp)
+    for _ in 0..n_sp { speeds_kmh.push(r.f32(data)?) }
+    let n_yaw = r.u32(data)?.to_u64()
+    let yaws_deg = Vec.with_capacity<f32>(n_yaw)
+    for _ in 0..n_yaw { yaws_deg.push(r.f32(data)?) }
+    let ticks = r.u64(data)?
+    let tries = r.u64(data)?
+    let aim = read_aim_bin(mut r, data)?
+    (line, at, search.setups.Sweep { base, speeds_kmh, yaws_deg, ticks, tries, aim })
+}
+
+@export("gb_search_track_fields_build")
+pub fn gb_search_track_fields_build(
+    cells_h: u64,
+    goals_bin: [u8],
+    mut err_out: u64,
+) -> u64 {
+    err_out = 0u64
+    let goals = match try decode_goals_bin(goals_bin) {
+        .Ok(gs) => gs,
+        .Err(e) => {
+            err_out = box_str(e.msg)
+            return 0u64
+        },
+    }
+    let res = std.hot.try_with_box<search.track.Cells, search.track.TrackFields>(cells_h, |cells| {
+        let fields = Vec.with_capacity<Option<search.track.GoalField>>(goals.len())
+        for g in goals {
+            fields.push(.Some(search.track.GoalField.for_goal(cells, g, .None)))
+        }
+        search.track.TrackFields { cells: cells.clone(), goals: move fields }
+    })
+    match move res {
+        .Some(tf) => box_shared(move tf),
+        .None => {
+            err_out = box_str("invalid cells handle")
+            0u64
+        },
+    }
+}
+
+@export("gb_search_track_fields_drop")
+pub fn gb_search_track_fields_drop(h: u64) {
+    if h != 0 { let _ = std.hot.try_box_drop<search.track.TrackFields>(h) }
+}
+
+@export("gb_search_driver_along_new")
+pub fn gb_search_driver_along_new(points_bin: [u8], look: f32) -> u64 {
+    let pts = match try decode_points_bin(points_bin) {
+        .Ok(p) => p,
+        .Err(_) => return 0u64,
+    }
+    let d = search.drive.Driver.along(pts.view_of(), look)
+    box_shared(move d)
+}
+
+@export("gb_search_driver_drop")
+pub fn gb_search_driver_drop(h: u64) {
+    if h != 0 { let _ = std.hot.try_box_drop<search.drive.Driver>(h) }
+}
+
+@export("gb_search_driver_controls")
+pub fn gb_search_driver_controls(h: u64, body_in: GbBody22, goal: u64, mut out: GbControls) -> bool {
+    let b = search.Body { values: body_in.values }
+    let res = std.hot.try_with_box_mut<search.drive.Driver, engine.session.Controls>(h, |mut d| {
+        d.controls(b, goal)
+    })
+    match res {
+        .Some(c) => {
+            out = GbControls { gas: c.gas, brake: c.brake, steer: c.steer }
+            true
+        },
+        .None => false,
+    }
+}
+
+@export("gb_search_judge_bin")
+pub fn gb_search_judge_bin(
+    sess_h: u64,
+    fields_h: u64,
+    req_bin: [u8],
+    mut err_out: u64,
+) -> u64 {
+    err_out = 0u64
+    let parsed = match try decode_judge_req_bin(req_bin, fields_h) {
+        .Ok(v) => v,
+        .Err(e) => {
+            err_out = box_str(e.msg)
+            return 0u64
+        },
+    }
+    let res = std.hot.try_with_box_mut<engine.session.Session, Result<Vec<u8>, str>>(sess_h, |mut s| {
+        match try search.target.judge(mut s, parsed.0, parsed.1, parsed.2, parsed.3, .None) {
+            .Ok(j) => {
+                let b = std.bytes.Bytes.new()
+                write_u64(mut b, j.scored_until)
+                write_score_bin(mut b, j.score)
+                write_u32(mut b, j.controls.len().to_u32())
+                for c in j.controls {
+                    write_f32(mut b, c.gas); write_f32(mut b, c.brake); write_f32(mut b, c.steer)
+                }
+                write_u32(mut b, j.trail.len().to_u32())
+                for pt in j.trail {
+                    write_f32(mut b, pt[0]); write_f32(mut b, pt[1]); write_f32(mut b, pt[2])
+                }
+                write_events_bin(mut b, j.events)
+                for k in 0..22u64 { write_f32(mut b, j.end.values[k]) }
+                .Ok(std.bytes.Bytes.into_vec(move b))
+            },
+            .Err(e) => .Err(e.message),
+        }
+    })
+    match res {
+        .Some(.Ok(v)) => box_bytes(move v),
+        .Some(.Err(msg)) => {
+            err_out = box_str(msg)
+            0u64
+        },
+        .None => {
+            err_out = box_str("invalid session handle")
+            0u64
+        },
+    }
+}
+
+layer FfiProgressLayer(fp: u64, ctx: u64): search.optimize.ProgressCallback needs { Callback } {
+    fn on_progress(prog: search.optimize.Progress) -> bool {
+        if fp == 0 {
+            true
+        } else {
+            let b = std.bytes.Bytes.new()
+            write_progress_bin(mut b, prog)
+            let h = box_bytes(std.bytes.Bytes.into_vec(move b))
+            Callback.progress(fp, ctx, h)
+        }
+    }
+}
+
+@export("gb_search_optimize_bin")
+pub fn gb_search_optimize_bin(
+    origin_sess_h: u64,
+    origin_save_h: u64,
+    fields_h: u64,
+    req_bin: [u8],
+    threads: u64,
+    seed: u64,
+    has_limit: bool,
+    limit: u64,
+    cb_fp: u64,
+    cb_ctx: u64,
+    mut err_out: u64,
+) -> u64 {
+    err_out = 0u64
+    let .Some(base_sess) = std.hot.try_with_box<engine.session.Session, engine.session.Session>(origin_sess_h, |s| s.clone()) else {
+        err_out = box_str("invalid origin session handle")
+        return 0u64
+    }
+    if origin_save_h != 0 {
+        let .Some(saved) = std.hot.try_with_box<engine.session.Savestate, engine.session.Savestate>(origin_save_h, |st| st.clone()) else {
+            err_out = box_str("invalid origin savestate handle")
+            return 0u64
+        }
+        base_sess.restore(saved)
+    }
+    let problem = match try decode_optimize_req_bin(req_bin, fields_h, move base_sess) {
+        .Ok(p) => p,
+        .Err(e) => {
+            err_out = box_str(e.msg)
+            return 0u64
+        },
+    }
+    let lim_opt: Option<u64> = if has_limit { .Some(limit) } else { .None }
+    provide { std.Unsafe, Callback, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        provide { FfiProgressLayer(cb_fp, cb_ctx) } {
+            let res = try search.optimize.optimize_with_limit(problem, threads, seed, lim_opt)
+            match res {
+                .Ok(lines) => {
+                    let b = std.bytes.Bytes.new()
+                    write_u32(mut b, lines.len().to_u32())
+                    for ln in lines { write_line_bin(mut b, ln) }
+                    box_bytes(std.bytes.Bytes.into_vec(move b))
+                },
+                .Err(e) => {
+                    err_out = box_str(e.message)
+                    0u64
+                },
+            }
+        }
+    }
+}
+
+layer FfiCellLayer(fp: u64, ctx: u64): search.setups.CellCallback needs { Callback } {
+    fn on_cell(idx: u64, cell: search.setups.Cell) -> bool {
+        if fp == 0 {
+            true
+        } else {
+            let b = std.bytes.Bytes.new()
+            write_f32(mut b, cell.speed_kmh)
+            write_f32(mut b, cell.yaw_deg)
+            write_placement_bin(mut b, cell.placement)
+            write_score_bin(mut b, cell.score)
+            write_u32(mut b, cell.controls.len().to_u32())
+            for c in cell.controls {
+                write_f32(mut b, c.gas); write_f32(mut b, c.brake); write_f32(mut b, c.steer)
+            }
+            write_events_bin(mut b, cell.events)
+            for k in 0..22u64 { write_f32(mut b, cell.end.values[k]) }
+            let h = box_bytes(std.bytes.Bytes.into_vec(move b))
+            Callback.cell(fp, ctx, idx, h)
+        }
+    }
+}
+
+@export("gb_search_sweep_bin")
+pub fn gb_search_sweep_bin(
+    origin_sess_h: u64,
+    origin_save_h: u64,
+    req_bin: [u8],
+    threads: u64,
+    cb_fp: u64,
+    cb_ctx: u64,
+    mut err_out: u64,
+) -> u64 {
+    err_out = 0u64
+    let .Some(base_sess) = std.hot.try_with_box<engine.session.Session, engine.session.Session>(origin_sess_h, |s| s.clone()) else {
+        err_out = box_str("invalid origin session handle")
+        return 0u64
+    }
+    if origin_save_h != 0 {
+        let .Some(saved) = std.hot.try_with_box<engine.session.Savestate, engine.session.Savestate>(origin_save_h, |st| st.clone()) else {
+            err_out = box_str("invalid origin savestate handle")
+            return 0u64
+        }
+        base_sess.restore(saved)
+    }
+    let parsed = match try decode_sweep_req_bin(req_bin) {
+        .Ok(v) => v,
+        .Err(e) => {
+            err_out = box_str(e.msg)
+            return 0u64
+        },
+    }
+    let stop = std.sync.Atomic.new(false)
+    let res = provide { std.Unsafe, Callback, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        provide { FfiCellLayer(cb_fp, cb_ctx) } {
+            try search.setups.sweep(base_sess, parsed.0, parsed.1, parsed.2, threads, stop)
+        }
+    }
+    let _ = std.sync.Atomic.into_inner(move stop)
+    match res {
+        .Ok(cells) => {
+            let b = std.bytes.Bytes.new()
+            write_u32(mut b, cells.len().to_u32())
+            for opt in cells {
+                match opt {
+                    .Some(cell) => {
+                        write_u8(mut b, 1u8)
+                        write_f32(mut b, cell.speed_kmh)
+                        write_f32(mut b, cell.yaw_deg)
+                        write_placement_bin(mut b, cell.placement)
+                        write_score_bin(mut b, cell.score)
+                        write_u32(mut b, cell.controls.len().to_u32())
+                        for c in cell.controls {
+                            write_f32(mut b, c.gas); write_f32(mut b, c.brake); write_f32(mut b, c.steer)
+                        }
+                        write_events_bin(mut b, cell.events)
+                        for k in 0..22u64 { write_f32(mut b, cell.end.values[k]) }
+                    },
+                    .None => write_u8(mut b, 0u8),
+                }
+            }
+            box_bytes(std.bytes.Bytes.into_vec(move b))
+        },
+        .Err(e) => {
+            err_out = box_str(e.message)
+            0u64
+        },
+    }
+}

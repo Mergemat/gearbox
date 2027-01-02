@@ -1,0 +1,159 @@
+namespace world.statics
+
+pub struct MapAssets {
+    pub assets: packs.assets.Assets,
+    pub packs: packs.packs.PackSet,
+}
+
+pub fn MapAssets.from_packs(
+    ps: packs.packs.PackSet,
+    filters: [str],
+    map: gbx.map.Map,
+) -> MapAssets needs { std.sys.Fs, std.sys.Env } fails { world.Error } {
+    let base = match try packs.assets.Assets.from_packs(ps, filters) {
+        .Ok(a) => a,
+        .Err(e) => fail world.Error.new(e.msg),
+    }
+    MapAssets.from_catalog(move base, ps, map)?
+}
+
+pub fn MapAssets.from_catalog(
+    move assets_in: packs.assets.Assets,
+    ps: packs.packs.PackSet,
+    map: gbx.map.Map,
+) -> MapAssets needs { std.sys.Fs } fails { world.Error } {
+    let assets = move assets_in
+    let errors = world.statics.packs.add_map_items(mut assets, map, ps)
+    if !errors.is_empty() {
+        let joined = std.text.join(errors, "; ")
+        fail world.Error.new("map assets: $joined")
+    }
+    MapAssets { assets, packs: ps.clone() }
+}
+
+pub fn build_geometry(
+    assets: packs.assets.Assets,
+    map: gbx.map.Map,
+    ps: packs.packs.PackSet,
+) -> world.statics.model.Catalog needs { std.sys.Fs } fails { world.Error } {
+    let env = world.statics.packs.environment(map)?
+    let catalog = world.statics.model.Catalog.for_map(assets, map, env)
+    catalog.cell = world.statics.packs.map_cell(assets, map)
+    catalog.load_placement_metadata(assets, map, env, ps)?
+    catalog
+}
+
+pub fn MapAssets.geometry(
+    ma: MapAssets,
+    map: gbx.map.Map,
+) -> world.statics.model.Catalog needs { std.sys.Fs } fails { world.Error } {
+    build_geometry(ma.assets, map, ma.packs)?
+}
+
+fn collect_surfaces(
+    shapes: [engine.static_world.Shape],
+    mut out: Vec<engine.static_world.Surface>,
+    item: u32,
+    shape: u32,
+    iso: engine.math.Iso,
+) {
+    match shapes[shape.to_u64()].geometry {
+        .Compound(comp) => {
+            for i in 0..comp.children.len() {
+                if comp.children[i] is .Shared(sid) {
+                    collect_surfaces(shapes, mut out, item, sid.raw, iso.compose(comp.locations[i]))
+                }
+            }
+        },
+        _ => {
+            out.push(engine.static_world.Surface {
+                shape,
+                iso,
+                item,
+                tag: engine.static_world.NO_CHILD_TAG,
+            })
+        },
+    }
+}
+
+pub fn finish(
+    map: gbx.map.Map,
+    move source_in: world.statics.packs.PackSource,
+    move items: Vec<world.statics.items.ItemSpec>,
+    selection: world.bodies.Selection,
+) -> engine.static_world.StaticWorld fails { world.Error } {
+    let source = move source_in
+    let omitted: Set<u64> = Set.new()
+    for i in selection.omitted_items {
+        if i >= items.len() {
+            fail world.Error.new("static selection out of range")
+        }
+        let _ = omitted.insert(i)
+    }
+    let material14_alias = (world.statics.mapworld.runtime_flags(map) & world.statics.mapworld.FLAG_MATERIAL14_ALIAS) != 0
+    let w = engine.static_world.StaticWorld {
+        material14_alias,
+        ..engine.static_world.StaticWorld {}
+    }
+    let next_gate: u32 = 0
+    let prepared: Set<u32> = Set.new()
+    for i in 0..items.len() {
+        if omitted.contains(i) {
+            continue
+        }
+        let spec = items[i]
+        let (entity, layer, flags) = spec.kind.attributes(mut next_gate)
+        world.statics.shapes.prepare(mut source.shapes, spec.shape, mut prepared)
+        let index = w.items.len().to_u32()
+        w.items.push(engine.static_world.Item {
+            entity,
+            shape: spec.shape,
+            iso: spec.transform,
+            layer,
+            flags,
+            query_flags: engine.collision.ITEM_FLAGS_NONE,
+            id: index,
+            index,
+        })
+    }
+    w.shapes = move source.shapes
+    for i in 0..w.items.len() {
+        let item = w.items[i]
+        collect_surfaces(w.shapes.view_of(), mut w.surfaces, i.to_u32(), item.shape, item.iso)
+    }
+    let boxes: Vec<world.statics.tree.Leaf> = Vec.with_capacity(w.surfaces.len())
+    for i in 0..w.surfaces.len() {
+        let s = w.surfaces[i]
+        boxes.push(world.statics.tree.Leaf {
+            bounds: world.statics.shapes.bounds(w.shapes[s.shape.to_u64()]).transform(s.iso),
+            index: i.to_u32(),
+        })
+    }
+    w.tree = if boxes.is_empty() {
+        engine.static_world.Tree { leaf_size: 0, ..engine.static_world.Tree {} }
+    } else {
+        world.statics.tree.build(mut boxes, 2)
+    }
+    w
+}
+
+pub fn build(
+    map: gbx.map.Map,
+    assets: MapAssets,
+    selection: world.bodies.Selection,
+) -> engine.static_world.StaticWorld needs { std.sys.Fs } fails { world.Error } {
+    let (source, items) = world.statics.build.static_items(map, assets)?
+    finish(map, move source, move items, selection)?
+}
+
+pub fn populate(
+    mut w: engine.world.World,
+    map: gbx.map.Map,
+    assets: MapAssets,
+    selection: world.bodies.Selection,
+) needs { std.sys.Fs } fails { world.Error } {
+    let statics = build(map, assets, selection)?
+    let water = world.water.build(map, assets)?
+    w.statics = move statics
+    w.water = move water
+}

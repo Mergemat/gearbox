@@ -1,0 +1,390 @@
+namespace engine.collision
+
+pub const CONTACT_CAPACITY: u64 = 0x400
+
+@derive(Copy, Eq, Show)
+pub enum ContactSlot {
+    Record(u64),
+    Overflow,
+}
+
+@derive(Eq, Show)
+pub struct ContactList {
+    pub records: Vec<Contact> = [],
+    pub used: u64 = 0,
+    pub capacity: u64 = CONTACT_CAPACITY,
+    pub overflow: Contact = CONTACT_ZERO,
+}
+
+pub fn ContactList.default() -> ContactList {
+    ContactList.new(CONTACT_CAPACITY)
+}
+
+pub fn ContactList.new(capacity: u64) -> ContactList {
+    ContactList.with_records(capacity, [])
+}
+
+pub fn ContactList.with_records(capacity: u64, move records: Vec<Contact>) -> ContactList {
+    records.clear()
+    ContactList {
+        records,
+        used: 0,
+        capacity,
+        overflow: CONTACT_ZERO,
+    }
+}
+
+pub fn ContactList.recycle(move list: ContactList) -> Vec<Contact> {
+    list.records.clear()
+    list.records
+}
+
+@inline pub fn ContactList.len(list: ContactList) -> u64 { list.used }
+@inline pub fn ContactList.is_empty(list: ContactList) -> bool { list.used == 0 }
+@inline pub fn ContactList.capacity(list: ContactList) -> u64 { list.capacity }
+@inline pub fn ContactList.overflow(list: ContactList) -> Contact { list.overflow }
+@inline pub fn ContactList.clear(mut list: ContactList) { list.used = 0 }
+
+@inline
+pub fn ContactList.take(mut list: ContactList) -> ContactSlot {
+    if list.used >= list.capacity {
+        return .Overflow
+    }
+    let slot = ContactSlot.Record(list.used)
+    if list.used == list.records.len() {
+        list.records.push(CONTACT_ZERO)
+    }
+    list.used = list.used + 1
+    slot
+}
+
+@inline
+pub fn ContactList.get(list: ContactList, slot: ContactSlot) -> Contact {
+    match slot {
+        .Record(i) => list.records[i],
+        .Overflow => list.overflow,
+    }
+}
+
+@inline
+pub fn ContactList.set(mut list: ContactList, slot: ContactSlot, contact: Contact) {
+    match slot {
+        .Record(i) => { list.records[i] = contact },
+        .Overflow => { list.overflow = contact },
+    }
+}
+
+pub fn ContactList.update_slot(mut list: ContactList, slot: ContactSlot, f: |mut Contact| -> ()) {
+    match slot {
+        .Record(i) => {
+            let c = list.records[i]
+            f(mut c)
+            list.records[i] = c
+        },
+        .Overflow => {
+            let c = list.overflow
+            f(mut c)
+            list.overflow = c
+        },
+    }
+}
+
+@inline
+pub fn ContactList.take_with(mut list: ContactList, f: |mut Contact| -> ()) {
+    let slot = list.take()
+    list.update_slot(slot, f)
+}
+
+pub fn ContactList.take_with_overflow(mut list: ContactList, mut overflow: Contact, f: |mut Contact| -> ()) {
+    let slot = list.take()
+    match slot {
+        .Record(i) => {
+            let c = list.records[i]
+            f(mut c)
+            list.records[i] = c
+        },
+        .Overflow => {
+            f(mut overflow)
+        },
+    }
+}
+
+@inline
+pub fn ContactList.push(mut list: ContactList, contact: Contact) -> bool {
+    if list.used >= list.capacity {
+        return false
+    }
+    if list.used == list.records.len() {
+        list.records.push(contact)
+    } else {
+        list.records[list.used] = contact
+    }
+    list.used = list.used + 1
+    true
+}
+
+@inline
+pub fn ContactList.remove_swap(mut list: ContactList, index: u64) {
+    assert index < list.used
+    list.used = list.used - 1
+    if index < list.used {
+        list.records[index] = list.records[list.used]
+    }
+}
+
+pub fn ContactList.sort_with(mut list: ContactList, cmp: |Contact, Contact| -> i32) {
+    quicksort_prefix(mut list.records, list.used, cmp)
+}
+
+@overflow(wrap)
+fn quicksort_prefix<T>(mut v: Vec<T>, len: u64, cmp: |T, T| -> i32) {
+    if len < 2 {
+        return
+    }
+    let stack: [(i64, i64); 64] = [(0i64, 0i64); 64]
+    let sp: u64 = 0
+    let lo: i64 = 0
+    let hi: i64 = len.to_i64() - 1
+    while true {
+        let size = hi - lo + 1
+        if size <= 8 {
+            let h = hi
+            while lo < h {
+                let max_i = lo
+                let p = lo + 1
+                while p <= h {
+                    if cmp(v[p.to_u64()], v[max_i.to_u64()]) > 0 {
+                        max_i = p
+                    }
+                    p = p + 1
+                }
+                v.swap(max_i.to_u64(), h.to_u64())
+                h = h - 1
+            }
+        } else {
+            let mid = lo + size / 2
+            if cmp(v[lo.to_u64()], v[mid.to_u64()]) > 0 {
+                v.swap(lo.to_u64(), mid.to_u64())
+            }
+            if cmp(v[lo.to_u64()], v[hi.to_u64()]) > 0 {
+                v.swap(lo.to_u64(), hi.to_u64())
+            }
+            if cmp(v[mid.to_u64()], v[hi.to_u64()]) > 0 {
+                v.swap(mid.to_u64(), hi.to_u64())
+            }
+            let loguy = lo
+            let higuy = hi
+            while true {
+                if mid > loguy {
+                    while true {
+                        loguy = loguy + 1
+                        if !(loguy < mid && cmp(v[loguy.to_u64()], v[mid.to_u64()]) <= 0) {
+                            break
+                        }
+                    }
+                }
+                if mid <= loguy {
+                    while true {
+                        loguy = loguy + 1
+                        if !(loguy <= hi && cmp(v[loguy.to_u64()], v[mid.to_u64()]) <= 0) {
+                            break
+                        }
+                    }
+                }
+                while true {
+                    higuy = higuy - 1
+                    if !(higuy > mid && cmp(v[higuy.to_u64()], v[mid.to_u64()]) > 0) {
+                        break
+                    }
+                }
+                if higuy < loguy {
+                    break
+                }
+                v.swap(loguy.to_u64(), higuy.to_u64())
+                if mid == higuy {
+                    mid = loguy
+                }
+            }
+            higuy = higuy + 1
+            if mid < higuy {
+                while true {
+                    higuy = higuy - 1
+                    if !(higuy > mid && cmp(v[higuy.to_u64()], v[mid.to_u64()]) == 0) {
+                        break
+                    }
+                }
+            }
+            if mid >= higuy {
+                while true {
+                    higuy = higuy - 1
+                    if !(higuy > lo && cmp(v[higuy.to_u64()], v[mid.to_u64()]) == 0) {
+                        break
+                    }
+                }
+            }
+            if higuy - lo >= hi - loguy {
+                if lo < higuy {
+                    stack[sp] = (lo, higuy)
+                    sp = sp + 1
+                }
+                if loguy < hi {
+                    lo = loguy
+                    continue
+                }
+            } else {
+                if loguy < hi {
+                    stack[sp] = (loguy, hi)
+                    sp = sp + 1
+                }
+                if lo < higuy {
+                    hi = higuy
+                    continue
+                }
+            }
+        }
+        if sp == 0 {
+            return
+        }
+        sp = sp - 1
+        lo = stack[sp].0
+        hi = stack[sp].1
+    }
+}
+
+@inline
+pub fn Contact.selected_point(c: Contact) -> engine.math.Vec3 {
+    if c.flags.contains(CONTACT_FLAGS_OTHER_POINT) { c.other_point } else { c.point }
+}
+
+@inline
+pub fn Contact.source_entry(c: Contact) -> engine.ids.EntryId {
+    match c.a {
+        .Some(e) => e,
+        .None => {
+            assert false
+            engine.ids.EntryId.Surface(engine.ids.SurfaceId { raw: 0 })
+        },
+    }
+}
+
+@inline
+pub fn Contact.other_entry(c: Contact) -> engine.ids.EntryId {
+    match c.b {
+        .Some(e) => e,
+        .None => {
+            assert false
+            engine.ids.EntryId.Surface(engine.ids.SurfaceId { raw: 0 })
+        },
+    }
+}
+
+@inline
+fn rotate_to_local(rotation: engine.math.Mat3, v: engine.math.Vec3) -> engine.math.Vec3 {
+    engine.math.Vec3.new(
+        v.y * rotation.rows[1].x + v.x * rotation.rows[0].x + v.z * rotation.rows[2].x,
+        v.y * rotation.rows[1].y + v.x * rotation.rows[0].y + v.z * rotation.rows[2].y,
+        v.x * rotation.rows[0].z + v.y * rotation.rows[1].z + v.z * rotation.rows[2].z,
+    )
+}
+
+@inline
+pub fn Contact.to_local_with(
+    c: Contact,
+    iso: engine.math.Iso,
+    va: engine.math.Vec3,
+    vb: engine.math.Vec3,
+) -> LocalContact {
+    let rotation = iso.rot
+    let relative_velocity = va.sub(vb)
+    LocalContact {
+        a: c.source_entry(),
+        b: c.other_entry(),
+        material_a: c.material_a,
+        material_b: c.material_b,
+        normal: rotate_to_local(rotation, c.normal),
+        point: iso.inverse_transform_point(c.point),
+        other_point: iso.inverse_transform_point(c.selected_point()),
+        relative_velocity: engine.math.Vec3.new(
+            relative_velocity.x * rotation.rows[0].x
+                + relative_velocity.y * rotation.rows[1].x
+                + relative_velocity.z * rotation.rows[2].x,
+            relative_velocity.x * rotation.rows[0].y
+                + relative_velocity.y * rotation.rows[1].y
+                + relative_velocity.z * rotation.rows[2].y,
+            relative_velocity.y * rotation.rows[1].z
+                + relative_velocity.x * rotation.rows[0].z
+                + relative_velocity.z * rotation.rows[2].z,
+        ),
+        penetration: rotate_to_local(rotation, c.penetration),
+    }
+}
+
+pub fn Contact.to_local(
+    c: Contact,
+    iso: engine.math.Iso,
+    source_body: u32,
+    other_dynamic: bool,
+    other_body: u32,
+    velocity_at: |u32, engine.math.Vec3| -> engine.math.Vec3,
+) -> LocalContact {
+    let va = velocity_at(source_body, c.point)
+    let vb = if other_dynamic { velocity_at(other_body, c.point) } else { engine.math.VEC3_ZERO }
+    c.to_local_with(iso, va, vb)
+}
+
+fn scale_point(iso: engine.math.Iso, scale: f32, p: engine.math.Vec3) -> engine.math.Vec3 {
+    let d = p.sub(iso.pos)
+    let r = iso.rot
+    let l = engine.math.Vec3.new(
+        (r.rows[0].x * d.x + r.rows[1].x * d.y + r.rows[2].x * d.z) * scale,
+        (r.rows[0].y * d.x + r.rows[1].y * d.y + r.rows[2].y * d.z) * scale,
+        (r.rows[0].z * d.x + r.rows[1].z * d.y + r.rows[2].z * d.z) * scale,
+    )
+    engine.math.Vec3.new(
+        l.y * r.rows[0].y + l.x * r.rows[0].x + l.z * r.rows[0].z + iso.pos.x,
+        l.y * r.rows[1].y + l.x * r.rows[1].x + l.z * r.rows[1].z + iso.pos.y,
+        l.y * r.rows[2].y + l.x * r.rows[2].x + l.z * r.rows[2].z + iso.pos.z,
+    )
+}
+
+pub fn Contact.rescale(mut c: Contact, iso: engine.math.Iso, scale: f32) {
+    c.point = scale_point(iso, scale, c.point)
+    c.penetration = engine.math.Vec3.scale_l(scale, c.penetration)
+    if c.flags.contains(CONTACT_FLAGS_OTHER_POINT) {
+        c.other_point = scale_point(iso, scale, c.other_point)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct LocalContact {
+    pub a: engine.ids.EntryId,
+    pub b: engine.ids.EntryId,
+    pub material_a: u16,
+    pub material_b: u16,
+    pub normal: engine.math.Vec3,
+    pub point: engine.math.Vec3,
+    pub other_point: engine.math.Vec3,
+    pub relative_velocity: engine.math.Vec3,
+    pub penetration: engine.math.Vec3,
+}
+
+test "recycled_frame_keeps_storage_but_starts_with_empty_contacts" {
+    let list = ContactList.new(1)
+    list.take_with(|mut c| -> () { c.event_time = 12 })
+    list.take_with(|mut c| -> () { c.material_b = 13 })
+    assert list.len() == 1
+    assert list.records[0].event_time == 12
+    assert list.overflow.material_b == 13
+    list.clear()
+    let reused_time: u32 = 0
+    list.take_with(|mut c| -> () { reused_time = c.event_time })
+    assert reused_time == 12
+    let next = ContactList.with_records(1, move list.recycle())
+    assert next == ContactList.new(1)
+    let first = CONTACT_ZERO
+    next.take_with(|mut c| -> () { first = c })
+    assert first == CONTACT_ZERO
+    let second = CONTACT_ZERO
+    next.take_with(|mut c| -> () { second = c })
+    assert second == CONTACT_ZERO
+}

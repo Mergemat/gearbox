@@ -1,0 +1,323 @@
+namespace engine.collision.narrow.ellipsoid
+
+const TINY: f32 = 1.0e-10
+const EPS: f32 = 0.00001
+
+@inline
+fn sqrt(x: f32) -> f32 {
+    if 0.0 > x {
+        assert false
+    }
+    std.f32.sqrt(x)
+}
+
+@derive(Copy, Eq, Show)
+struct Tri {
+    normal: [f32; 3],
+    vertices: [[f32; 3]; 3],
+}
+
+pub fn mesh(
+    ellipsoid: engine.collision.EllipsoidShape,
+    a_ref: engine.ids.EntryId,
+    a: engine.collision.Surface,
+    mesh_data: engine.static_world.Mesh,
+    b_ref: engine.ids.EntryId,
+    b: engine.collision.Surface,
+    mut out: engine.collision.ContactList,
+) {
+    contacts_mesh(mesh_data, b_ref, b.iso, b.iso.inverse_offset(), ellipsoid, a_ref, a.iso, mut out)
+}
+
+@derive(Copy, Eq, Show)
+pub struct PlacedMesh {
+    pub shape: engine.ids.ShapeId,
+    pub entry: engine.ids.EntryId,
+    pub iso: engine.math.Iso,
+    pub offset: engine.math.Vec3,
+}
+
+pub fn PlacedMesh.new(
+    shape: engine.ids.ShapeId,
+    entry: engine.ids.EntryId,
+    surface: engine.collision.Surface,
+) -> PlacedMesh {
+    PlacedMesh {
+        shape,
+        entry,
+        iso: surface.iso,
+        offset: surface.iso.inverse_offset(),
+    }
+}
+
+pub fn PlacedMesh.contacts(
+    pm: PlacedMesh,
+    world: engine.world.World,
+    state: engine.world.State,
+    ellipsoid: engine.collision.EllipsoidShape,
+    a_ref: engine.ids.EntryId,
+    pose: engine.math.Iso,
+    mut out: engine.collision.ContactList,
+) {
+    match pm.shape {
+        .Shared(id) => match world.statics.shapes[id.index()].geometry {
+            .Mesh(mesh_data) => contacts_mesh(mesh_data, pm.entry, pm.iso, pm.offset, ellipsoid, a_ref, pose, mut out),
+            _ => { assert false },
+        },
+        .Owned(id) => match state.owned_shape[id.index()].geometry {
+            .Mesh(mesh_data) => contacts_mesh(mesh_data, pm.entry, pm.iso, pm.offset, ellipsoid, a_ref, pose, mut out),
+            _ => { assert false },
+        },
+        _ => { assert false },
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+fn contacts_mesh(
+    mesh_data: engine.static_world.Mesh,
+    entry: engine.ids.EntryId,
+    iso: engine.math.Iso,
+    offset: engine.math.Vec3,
+    ellipsoid: engine.collision.EllipsoidShape,
+    a_ref: engine.ids.EntryId,
+    pose: engine.math.Iso,
+    mut out: engine.collision.ContactList,
+) {
+    let rel = iso.inv_mul_with_offset(pose, offset)
+    let bounds = engine.math.Aabb.new(engine.math.VEC3_ZERO, ellipsoid.radii).transform(rel)
+    let nodes = mesh_data.tree.nodes
+    let len = nodes.len()
+    let bc = bounds.center
+    let bh = bounds.half
+    let radii = ellipsoid.radii
+    let has_local = false
+    let local = engine.math.ISO_IDENTITY
+    let inv = engine.math.VEC3_ZERO
+    let has_world = false
+    let world_iso = engine.math.ISO_IDENTITY
+    let normals = engine.math.ISO_IDENTITY
+    let cursor: u64 = 0
+    while cursor < len {
+        let n = nodes[cursor]
+        let nc = n.bounds.center
+        let nh = n.bounds.half
+        let sep = (if nh.z + bh.z < std.f32.abs(nc.z - bc.z) { 1u32 } else { 0u32 })
+            | (if nh.y + bh.y < std.f32.abs(nc.y - bc.y) { 1u32 } else { 0u32 })
+            | (if nh.x + bh.x < std.f32.abs(nc.x - bc.x) { 1u32 } else { 0u32 })
+        let leaf = (n.link & 1) != 0
+        cursor = cursor + if sep == 0u32 || leaf { 1u64 } else { (n.link >> 1).to_u64() }
+        if sep != 0u32 || !leaf {
+            continue
+        }
+        if !has_local {
+            has_local = true
+            let inverse = rel.inverse()
+            inv = engine.math.Vec3.new(1.0 / radii.x, 1.0 / radii.y, 1.0 / radii.z)
+            local = engine.math.Iso.new(
+                engine.math.Mat3.from_rows(
+                    inverse.rot.rows[0].scale(inv.x),
+                    inverse.rot.rows[1].scale(inv.y),
+                    inverse.rot.rows[2].scale(inv.z),
+                ),
+                engine.math.Vec3.new(inverse.pos.x * inv.x, inverse.pos.y * inv.y, inverse.pos.z * inv.z),
+            )
+        }
+        let id = n.link >> 1
+        let tri = mesh_data.cooked[id.to_u64()]
+        let v0 = local.transform_point(mesh_data.vertices[tri.verts[0].to_u64()])
+        let v1 = local.transform_point(mesh_data.vertices[tri.verts[1].to_u64()])
+        let v2 = local.transform_point(mesh_data.vertices[tri.verts[2].to_u64()])
+        let size: f32 = 1.0
+        let t = std.f32.abs(v0.x); if t > size { size = t }
+        t = std.f32.abs(v0.y); if t > size { size = t }
+        t = std.f32.abs(v0.z); if t > size { size = t }
+        t = std.f32.abs(v1.x); if t > size { size = t }
+        t = std.f32.abs(v1.y); if t > size { size = t }
+        t = std.f32.abs(v1.z); if t > size { size = t }
+        t = std.f32.abs(v2.x); if t > size { size = t }
+        t = std.f32.abs(v2.y); if t > size { size = t }
+        t = std.f32.abs(v2.z); if t > size { size = t }
+        let edge = 1.0 + 0.01 + size * 1e-4
+        let neg_edge = -edge
+        if (v0.x > edge && v1.x > edge && v2.x > edge) || (v0.x < neg_edge && v1.x < neg_edge && v2.x < neg_edge) {
+            continue
+        }
+        if (v0.y > edge && v1.y > edge && v2.y > edge) || (v0.y < neg_edge && v1.y < neg_edge && v2.y < neg_edge) {
+            continue
+        }
+        if (v0.z > edge && v1.z > edge && v2.z > edge) || (v0.z < neg_edge && v1.z < neg_edge && v2.z < neg_edge) {
+            continue
+        }
+        let .Some(normal) = engine.math.triangle_normal(v0, v1, v2) else {
+            continue
+        }
+        let triangle = Tri {
+            normal: normal.to_array(),
+            vertices: [v0.to_array(), v1.to_array(), v2.to_array()],
+        }
+        let .Some(hit) = touch(triangle) else {
+            continue
+        }
+        if !has_world {
+            has_world = true
+            world_iso = pose.compose(engine.math.Iso.diagonal(radii, engine.math.VEC3_ZERO))
+            normals = pose.compose(engine.math.Iso.diagonal(inv, engine.math.VEC3_ZERO))
+        }
+        out.take_with(|mut contact: engine.collision.Contact| -> () {
+            let direction = engine.math.Vec3.from_array(hit.direction)
+            contact.point = world_iso.transform_point(direction.neg())
+            contact.other_point = world_iso.transform_point(engine.math.Vec3.from_array(hit.point))
+            contact.flags.set(engine.collision.CONTACT_FLAGS_OTHER_POINT, true)
+            contact.normal = normals.rot.mul_vec(direction)
+            let l2 = contact.normal.dot(contact.normal)
+            if l2 > TINY && std.f32.MAX > l2 {
+                contact.normal = contact.normal.scale(1.0 / sqrt(l2))
+            }
+            contact.penetration = world_iso.rot.mul_vec(engine.math.Vec3.from_array(hit.penetration))
+            contact.material_b = tri.ids
+            contact.flags.set(engine.collision.CONTACT_FLAGS_FACE, hit.face)
+            let rotation = iso.rot
+            contact.face_normal = engine.math.Vec3.new(
+                rotation.rows[0].y * tri.normal.y
+                    + rotation.rows[0].x * tri.normal.x
+                    + rotation.rows[0].z * tri.normal.z,
+                rotation.rows[1].y * tri.normal.y
+                    + rotation.rows[1].x * tri.normal.x
+                    + rotation.rows[1].z * tri.normal.z,
+                rotation.rows[2].y * tri.normal.y
+                    + rotation.rows[2].x * tri.normal.x
+                    + rotation.rows[2].z * tri.normal.z,
+            )
+            contact.material_a = ellipsoid.material
+            contact.a = .Some(a_ref)
+            contact.b = .Some(entry)
+        })
+    }
+}
+
+@derive(Copy, Eq, Show)
+struct Hit {
+    point: [f32; 3],
+    direction: [f32; 3],
+    penetration: [f32; 3],
+    face: bool,
+}
+
+@inline
+@overflow(wrap)
+fn touch(tr: Tri) -> Option<Hit> {
+    let normal = tr.normal
+    let p0 = tr.vertices[0]
+    let distance = (0.0 - p0[1]) * normal[1] + (0.0 - p0[0]) * normal[0] + (0.0 - p0[2]) * normal[2]
+    if !(0.0 <= distance && distance <= 1.0) {
+        return .None
+    }
+    let section_radius = sqrt(1.0 - distance * distance)
+    let negative_distance = -distance
+    let projected: [f32; 3] = [
+        normal[0] * negative_distance + 0.0,
+        normal[1] * negative_distance + 0.0,
+        normal[2] * negative_distance + 0.0,
+    ]
+    let k: u64 = 0
+    while k < 3 {
+        let pk = tr.vertices[k]
+        let pn = tr.vertices[if k == 2 { 0u64 } else { k + 1 }]
+        let raw_edge: [f32; 3] = [pn[0] - pk[0], pn[1] - pk[1], pn[2] - pk[2]]
+        let l2 = raw_edge[0] * raw_edge[0] + raw_edge[1] * raw_edge[1] + raw_edge[2] * raw_edge[2]
+        if !(l2 > TINY) || !(std.f32.MAX > l2) {
+            return .None
+        }
+        let len = sqrt(l2)
+        let ac: [f32; 3] = [projected[0] - pk[0], projected[1] - pk[1], projected[2] - pk[2]]
+        let inv = 1.0 / len
+        let edge: [f32; 3] = [raw_edge[0] * inv, raw_edge[1] * inv, raw_edge[2] * inv]
+        let inward: [f32; 3] = [
+            normal[2] * edge[1] - normal[1] * edge[2],
+            normal[0] * edge[2] - normal[2] * edge[0],
+            normal[1] * edge[0] - normal[0] * edge[1],
+        ]
+        let dist = ac[1] * inward[1] + ac[0] * inward[0] + ac[2] * inward[2]
+        if dist > section_radius {
+            return .None
+        }
+        if !(dist > 0.0) {
+            k = k + 1
+            continue
+        }
+        let t = ac[0] * edge[0] + ac[1] * edge[1] + ac[2] * edge[2]
+        let .Some(pair) = boundary_point(projected, edge, inward, pk, pn, dist, t) else {
+            return .None
+        }
+        return .Some(boundary_hit(pair.0, pair.1, normal))
+    }
+    let depth = 1.0 - distance
+    .Some(Hit {
+        point: projected,
+        direction: normal,
+        penetration: [depth * normal[0], depth * normal[1], depth * normal[2]],
+        face: true,
+    })
+}
+
+@inline
+@overflow(wrap)
+fn boundary_hit(point: [f32; 3], delta: [f32; 3], normal: [f32; 3]) -> Hit {
+    let len = sqrt(delta[1] * delta[1] + delta[0] * delta[0] + delta[2] * delta[2])
+    let inv = 1.0 / len
+    let k = (len - 1.0) * inv
+    let direction: [f32; 3] = [inv * delta[0], inv * delta[1], inv * delta[2]]
+    let depth = -((k * delta[1]) * normal[1] + (k * delta[0]) * normal[0] + (k * delta[2]) * normal[2])
+    Hit {
+        point,
+        direction,
+        penetration: [normal[0] * depth, normal[1] * depth, normal[2] * depth],
+        face: false,
+    }
+}
+
+@inline
+@overflow(wrap)
+fn boundary_point(
+    projected: [f32; 3],
+    edge: [f32; 3],
+    inward: [f32; 3],
+    start: [f32; 3],
+    end: [f32; 3],
+    distance: f32,
+    parameter: f32,
+) -> Option<([f32; 3], [f32; 3])> {
+    let point: Option<[f32; 3]> = if 0.0 > parameter {
+        .Some(start)
+    } else {
+        let past_end = (projected[1] - end[1]) * edge[1]
+            + (projected[0] - end[0]) * edge[0]
+            + (projected[2] - end[2]) * edge[2]
+        if past_end > 0.0 { .Some(end) } else { .None }
+    }
+    match point {
+        .Some(p) => {
+            let delta: [f32; 3] = [0.0 - p[0], 0.0 - p[1], 0.0 - p[2]]
+            let squared = delta[1] * delta[1] + delta[0] * delta[0] + delta[2] * delta[2]
+            if !(1.0 >= squared) || !(squared > TINY) {
+                return .None
+            }
+            .Some((p, delta))
+        },
+        .None => {
+            let negative_distance = -distance
+            let p: [f32; 3] = [
+                negative_distance * inward[0] + projected[0],
+                negative_distance * inward[1] + projected[1],
+                negative_distance * inward[2] + projected[2],
+            ]
+            let delta: [f32; 3] = [0.0 - p[0], 0.0 - p[1], 0.0 - p[2]]
+            let squared = delta[1] * delta[1] + delta[0] * delta[0] + delta[2] * delta[2]
+            if !(squared > EPS) {
+                return .None
+            }
+            .Some((p, delta))
+        },
+    }
+}

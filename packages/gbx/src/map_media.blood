@@ -1,0 +1,551 @@
+namespace gbx.map
+
+pub fn media_node(mut r: gbx.reader.Reader) fails { gbx.Error } {
+    let cls = match r.node_ref()? {
+        .Null | .Shared(_) => return,
+        .New(c) => c,
+    }
+    if cls == gbx.replay.CLASS_ENT_RECORD_DATA {
+        let _ = gbx.record.parse_node_chunks(mut r)?
+        return
+    }
+    if cls == gbx.replay.CLASS_GHOST {
+        let _ = gbx.replay.parse_ghost(mut r)?
+        return
+    }
+    r.chunks("MediaTracker") { mut r, id, _ =>
+        media_chunk(mut r, cls, id)?
+    }?
+}
+
+fn media_chunk(mut r: gbx.reader.Reader, cls: u32, id: u32) -> bool fails { gbx.Error } {
+    if cls == 0x03079000 {
+        match id {
+            0x03079002 => {
+                media_list(mut r)?
+                let _ = r.string()?
+                let _ = r.bool32()?
+                return true
+            },
+            0x03079003 | 0x03079005 => {
+                media_list(mut r)?
+                let _ = r.string()?
+                return true
+            },
+            0x03079007 | 0x0307900A | 0x0307900B | 0x0307900C => {
+                let _ = r.u32()?
+                return true
+            },
+            0x03079008 => {
+                let _ = r.f32()?
+                return true
+            },
+            0x03079009 => {
+                let _ = r.string()?
+                return true
+            },
+            0x0307900D => {
+                let version = r.u32()?
+                if version > 1 { fail gbx.err("media clip version $version") }
+                media_list(mut r)?
+                let _ = r.string()?
+                let _ = r.bool32()?
+                let _ = r.bool32()?
+                let _ = r.bool32()?
+                let _ = r.string()?
+                let _ = r.f32()?
+                let _ = r.i32()?
+                return true
+            },
+            _ => return false,
+        }
+    }
+    if cls == 0x03078000 {
+        match id {
+            0x03078001 => {
+                let _ = r.string()?
+                media_list(mut r)?
+                let _ = r.i32()?
+                return true
+            },
+            0x03078002 | 0x03078003 => {
+                let _ = r.bool32()?
+                return true
+            },
+            0x03078004 => {
+                let _ = r.bool32()?
+                let _ = r.bool32()?
+                return true
+            },
+            0x03078005 => {
+                let version = r.u32()?
+                if version > 1 { fail gbx.err("media track version $version") }
+                let _ = r.bool32()?
+                let _ = r.bool32()?
+                let _ = r.bool32()?
+                if version >= 1 {
+                    let _ = r.f32()?
+                    let _ = r.f32()?
+                }
+                return true
+            },
+            _ => return false,
+        }
+    }
+    if cls == 0x0307A000 && id >= 0x0307A001 && id <= 0x0307A003 {
+        let version = id & 0xFFF
+        media_list(mut r)?
+        let n = r.len()?
+        for _ in 0..n {
+            if version >= 2 {
+                for _ in 0..4 { let _ = r.i32()? }
+            }
+            if version >= 3 {
+                let _ = r.i32()?
+                let _ = r.f32()?
+            }
+            if version != 2 {
+                let m = r.len()?
+                for _ in 0..m {
+                    for _ in 0..3 { let _ = r.i32()? }
+                }
+            }
+        }
+        return true
+    }
+    if cls == 0x030A2000 && id == 0x030A2006 {
+        let version = 6 + r.u32()?
+        if version < 6 || version > 10 { fail gbx.err("custom camera key version $version") }
+        let n = r.len()?
+        for _ in 0..n {
+            let _ = r.f32()?
+            let _ = r.i32()?
+            let _ = r.bool32()?
+            let _ = r.i32()?
+            let _ = r.bool32()?
+            let _ = r.i32()?
+            let _ = r.vec3()?
+            let _ = r.vec3()?
+            let _ = r.f32()?
+            let _ = r.vec3()?
+            if version >= 7 { let _ = r.f32()? }
+            for _ in 0..2 {
+                let _ = r.vec3()?
+                let _ = r.vec3()?
+                if version >= 10 { let _ = r.i32()? }
+                let _ = r.f32()?
+                let _ = r.vec3()?
+                if version >= 7 { let _ = r.f32()? }
+            }
+            if version == 8 {
+                let _ = r.i32()?
+                let _ = r.i32()?
+            }
+            if version >= 10 { let _ = r.i32()? }
+        }
+        return true
+    }
+    if cls == 0x030A1000 && id >= 0x030A1000 && id <= 0x030A1003 {
+        let version = if id == 0x030A1003 { r.u32()? } else { id & 0xFFF }
+        if version > 5 { fail gbx.err("path camera key version $version") }
+        let n = r.len()?
+        for _ in 0..n {
+            let _ = r.f32()?
+            let _ = r.vec3()?
+            let _ = r.vec3()?
+            let _ = r.f32()?
+            if version >= 3 { let _ = r.f32()? }
+            let _ = r.bool32()?
+            let _ = r.i32()?
+            let _ = r.bool32()?
+            let _ = r.i32()?
+            let _ = r.vec3()?
+            let _ = r.f32()?
+            skip_floats(mut r, 4)?
+            if version >= 4 {
+                let _ = r.i32()?
+                let _ = r.i32()?
+            }
+        }
+        return true
+    }
+    if cls == 0x03084000 {
+        if id == 0x03084007 {
+            let version = r.u32()?
+            if version > 4 { fail gbx.err("game camera version $version") }
+            skip_floats(mut r, 2)?
+            if version < 2 { let _ = r.id()? } else { let _ = r.i32()? }
+            let _ = r.i32()?
+            let _ = r.vec3()?
+            let _ = r.vec3()?
+            skip_floats(mut r, 5)?
+            let _ = r.bool32()?
+            let _ = r.bool32()?
+            let _ = r.bool32()?
+            if version >= 1 { let _ = r.f32()? }
+            if version >= 3 { let _ = r.i32()? }
+            return true
+        }
+        if id == 0x03084000 { skip_floats(mut r, 3)?; return true }
+        if id == 0x03084001 { skip_floats(mut r, 4)?; return true }
+        if id >= 0x03084003 && id <= 0x03084006 {
+            let _ = r.f32()?
+            let _ = r.f32()?
+            let _ = r.id()?
+            let _ = r.i32()?
+            if id >= 0x03084004 { skip_floats(mut r, 11)? }
+            if id >= 0x03084005 { let _ = r.bool32()? }
+            if id >= 0x03084006 { let _ = r.bool32()? }
+            return true
+        }
+        return false
+    }
+    if cls == 0x030A0000 {
+        if id == 0x030A0000 {
+            let n = r.len()?
+            for _ in 0..n {
+                let _ = r.f32()?
+                let _ = r.u8()?
+                skip_floats(mut r, 9)?
+            }
+            return true
+        }
+        if id == 0x030A0001 {
+            let version = r.u32()?
+            if version > 1 { fail gbx.err("orbital camera version $version") }
+            let n = r.len()?
+            for _ in 0..n {
+                let _ = r.f32()?
+                let _ = r.u8()?
+                skip_floats(mut r, 3)?
+                let _ = r.vec3()?
+                skip_floats(mut r, 3)?
+                let _ = r.i32()?
+                if version >= 1 {
+                    for _ in 0..4 { let _ = r.i32()? }
+                }
+            }
+            return true
+        }
+        return false
+    }
+    if cls == 0x03199000 && id == 0x03199000 {
+        let version = r.u32()?
+        if version > 2 { fail gbx.err("fog key version $version") }
+        let n = r.len()?
+        for _ in 0..n {
+            skip_floats(mut r, 4)?
+            if version >= 1 {
+                let _ = r.f32()?
+                let _ = r.vec3()?
+            }
+            if version >= 2 { skip_floats(mut r, 2)? }
+        }
+        return true
+    }
+    if cls == 0x03085000 && id == 0x03085000 { skip_keys(mut r, 3)?; return true }
+    if cls == 0x03128000 && id >= 0x03128000 && id <= 0x03128002 { skip_keys(mut r, 4)?; return true }
+    if cls == 0x030A8000 {
+        if id == 0x030A8001 { let _ = r.string()?; media_node(mut r)?; return true }
+        if id == 0x030A8002 { let _ = r.vec3()?; return true }
+        if id == 0x030A8003 { let _ = r.f32()?; return true }
+        return false
+    }
+    if cls == 0x030A5000 {
+        if id == 0x030A5000 { media_node(mut r)?; let _ = r.pack_desc()?; return true }
+        if id == 0x030A5001 { let _ = r.f32()?; return true }
+        return false
+    }
+    if cls == 0x07010000 && (id == 0x07010001 || id == 0x07010002 || id == 0x07010004 || id == 0x07010005) {
+        let version = id & 0xFFF
+        let n = r.len()?
+        for _ in 0..n {
+            skip_floats(mut r, 7)?
+            if version >= 2 { let _ = r.f32()? }
+            if version >= 3 { skip_floats(mut r, 4)? }
+        }
+        let _ = r.bool32()?
+        if version >= 4 {
+            let _ = r.i32()?
+            let _ = r.bool32()?
+        }
+        if version >= 5 { let _ = r.bool32()? }
+        return true
+    }
+    if cls == 0x030A4000 && id == 0x030A4000 { skip_keys(mut r, 3)?; return true }
+    if cls == 0x030A9000 && id == 0x030A9000 { skip_floats(mut r, 2)?; return true }
+    if cls == 0x030AB000 && id == 0x030AB000 {
+        skip_keys(mut r, 2)?
+        let _ = r.vec3()?
+        let _ = r.f32()?
+        return true
+    }
+    if cls == 0x03080000 && id >= 0x03080000 && id <= 0x03080003 { skip_keys(mut r, 29)?; return true }
+    if (cls == 0x0304B000 || cls == 0x0304C000) && id == 0x03029001 {
+        let k = r.len()?
+        skip_floats(mut r, k)?
+        if r.len()? != k { fail gbx.err("triangle key count differs") }
+        let verts = r.len()?
+        for _ in 0..k {
+            for _ in 0..verts { let _ = r.vec3()? }
+        }
+        skip_keys(mut r, 4)?
+        let tris = r.len()?
+        for _ in 0..tris {
+            for _ in 0..3 { let _ = r.i32()? }
+        }
+        for _ in 0..3 { let _ = r.i32()? }
+        let _ = r.f32()?
+        for _ in 0..3 { let _ = r.i32()? }
+        return true
+    }
+    if cls == 0x0329F000 {
+        if id == 0x0329F000 {
+            let version = r.u32()?
+            if version < 4 || version > 11 { fail gbx.err("entity media version $version") }
+            media_node(mut r)?
+            let _ = r.f32()?
+            let n1 = r.len()?
+            for _ in 0..n1 { let _ = r.i32()? }
+            let _ = r.u32()?
+            let _ = r.bool32()?
+            let _ = r.u32()?
+            let _ = r.u32()?
+            if version < 6 { let _ = r.vec3()? }
+            if version >= 11 { let _ = r.i32()? }
+            let _ = r.ident()?
+            let _ = r.vec3()?
+            let skins = r.len()?
+            for _ in 0..skins { let _ = r.pack_desc()? }
+            if r.bool32()? { gbx.replay.skip_badge(mut r)? }
+            if version >= 11 { let _ = r.string()? }
+            let keys_n = r.len()?
+            for _ in 0..keys_n {
+                let _ = r.f32()?
+                let _ = r.i32()?
+                if version >= 6 {
+                    let _ = r.f32()?
+                    let _ = r.i32()?
+                    let _ = r.i32()?
+                    let _ = r.f32()?
+                    if version >= 9 { let _ = r.f32()? }
+                }
+            }
+            if version == 5 { let _ = r.f32()? }
+            if version >= 7 { let _ = r.string()? }
+            if version >= 8 { let _ = r.i32()? }
+            if version >= 10 {
+                let _ = r.i32()?
+                let _ = r.i32()?
+            }
+            return true
+        }
+        if id == 0x0329F002 { let _ = r.string()?; return true }
+        return false
+    }
+    if cls == 0x03129000 && (id == 0x03129000 || id == 0x03085000) { skip_keys(mut r, 2)?; return true }
+    if cls == 0x03186000 {
+        if id == 0x03186000 { let _ = r.pack_desc()?; return true }
+        if id == 0x03186001 { skip_keys(mut r, 2)?; return true }
+        return false
+    }
+    if cls == 0x03126000 && id >= 0x03126000 && id <= 0x03126002 {
+        let version = id & 0xFFF
+        let n = r.len()?
+        for _ in 0..n {
+            skip_floats(mut r, 3)?
+            if version >= 1 { let _ = r.i32()? }
+            if version >= 2 { let _ = r.vec3()? }
+        }
+        return true
+    }
+    if cls == 0x0309F000 {
+        if id == 0x030A1000 { simple_camera_keys(mut r)?; return true }
+        if id == 0x030A1001 { let _ = r.i32()?; return true }
+        if id == 0x030A1002 {
+            let version = r.u32()?
+            if version > 2 { fail gbx.err("simple camera version $version") }
+            simple_camera_keys(mut r)?
+            let _ = r.i32()?
+            let _ = r.i32()?
+            if version >= 2 { let _ = r.bool32()? }
+            return true
+        }
+        return false
+    }
+    if cls == 0x03024000 && id == 0x03024000 { skip_keys(mut r, 3)?; return true }
+    if cls == 0x03081000 && id == 0x03081001 { skip_keys(mut r, 4)?; return true }
+    if (cls == 0x03082000 && id == 0x03082000)
+        || (cls == 0x03133000 && id == 0x03133000)
+        || (cls == 0x03145000 && id == 0x03145000)
+        || (cls == 0x0338B000 && id == 0x0338B000)
+    {
+        skip_floats(mut r, 2)?
+        return true
+    }
+    if cls == 0x03083000 && id == 0x03083001 { skip_keys(mut r, 3)?; return true }
+    if cls == 0x030A6000 {
+        if id == 0x030A6000 { skip_keys(mut r, 2)?; return true }
+        if id == 0x030A6001 { skip_keys(mut r, 3)?; return true }
+        return false
+    }
+    if cls == 0x030A7000 {
+        if id == 0x030A7001 { let _ = r.pack_desc()?; skip_keys(mut r, 3)?; return true }
+        if id == 0x030A7002 { let _ = r.i32()?; let _ = r.bool32()?; return true }
+        if id == 0x030A7003 {
+            let version = r.u32()?
+            if version > 2 { fail gbx.err("sound version $version") }
+            let _ = r.i32()?
+            let _ = r.bool32()?
+            let _ = r.bool32()?
+            if version >= 1 { let _ = r.bool32()? }
+            if version >= 2 { let _ = r.bool32()?; let _ = r.i32()? }
+            return true
+        }
+        if id == 0x030A7004 {
+            let _ = r.pack_desc()?
+            let version = r.u32()?
+            if version > 1 { fail gbx.err("sound key version $version") }
+            skip_keys(mut r, if version >= 1 { 6 } else { 3 })?
+            return true
+        }
+        return false
+    }
+    if cls == 0x030B1000 && id == 0x030B1000 { media_node(mut r)?; return true }
+    if cls == 0x030C0000 && id == 0x030C0000 {
+        let version = r.u32()?
+        skip_floats(mut r, 2)?
+        if version >= 1 { let _ = r.f32()? }
+        return true
+    }
+    if cls == 0x030E5000 {
+        if id == 0x030E5001 {
+            skip_floats(mut r, 2)?
+            media_node(mut r)?
+            let _ = r.f32()?
+            return true
+        }
+        if id == 0x030E5002 {
+            let version = r.u32()?
+            if version >= 3 { skip_keys(mut r, 2)? } else { skip_floats(mut r, 2)? }
+            media_node(mut r)?
+            let _ = r.f32()?
+            let _ = r.bool32()?
+            let _ = r.bool32()?
+            let _ = r.bool32()?
+            return true
+        }
+        return false
+    }
+    if (cls == 0x030EB000 && id == 0x030EB000)
+        || (cls == 0x03165000 && id == 0x03165000)
+        || (cls == 0x0316D000 && id == 0x0316D000)
+    {
+        let _ = r.u32()?
+        skip_keys(mut r, 2)?
+        return true
+    }
+    if cls == 0x03127000 && id >= 0x03127000 && id <= 0x03127004 { skip_keys(mut r, 5)?; return true }
+    if cls == 0x0312A000 && id == 0x0312A001 {
+        let _ = r.u32()?
+        skip_floats(mut r, 2)?
+        let _ = r.string()?
+        return true
+    }
+    if (cls == 0x03133000 && id == 0x03133001) || (cls == 0x0338B000 && id == 0x0338B001) {
+        let _ = r.i32()?
+        return true
+    }
+    if cls == 0x03139000 {
+        if id == 0x03139000 { skip_floats(mut r, 2)?; return true }
+        if id == 0x03139001 {
+            skip_floats(mut r, 12)?
+            let _ = r.u8()?
+            skip_floats(mut r, 3)?
+            let _ = r.pack_desc()?
+            return true
+        }
+        return false
+    }
+    if cls == 0x03161000 && id == 0x03161000 {
+        let version = r.u32()?
+        let _ = r.string()?
+        if version == 0 { skip_floats(mut r, 2)? }
+        skip_keys(mut r, 4)?
+        return true
+    }
+    if cls == 0x03166000 && id == 0x03166000 {
+        let _ = r.u32()?
+        skip_floats(mut r, 5)?
+        return true
+    }
+    if cls == 0x0316C000 && id == 0x0316C000 {
+        let version = r.u32()?
+        let _ = r.i32()?
+        skip_keys(mut r, 4)?
+        if version >= 1 { let _ = r.i32()? }
+        return true
+    }
+    if cls == 0x03172000 && id == 0x03172000 {
+        let version = r.u32()?
+        if version > 2 { fail gbx.err("coloring version $version") }
+        if version >= 2 { let _ = r.i32()? }
+        let n = r.len()?
+        for _ in 0..n {
+            skip_floats(mut r, if version >= 1 { 3 } else { 2 })?
+            if version >= 2 { r.skip(2)? }
+        }
+        if version >= 1 { let _ = r.i32()? }
+        return true
+    }
+    if cls == 0x03188000 && id == 0x03188000 {
+        let _ = r.u32()?
+        skip_keys(mut r, 4)?
+        return true
+    }
+    if cls == 0x03195000 && id == 0x03195000 {
+        let _ = r.u32()?
+        skip_floats(mut r, 3)?
+        let _ = r.string()?
+        return true
+    }
+    if cls == 0x031AA000 && id == 0x031AA000 {
+        skip_floats(mut r, 2)?
+        let n = r.len()?
+        for _ in 0..n { let _ = r.pack_desc()? }
+        skip_keys(mut r, 18)?
+        return true
+    }
+    false
+}
+
+fn media_list(mut r: gbx.reader.Reader) fails { gbx.Error } {
+    let version = r.u32()?
+    if version != 10 { fail gbx.err("media node list version $version") }
+    let n = r.len()?
+    for _ in 0..n {
+        media_node(mut r)?
+    }
+}
+
+fn simple_camera_keys(mut r: gbx.reader.Reader) fails { gbx.Error } {
+    let n = r.len()?
+    for _ in 0..n {
+        let _ = r.f32()?
+        let _ = r.u8()?
+        skip_floats(mut r, 15)?
+    }
+}
+
+fn skip_keys(mut r: gbx.reader.Reader, words: u64) fails { gbx.Error } {
+    let n = r.len()?
+    for _ in 0..n {
+        skip_floats(mut r, words)?
+    }
+}
+
+fn skip_floats(mut r: gbx.reader.Reader, count: u64) fails { gbx.Error } {
+    for _ in 0..count {
+        let _ = r.f32()?
+    }
+}

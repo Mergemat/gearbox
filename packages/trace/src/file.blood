@@ -1,0 +1,415 @@
+namespace trace
+
+pub const MAGIC: [u8; 8] = [84, 77, 84, 82, 65, 67, 69, 0] // "TMTRACE\0"
+pub const FORMAT_VERSION: u32 = 1
+
+@derive(Eq, Show)
+pub struct MapRef {
+    pub file: str = "",
+    pub path: str = "",
+    pub hash: u64 = 0,
+    pub len: u64 = 0,
+    pub tmx: Option<u32> = .None,
+}
+
+@derive(Eq, Show)
+pub struct Case {
+    pub id: str = "",
+    pub map: MapRef = MapRef {},
+    pub source: str = "",
+    pub t0: i32 = 0,
+    pub seed: Option<u32> = .None,
+    pub start_ms: i32 = 0,
+    pub steps: Vec<engine.session.Controls> = [],
+}
+
+@derive(Eq, Show)
+pub struct Trace {
+    pub case: Case = Case {},
+    pub engine: str = "",
+    pub states: Vec<TickState> = [],
+}
+
+@overflow(wrap)
+pub fn fnv64(bytes: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    for b in bytes {
+        h = h ^ b.to_u64()
+        h = h * 0x00000100000001b3u64
+    }
+    h
+}
+
+struct Writer {
+    buf: Vec<u8> = [],
+}
+
+fn Writer.u8(mut w: Writer, x: u8) {
+    w.buf.push(x)
+}
+
+fn Writer.u32(mut w: Writer, x: u32) {
+    w.buf.push((x & 0xff).to_u8())
+    w.buf.push(((x >> 8) & 0xff).to_u8())
+    w.buf.push(((x >> 16) & 0xff).to_u8())
+    w.buf.push(((x >> 24) & 0xff).to_u8())
+}
+
+fn Writer.u64(mut w: Writer, x: u64) {
+    w.u32((x & 0xffffffff).to_u32())
+    w.u32((x >> 32).to_u32())
+}
+
+fn Writer.opt(mut w: Writer, x: Option<u32>) {
+    match x {
+        .Some(v) => {
+            w.u8(1)
+            w.u32(v)
+        },
+        .None => {
+            w.u8(0)
+            w.u32(0)
+        },
+    }
+}
+
+fn Writer.str_val(mut w: Writer, s: str) {
+    let bytes = std.bytes.of_str(s)
+    w.u32(bytes.len().to_u32())
+    for b in bytes {
+        w.buf.push(b)
+    }
+}
+
+fn Writer.list(mut w: Writer, v: [u32]) {
+    w.u32(v.len().to_u32())
+    for x in v {
+        w.u32(x)
+    }
+}
+
+struct Reader {
+    i: u64,
+}
+
+fn bad(what: str) -> Error {
+    Error.new("trace: ${what}")
+}
+
+fn Reader.new() -> Reader {
+    Reader { i: 0 }
+}
+
+@inline
+fn Reader.take(mut r: Reader, b: [u8], n: u64) -> [u8] from { b } fails { Error } {
+    if n > b.len() - r.i {
+        fail bad("truncated")
+    }
+    let start = r.i
+    r.i = start + n
+    b[start..r.i]
+}
+
+@inline
+fn Reader.u8(mut r: Reader, b: [u8]) -> u8 fails { Error } {
+    if r.i >= b.len() {
+        fail bad("truncated")
+    }
+    let v = b[r.i]
+    r.i = r.i + 1
+    v
+}
+
+@inline
+@overflow(wrap)
+fn Reader.u32(mut r: Reader, b: [u8]) -> u32 fails { Error } {
+    if 4 > b.len() - r.i {
+        fail bad("truncated")
+    }
+    let i = r.i
+    r.i = i + 4
+    b[i].to_u32() | (b[i + 1].to_u32() << 8) | (b[i + 2].to_u32() << 16) | (b[i + 3].to_u32() << 24)
+}
+
+@inline
+fn Reader.u64(mut r: Reader, b: [u8]) -> u64 fails { Error } {
+    let lo = r.u32(b)?.to_u64()
+    let hi = r.u32(b)?.to_u64()
+    lo | (hi << 32)
+}
+
+fn Reader.opt(mut r: Reader, b: [u8]) -> Option<u32> fails { Error } {
+    let tag = r.u8(b)?
+    match tag {
+        0 => {
+            let _ = r.u32(b)?
+            .None
+        },
+        1 => .Some(r.u32(b)?),
+        _ => fail bad("invalid optional value tag"),
+    }
+}
+
+fn Reader.str_val(mut r: Reader, b: [u8]) -> str fails { Error } {
+    let n = r.u32(b)?.to_u64()
+    let raw = r.take(b, n)?
+    if !std.bytes.is_valid_utf8(raw) {
+        fail bad("string is not UTF-8")
+    }
+    raw.to_vec().into_str_lossy()
+}
+
+fn Reader.count(mut r: Reader, b: [u8], minimum_bytes: u64) -> u64 fails { Error } {
+    let n = r.u32(b)?.to_u64()
+    if n > (b.len() - r.i) / minimum_bytes {
+        fail bad("count exceeds remaining data")
+    }
+    n
+}
+
+fn Reader.list(mut r: Reader, b: [u8]) -> Vec<u32> fails { Error } {
+    let n = r.count(b, 4)?
+    let out = Vec.with_capacity<u32>(n)
+    for _ in 0..n {
+        out.push(r.u32(b)?)
+    }
+    out
+}
+
+fn put_case(mut w: Writer, c: Case) {
+    w.str_val(c.id)
+    w.str_val(c.map.file)
+    w.str_val(c.map.path)
+    w.u64(c.map.hash)
+    w.u64(c.map.len)
+    w.opt(c.map.tmx)
+    w.str_val(c.source)
+    w.u32(c.t0.to_u32())
+    w.opt(c.seed)
+    w.u32(c.start_ms.to_u32())
+    w.u32(c.steps.len().to_u32())
+    for s in c.steps {
+        let bits = s.bits()
+        w.u32(bits[0])
+        w.u32(bits[1])
+        w.u32(bits[2])
+    }
+}
+
+fn get_case(mut r: Reader, b: [u8]) -> Case fails { Error } {
+    let id = r.str_val(b)?
+    let file = r.str_val(b)?
+    let path = r.str_val(b)?
+    let hash = r.u64(b)?
+    let len = r.u64(b)?
+    let tmx = r.opt(b)?
+    let map = MapRef { file, path, hash, len, tmx }
+    let source = r.str_val(b)?
+    let t0 = r.u32(b)?.to_i32()
+    let seed = r.opt(b)?
+    let start_ms = r.u32(b)?.to_i32()
+    let n = r.count(b, 12)?
+    let steps = Vec.with_capacity<engine.session.Controls>(n)
+    for _ in 0..n {
+        let b0 = r.u32(b)?
+        let b1 = r.u32(b)?
+        let b2 = r.u32(b)?
+        steps.push(engine.session.Controls.from_bits([b0, b1, b2]))
+    }
+    Case { id, map, source, t0, seed, start_ms, steps: move steps }
+}
+
+pub fn Case.validate_state_count(c: Case, count: u64) fails { Error } {
+    if count == 0 || count - 1 != c.steps.len() {
+        fail bad("expected one initial state and one state per step")
+    }
+}
+
+pub fn Trace.encode(t: Trace) -> Vec<u8> {
+    let w = Writer { buf: Vec.with_capacity(t.states.len() * (4 * WORDS + 2) + 256) }
+    for i in 0..8u64 {
+        w.u8(MAGIC[i])
+    }
+    w.u32(FORMAT_VERSION)
+    w.u32(STATE_VERSION)
+    put_case(mut w, t.case)
+    w.str_val(t.engine)
+    w.u32(t.states.len().to_u32())
+    let prev: [u32; 65] = [0u32; 65]
+    for idx in 0..t.states.len() {
+        let s = t.states[idx]
+        let words = s.words()
+        for i in 0..WORDS {
+            w.u32(words[i] ^ prev[i])
+        }
+        prev = words
+        if idx > 0 && t.states[idx - 1].race == s.race {
+            w.u8(0)
+        } else {
+            match s.race {
+                .None => w.u8(1),
+                .Some(r) => {
+                    w.u8(2)
+                    w.list(r.checkpoints.view_of())
+                    w.u32(r.laps)
+                    w.opt(r.finish)
+                    w.list(r.waypoints.view_of())
+                },
+            }
+        }
+    }
+    w.buf
+}
+
+pub fn Trace.decode(bytes: [u8]) -> Trace fails { Error } {
+    let r = Reader.new()
+    let magic = r.take(bytes, 8)?
+    for i in 0..8u64 {
+        if magic[i] != MAGIC[i] {
+            fail bad("not a trace file")
+        }
+    }
+    let format = r.u32(bytes)?
+    let state_ver = r.u32(bytes)?
+    if format != FORMAT_VERSION || state_ver != STATE_VERSION {
+        fail bad("format ${format} state ${state_ver}; this build reads format ${FORMAT_VERSION} state ${STATE_VERSION}")
+    }
+    let case = get_case(mut r, bytes)?
+    let engine_name = r.str_val(bytes)?
+    let n = r.count(bytes, 4 * WORDS + 1)?
+    case.validate_state_count(n)?
+    let states = Vec.with_capacity<TickState>(n)
+    let prev: [u32; 65] = [0u32; 65]
+    for _ in 0..n {
+        for i in 0..WORDS {
+            prev[i] = prev[i] ^ r.u32(bytes)?
+        }
+        let tag = r.u8(bytes)?
+        let race: Option<Race> = match tag {
+            0 => {
+                if states.is_empty() {
+                    fail bad("first state repeats a race")
+                }
+                states[states.len() - 1].race.clone()
+            },
+            1 => .None,
+            2 => {
+                let checkpoints = r.list(bytes)?
+                let laps = r.u32(bytes)?
+                let finish = r.opt(bytes)?
+                let waypoints = r.list(bytes)?
+                .Some(Race { checkpoints: move checkpoints, laps, finish, waypoints: move waypoints })
+            },
+            _ => fail bad("race tag"),
+        }
+        states.push(TickState.from_words(prev, move race))
+    }
+    if r.i != bytes.len() {
+        fail bad("trailing bytes")
+    }
+    Trace { case: move case, engine: engine_name, states: move states }
+}
+
+pub fn Trace.write(t: Trace, path: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    t.case.validate_state_count(t.states.len())?
+    if (try std.path.parent(path)) is .Ok(parent) {
+        if parent.len() > 0 {
+            let _ = try std.sys.Fs.make_dir_all(parent)
+        }
+    }
+    let raw = t.encode()
+    let compressed = std.compress.zstd.compress(raw.view_of())
+    let len = compressed.len()
+    match try std.sys.Fs.write_atomic(path, compressed.view_of()) {
+        .Ok(_) => len,
+        .Err(_) => fail Error.new("writing ${path}"),
+    }
+}
+
+pub fn Trace.read(path: str) -> Trace needs { std.sys.Fs } fails { Error } {
+    let z = match try std.sys.Fs.read(path) {
+        .Ok(b) => b,
+        .Err(_) => fail Error.new("reading ${path}"),
+    }
+    let raw = match try std.compress.zstd.decompress(z.view_of(), 512 * 1024 * 1024) {
+        .Ok(b) => b,
+        .Err(_) => fail bad("zstd decode failed"),
+    }
+    Trace.decode(raw.view_of())?
+}
+
+fn test_fixture() -> Trace {
+    let states: Vec<TickState> = []
+    for k in 0..5i32 {
+        let s = TickState { race_ms: -20 + 10 * k, ..TickState {} }
+        s.body.position[1] = F32 { raw: 0x7fc00001 }
+        s.body.linear_velocity[2] = F32.new(k.to_f32() * 0.1)
+        s.vehicle.wheels[1].material = 255
+        s.race = match k {
+            0 => .None,
+            1 | 2 => .Some(Race {}),
+            _ => .Some(Race {
+                checkpoints: [30],
+                laps: 0,
+                finish: if k == 4 { .Some(30u32) } else { .None },
+                waypoints: [7],
+            }),
+        }
+        states.push(move s)
+    }
+    let c = engine.session.Controls { gas: 1.0, brake: 0.0, steer: -0.5 }
+    Trace {
+        case: Case {
+            id: "m/rand-1",
+            map: MapRef { file: "m.Map.Gbx", path: "/x/m.Map.Gbx", hash: 9, len: 3, tmx: .Some(42u32) },
+            source: "random:1",
+            t0: -1500,
+            seed: .None,
+            start_ms: -1500,
+            steps: [c, c, c, c],
+        },
+        engine: "test",
+        states: move states,
+    }
+}
+
+test "reject_incomplete_or_extra_states_before_playback" {
+    let counts: [u64; 3] = [0, 4, 6]
+    for ci in 0..3u64 {
+        let n = counts[ci]
+        let t = test_fixture()
+        while t.states.len() > n {
+            let _ = try t.states.pop()
+        }
+        while t.states.len() < n {
+            t.states.push(TickState {})
+        }
+        let encoded = t.encode()
+        match try Trace.decode(encoded.view_of()) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.message.contains("one state per step"),
+        }
+    }
+}
+
+test "reject_invalid_tags_and_counts_before_allocation" {
+    let b1: [u8; 5] = [2, 0, 0, 0, 0]
+    let r1 = Reader.new()
+    assert (try r1.opt(b1)) is .Err(_)
+    let b2: [u8; 4] = [255, 255, 255, 255]
+    let r2 = Reader.new()
+    assert (try r2.list(b2)) is .Err(_)
+}
+
+test "trace_round_trips_with_nan_bits_and_race_changes" {
+    let t = test_fixture()
+    let bytes = t.encode()
+    assert Trace.decode(bytes.view_of())? == t
+    assert (try Trace.decode(bytes.view_of()[0..bytes.len() - 1])) is .Err(_)
+    let other = bytes.clone()
+    other[8] = 99
+    match try Trace.decode(other.view_of()) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message.contains("format 99"),
+    }
+}

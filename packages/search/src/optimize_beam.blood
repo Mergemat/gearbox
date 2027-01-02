@@ -1,0 +1,268 @@
+namespace search.optimize
+
+const BEAM_ACTIONS: u64 = 11
+const BEAM_WIDTH: u64 = 12
+const BEAM_CHUNK: u64 = 10
+const REBUILD_TICKS: u64 = 400
+
+pub fn beam_relative_cost_weight<O: search.session.Origin>(p: Problem<O>) -> f64 {
+    let rollout = p.until - p.range.start
+    let rlen = p.range.len()
+    let capped = if rlen < REBUILD_TICKS { rlen } else { REBUILD_TICKS }
+    let beam = capped * (BEAM_ACTIONS + 1) * BEAM_WIDTH
+    rollout.to_f64() / (rollout.to_f64() + beam.to_f64())
+}
+
+@derive(Copy, Eq, Hash)
+struct BeamKey {
+    px: i32 = 0,
+    py: i32 = 0,
+    pz: i32 = 0,
+    heading: i32 = 0,
+    speed: i32 = 0,
+}
+
+fn beam_key(b: search.Body) -> BeamKey {
+    let v = b.local_velocity()
+    let speed = std.f64.sqrt((v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).to_f64()) * 3.6
+    let r = b.rotation()
+    let heading = std.f64.atan2(r[2].to_f64(), r[8].to_f64()) * (180.0 / std.f64.PI)
+    let p = b.position()
+    BeamKey {
+        px: std.f32.floor(p[0] / 2.0).to_i32(),
+        py: std.f32.floor(p[1] / 2.0).to_i32(),
+        pz: std.f32.floor(p[2] / 2.0).to_i32(),
+        heading: std.f64.floor(heading / 15.0).to_i32(),
+        speed: std.f64.floor(speed / 5.0).to_i32(),
+    }
+}
+
+fn body_all_finite_beam(b: search.Body) -> bool {
+    for i in 0..22u64 {
+        if !std.f32.is_finite(b.values[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn step_chunk(
+    mut n: engine.session.Session,
+    route: search.target.Route,
+    t_in: search.target.Tracker,
+    a: engine.session.Controls,
+    len: u64,
+) -> Option<(search.target.Tracker, search.Body, u64)> {
+    let t = t_in.clone()
+    let last_body = search.Body {}
+    let has_body = false
+    for s in 0..len {
+        n.step(a)
+        let .Some(st) = n.try_body() else { return .None }
+        let body = search.Body.from_state(st)
+        if !body_all_finite_beam(body) {
+            return .None
+        }
+        last_body = body
+        has_body = true
+        t.observe(route, n, body)
+        if t.done(route) {
+            return .Some((t, body, s + 1))
+        }
+    }
+    if has_body {
+        return .Some((t, last_body, len))
+    }
+    let .Some(st) = n.try_body() else { return .None }
+    .Some((t, search.Body.from_state(st), len))
+}
+
+struct BeamNode {
+    state: engine.session.Savestate = engine.session.Savestate {},
+    t: search.target.Tracker = search.target.Tracker {},
+    line: Vec<engine.session.Controls> = [],
+}
+
+struct BeamKid {
+    score: search.target.Score = search.target.Score.Moment { held: false, value: 0.0, tie: 0.0, presses: 0 },
+    si: u64 = 0,
+    ai: u64 = 0,
+    key: BeamKey = BeamKey {},
+}
+
+fn clamp_f32_beam(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+fn reach<O: search.session.Origin>(
+    p: Problem<O>,
+    mut n: engine.session.Session,
+    base_saved: engine.session.Savestate,
+    route: search.target.Route,
+    parent: Line,
+    k: u64,
+) -> Option<search.target.Tracker> fails { search.Error } {
+    let t = search.target.Tracker {}
+    let pos_opt: Option<u64> = .None
+    let i = parent.marks.len()
+    while i > 0 {
+        i = i - 1
+        if parent.marks[i].k <= k {
+            pos_opt = .Some(i)
+            break
+        }
+    }
+    match pos_opt {
+        .Some(pos) => {
+            n.restore(parent.marks[pos].state)
+            let .Some(tr) = parent.marks[pos].tracker() else {
+                fail search.Error.new("expected a route mark")
+            }
+            t = tr
+        },
+        .None => {
+            p.reset_on(mut n, base_saved, parent.placement)?
+            if n.try_body() is .Some(b) {
+                t.observe(route, n, search.Body.from_state(b))
+            }
+        },
+    }
+    let start_tick_res = try p.start.tick(n.race_ms())
+    let start_tick = match start_tick_res {
+        .Ok(v) => v,
+        .Err(e) => fail search.Error.new(e.message),
+    }
+    for j in start_tick..k {
+        if t.done(route) {
+            return .None
+        }
+        n.step(parent.inputs.controls[j])
+        let .Some(b) = n.try_body() else { return .None }
+        t.observe(route, n, search.Body.from_state(b))
+    }
+    .Some(t)
+}
+
+pub fn beam_rebuild<O: search.session.Origin>(
+    route: search.target.Route,
+    p: Problem<O>,
+    mut n: engine.session.Session,
+    base_saved: engine.session.Savestate,
+    parent: Line,
+    mut c: Vec<engine.session.Controls>,
+    k: u64,
+    mut rng: std.rand.Rng,
+    stop: std.sync.Atomic<bool>,
+) fails { search.Error } {
+    let .Some(t0) = reach(p, mut n, base_saved, route, parent, k)? else { return }
+    if t0.done(route) {
+        return
+    }
+    let end = if k + REBUILD_TICKS < p.range.end { k + REBUILD_TICKS } else { p.range.end }
+    let jitter = rng.range_f32(-0.25, 0.25)
+    let base_steers: [f32; 5] = [-1.0, -0.5, 0.0, 0.5, 1.0]
+    let actions: Vec<engine.session.Controls> = Vec.with_capacity(BEAM_ACTIONS)
+    for i in 0..5u64 {
+        let s = clamp_f32_beam(base_steers[i] + jitter, -1.0, 1.0)
+        actions.push(engine.session.Controls { gas: 1.0, brake: 0.0, steer: s })
+    }
+    for i in 0..5u64 {
+        let s = clamp_f32_beam(base_steers[i] + jitter, -1.0, 1.0)
+        actions.push(engine.session.Controls { gas: 0.0, brake: 1.0, steer: s })
+    }
+    actions.push(engine.session.Controls {})
+
+    let beam: Vec<BeamNode> = [BeamNode { state: n.save(), t: t0, line: [] }]
+    let j = k
+    let finished_score: Option<search.target.Score> = .None
+    let finished_line: Vec<engine.session.Controls> = []
+
+    while j < end && !beam.is_empty() && finished_score.is_none() {
+        let rem = end - j
+        let len = if BEAM_CHUNK < rem { BEAM_CHUNK } else { rem }
+        let kids: Vec<BeamKid> = []
+        for si in 0..beam.len() {
+            if stop.load(std.sync.Ordering.Relaxed) {
+                return
+            }
+            for ai in 0..actions.len() {
+                n.restore(beam[si].state)
+                let .Some((t1, body, steps)) = step_chunk(mut n, route, beam[si].t, actions[ai], len) else {
+                    continue
+                }
+                let score = route.rank(t1, n, body)
+                if t1.done(route) {
+                    let is_better = match finished_score {
+                        .Some(prev) => score.quality_cmp(prev) > 0,
+                        .None => true,
+                    }
+                    if is_better {
+                        let ln = beam[si].line.clone()
+                        for _ in 0..steps {
+                            ln.push(actions[ai])
+                        }
+                        finished_score = .Some(score)
+                        finished_line = ln
+                    }
+                    continue
+                }
+                kids.push(BeamKid { score, si, ai, key: beam_key(body) })
+            }
+        }
+        if finished_score.is_some() {
+            break
+        }
+        kids.sort_by(|a, b| {
+            let c1 = b.score.quality_cmp(a.score)
+            if c1 < 0 {
+                std.Ordering.Less
+            } else if c1 > 0 {
+                std.Ordering.Greater
+            } else if a.si < b.si {
+                std.Ordering.Less
+            } else if a.si > b.si {
+                std.Ordering.Greater
+            } else if a.ai < b.ai {
+                std.Ordering.Less
+            } else if a.ai > b.ai {
+                std.Ordering.Greater
+            } else {
+                std.Ordering.Equal
+            }
+        })
+        let seen: Set<BeamKey> = Set.new()
+        let next_beam: Vec<BeamNode> = Vec.with_capacity(BEAM_WIDTH)
+        for ki in 0..kids.len() {
+            if next_beam.len() >= BEAM_WIDTH {
+                break
+            }
+            if !seen.insert(kids[ki].key) {
+                continue
+            }
+            let si = kids[ki].si
+            let ai = kids[ki].ai
+            n.restore(beam[si].state)
+            let .Some((t1, _, _)) = step_chunk(mut n, route, beam[si].t, actions[ai], len) else {
+                continue
+            }
+            let ln = beam[si].line.clone()
+            for _ in 0..len {
+                ln.push(actions[ai])
+            }
+            next_beam.push(BeamNode { state: n.save(), t: t1, line: ln })
+        }
+        beam = move next_beam
+        j = j + len
+    }
+
+    let chosen: Vec<engine.session.Controls> = if finished_score.is_some() {
+        finished_line
+    } else if !beam.is_empty() {
+        beam[0].line.clone()
+    } else {
+        []
+    }
+    for idx in 0..chosen.len() {
+        c[k + idx] = chosen[idx]
+    }
+}

@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use gearbox_engine::collision::{Lists, QueryFilter, Ray};
-use gearbox_engine::shape::Geometry;
 use gearbox_engine::{Session, Vec3};
 use gearbox_net::cloud::{self, FEATURES};
 use gearbox_net::observe::DOTS_START;
@@ -98,7 +97,7 @@ fn drive(
 ) {
     let mut out = vec![0.0; if let Watch::Observe(len) = watch { len } else { LEN_V12 }];
     for tick in 0..record.run.controls.len() + 100 {
-        if session.race_ms() >= 0 && tick % PERIOD as usize == 0 && session.vehicle().body != u32::MAX {
+        if session.race_ms() >= 0 && tick % PERIOD as usize == 0 && session.try_body().is_some() {
             let started = Instant::now();
             match watch {
                 Watch::Observe(_) => observe(&session, course, ground, &mut out),
@@ -144,10 +143,8 @@ impl Tally {
         // The surface under the car: a ray down the car's own up axis, as the wheels touch it.
         let down = body.rot * Vec3::new(0.0, -3.0, 0.0);
         let filter = QueryFilter { lists: Lists::SURFACES, layers: 0x12_8002, ..QueryFilter::default() };
-        let geometry = Geometry::new(&session.world, &session.state);
         let ray = Ray { origin: body.pos, direction: down };
-        let Some(hit) = session.state.collision_world[session.config.manager].raycast(geometry, ray, filter)
-        else {
+        let Some(hit) = session.raycast(ray, filter) else {
             return;
         };
         let contact = body.pos + down * hit.fraction;

@@ -1,0 +1,426 @@
+namespace packs.visual
+
+fn texture_role(s: str) -> TextureRole {
+    let name = std.text.ascii_lower_str(s)
+    if name.contains("normal") || name == "n" || name.ends_with("_n.dds") {
+        .Normal
+    } else if name.contains("diffuse")
+        || name.contains("albedo")
+        || name.contains("basecolor")
+        || name == "d"
+        || name == "basediffuse"
+        || name.ends_with("_d.dds")
+    {
+        .Albedo
+    } else if name.contains("specular")
+        || name.contains("roughness")
+        || name.contains("roughmetal")
+        || name == "s"
+        || name.ends_with("_s.dds")
+    {
+        .Specular
+    } else if name.contains("emiss") || name.contains("illum") || name == "i" || name.ends_with("_i.dds") {
+        .Emissive
+    } else {
+        .Other
+    }
+}
+
+fn has_texture_binding(list: [TextureBinding], texture: u64, sampler: str) -> bool {
+    for i in 0..list.len() {
+        if list[i].texture == texture && list[i].sampler == sampler {
+            return true
+        }
+    }
+    false
+}
+
+fn sort_dedup_strs(mut list: Vec<str>) {
+    list.sort()
+    let w: u64 = 0
+    for i in 0..list.len() {
+        if w == 0 || list[i] != list[w - 1] {
+            if w != i {
+                list.swap(w, i)
+            }
+            w = w + 1
+        }
+    }
+    while list.len() > w {
+        let _ = try list.pop()
+    }
+}
+
+pub fn VisualCache.material(
+    mut c: VisualCache,
+    path: str,
+) -> u64 needs { std.sys.Fs } fails { packs.Error } {
+    let key = norm(path)
+    if c.material_ids.lookup(key) is .Some(i) {
+        return i
+    }
+    let b = c.read(path)?
+    let ids: Option<packs.material.MaterialIds> = match try packs.material.material_ids(b.view_of()) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+    let mat = Material {
+        name: path.clone(),
+        surface_id: match ids {
+            .Some(v) => .Some(v.surface),
+            .None => .None,
+        },
+        gameplay_id: match ids {
+            .Some(v) => .Some(v.gameplay),
+            .None => .None,
+        },
+        ..Material.default()
+    }
+    let seen = Set.new<str>()
+    c.texture_graph(path, mut mat, 0, mut seen)?
+    let i = c.materials.len()
+    c.materials.push(move mat)
+    c.material_ids.insert(key, i)
+    i
+}
+
+fn VisualCache.texture_graph(
+    mut c: VisualCache,
+    path: str,
+    mut mat: Material,
+    depth: u64,
+    mut seen: Set<str>,
+) needs { std.sys.Fs } fails { packs.Error } {
+    if depth >= 24 {
+        fail packs.err("material graph recursion")
+    }
+    if !seen.insert(norm(path)) {
+        return
+    }
+    let b = c.read(path)?
+    let l = packs.nodes.layout(b.view_of())?
+    let ctx = packs.prefab.Ctx.new(b.view_of(), l, path)
+    let bitmap_usage: Option<u8> = .None
+    if ctx.layout.head.class_id == 0x09011000 {
+        let chunk_ids: [u32; 4] = [0x09011014, 0x09011015, 0x09011018, 0x09011022]
+        for ci in 0..4u64 {
+            if (try vis_chunk(ctx, ctx.layout.head.body_start, chunk_ids[ci])) is .Ok(p) {
+                let r = vis_cursor(ctx.buf.view_of(), p)?
+                let _ = ctx.noderef_skip(mut r)?
+                let word = try {
+                    r.u32()?
+                } catch {
+                    gbx.Error { msg } => fail packs.err(msg),
+                }
+                bitmap_usage = .Some(((word >> 8) & 0xFF).to_u8())
+                break
+            }
+        }
+    }
+    let named = Map.new<str, str>()
+    for ni in 0..ctx.layout.nodes.len() {
+        let n = ctx.layout.nodes[ni]
+        if n.class_id != 0x0903a000 {
+            continue
+        }
+        let ids2: [u32; 2] = [0x0903a013, 0x0903a006]
+        for ci in 0..2u64 {
+            let id = ids2[ci]
+            let .Ok(p) = try vis_chunk(ctx, n.start, id) else {
+                continue
+            }
+            let r = vis_cursor(ctx.buf.view_of(), p)?
+            try {
+                if id == 0x0903a013 {
+                    let _ = r.u32()?
+                }
+                let count = r.len()?
+                for _ in 0..count {
+                    let (raw, name) = packs.crystal.id(mut r)?
+                    let _ = r.u32()?
+                    let reference = ctx.noderef_skip(mut r)?
+                    if reference is .External(ext_p) {
+                        let nm: str = match name {
+                            .Some(s) => s,
+                            .None => "sampler-id-${vis_hex_u32(raw)}",
+                        }
+                        named.insert(norm(ext_p), nm)
+                    }
+                    if id == 0x0903a013 {
+                        r.skip(8)?
+                    }
+                }
+            } catch {
+                gbx.Error { msg } => fail packs.err(msg),
+                _ => ?,
+            }
+        }
+    }
+    let refs: Vec<str> = []
+    let rkeys = ctx.layout.head.ref_files.keys_view()
+    for i in 0..rkeys.len() {
+        if ctx.layout.head.ref_path(path, rkeys[i]) is .Some(rp) {
+            refs.push(rp)
+        }
+    }
+    sort_dedup_strs(mut refs)
+    for ri in 0..refs.len() {
+        let p = refs[ri]
+        let lower = norm(p)
+        let sampler: str = match named.lookup(lower) {
+            .Some(s) => s,
+            .None => packs.assets.block_name(p),
+        }
+        let is_tex = lower.ends_with(".dds") || lower.ends_with(".png") || lower.ends_with(".webp")
+        if is_tex {
+            match try c.texture(p) {
+                .Ok(tex_id) => {
+                    let kind = texture_role(sampler)
+                    if kind == .Other {
+                        kind = texture_role(p)
+                    }
+                    if !has_texture_binding(mat.textures.view_of(), tex_id, sampler) {
+                        mat.textures.push(TextureBinding {
+                            sampler,
+                            role: kind,
+                            texture: tex_id,
+                            bitmap_usage,
+                        })
+                    }
+                },
+                .Err(e) => c.report("texture", p, e.msg),
+            }
+        } else {
+            let cid: Option<u32> = match c.packs {
+                .Some(ps) => match ps.find(p) {
+                    .Some(fr) => .Some(ps.paks[fr.pak].files[fr.file].class_id),
+                    .None => .None,
+                },
+                .None => .None,
+            }
+            let is_mat_node = match cid {
+                .Some(0x09011000)
+                | .Some(0x09002000)
+                | .Some(0x09079000)
+                | .Some(0x0903a000)
+                | .Some(0x090f0000)
+                | .Some(0x0914c000) => true,
+                _ => false,
+            }
+            if is_mat_node || lower.ends_with(".bitmap.gbx") || lower.ends_with(".mat.gbx") {
+                let child = Material.default()
+                match try c.texture_graph(p, mut child, depth + 1, mut seen) {
+                    .Ok(()) => {
+                        for bi in 0..child.textures.len() {
+                            let binding = child.textures[bi].clone()
+                            if named.contains(lower) {
+                                if !sampler.starts_with("sampler-id-") {
+                                    binding.role = texture_role(sampler)
+                                }
+                                binding.sampler = sampler.clone()
+                            }
+                            if !has_texture_binding(mat.textures.view_of(), binding.texture, binding.sampler) {
+                                mat.textures.push(move binding)
+                            }
+                        }
+                    },
+                    .Err(e) => c.report("material-graph", p, e.msg),
+                }
+            }
+        }
+    }
+}
+
+fn VisualCache.material_ref(
+    mut c: VisualCache,
+    ctx: packs.prefab.Ctx,
+    m: packs.prefab.NodeLink<u64>,
+) -> u64 needs { std.sys.Fs } fails { packs.Error } {
+    match m {
+        .External(p) => c.material_or_diagnostic(p),
+        .Null => c.intern_material("${ctx.path}#null", Material.default()),
+        .Inline(p) => c.inline_material(ctx, p)?,
+        .Earlier(idx) => {
+            let found: Option<u64> = .None
+            for i in 0..ctx.layout.nodes.len() {
+                if ctx.layout.nodes[i].index == idx {
+                    found = .Some(ctx.layout.nodes[i].start)
+                    break
+                }
+            }
+            let .Some(st) = found else {
+                fail packs.err("material node")
+            }
+            c.inline_material(ctx, st)?
+        },
+    }
+}
+
+fn VisualCache.inline_material(
+    mut c: VisualCache,
+    ctx: packs.prefab.Ctx,
+    p: u64,
+) -> u64 needs { std.sys.Fs } fails { packs.Error } {
+    let found: Option<packs.nodes.NodeSpan> = .None
+    for i in 0..ctx.layout.nodes.len() {
+        if ctx.layout.nodes[i].start == p {
+            found = .Some(ctx.layout.nodes[i])
+            break
+        }
+    }
+    let .Some(n) = found else {
+        fail packs.err("inline material")
+    }
+    if n.class_id == 0x090fd000 {
+        return c.user_material(ctx, p)?
+    }
+    let .Some(end) = n.end else {
+        fail packs.err("material end")
+    }
+    let ids: Option<packs.material.MaterialIds> = match try packs.material.material_ids(ctx.buf[p..end]) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+    c.intern_material(
+        "${ctx.path}#material$p",
+        Material {
+            surface_id: match ids {
+                .Some(v) => .Some(v.surface),
+                .None => .None,
+            },
+            gameplay_id: match ids {
+                .Some(v) => .Some(v.gameplay),
+                .None => .None,
+            },
+            ..Material.default()
+        },
+    )
+}
+
+fn VisualCache.material_or_diagnostic(
+    mut c: VisualCache,
+    path: str,
+) -> u64 needs { std.sys.Fs } {
+    match try c.material(path) {
+        .Ok(i) => i,
+        .Err(e) => {
+            c.report("material", path, e.msg)
+            c.intern_material(path.clone(), Material.default())
+        },
+    }
+}
+
+fn VisualCache.named_material(mut c: VisualCache, name: str) -> u64 {
+    c.intern_material(name.clone(), Material { name: name.clone(), ..Material.default() })
+}
+
+fn VisualCache.intern_unassigned(mut c: VisualCache, path: str) -> u64 {
+    c.intern_material("${path}#unassigned", Material.default())
+}
+
+fn VisualCache.intern_material(mut c: VisualCache, key: str, move mat: Material) -> u64 {
+    let k = norm(key)
+    if c.material_ids.lookup(k) is .Some(i) {
+        return i
+    }
+    if mat.name.is_empty() {
+        mat.name = k.clone()
+    }
+    let i = c.materials.len()
+    c.materials.push(move mat)
+    c.material_ids.insert(k, i)
+    i
+}
+
+fn VisualCache.user_material(
+    mut c: VisualCache,
+    ctx: packs.prefab.Ctx,
+    start: u64,
+) -> u64 needs { std.sys.Fs } fails { packs.Error } {
+    let key = "${ctx.path}#user$start"
+    if c.material_ids.lookup(norm(key)) is .Some(i) {
+        return i
+    }
+    let r = vis_cursor(ctx.buf.view_of(), start)?
+    try {
+        if r.u32()? != 0x090fd000 {
+            fail packs.err("user material chunk")
+        }
+        let version = r.u32()?
+        if version < 10 || version > 11 {
+            fail packs.err("user material version $version")
+        }
+        let game = version >= 11 && r.bool8()?
+        let (_, name) = packs.crystal.id(mut r)?
+        let (_, model) = packs.crystal.id(mut r)?
+        let base = r.string()?
+        let surface_id: Option<u8> = .Some(r.u8()?)
+        let gameplay_id: Option<u8> = .Some(r.u8()?)
+        let link: Option<str> = if game || version == 10 {
+            .Some(r.string()?)
+        } else {
+            let (_, lnk) = packs.crystal.id(mut r)?
+            lnk
+        }
+        let mat = Material {
+            name: match name {
+                .Some(s) => s,
+                .None => key.clone(),
+            },
+            surface_id,
+            gameplay_id,
+            ..Material.default()
+        }
+        let n_params = r.len()?
+        for _ in 0..n_params {
+            let _ = packs.crystal.id(mut r)?
+            let _ = packs.crystal.id(mut r)?
+            let _ = r.u32()?
+        }
+        let n_colors = r.len()?
+        let colors = Vec.with_capacity<i32>(n_colors)
+        for _ in 0..n_colors {
+            colors.push(r.i32()?)
+        }
+        if colors.len() == 3 {
+            let ok = true
+            for ci in 0..3u64 {
+                if colors[ci] < 0 || colors[ci] > 255 {
+                    ok = false
+                }
+            }
+            if ok {
+                mat.base_color = .Some([
+                    colors[0].to_f32() / 255.0,
+                    colors[1].to_f32() / 255.0,
+                    colors[2].to_f32() / 255.0,
+                    1.0,
+                ])
+            }
+        }
+        let has_link = false
+        if link is .Some(lnk) {
+            if !lnk.is_empty() {
+                has_link = true
+                let p = packs.material.material_link_path(lnk)
+                match try c.material(p) {
+                    .Ok(i) => {
+                        mat.textures = c.materials[i].textures.clone()
+                    },
+                    .Err(e) => c.report("user-material", key, "link $p: ${e.msg}"),
+                }
+            }
+        }
+        if !has_link && !base.is_empty() {
+            c.report(
+                "user-material",
+                key,
+                "custom texture base $base, model $model; user texture slots not decoded",
+            )
+        }
+        c.intern_material(key, move mat)
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}

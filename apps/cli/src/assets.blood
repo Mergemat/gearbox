@@ -1,0 +1,383 @@
+namespace gearbox_cli.assets
+
+pub const USAGE: str = "usage: gearbox assets <command>   (on the packs of `gearbox setup` or --game)\n\n  gltf <map> <out.glb>                     visual map + car export\n  gltf-car <CarSport|CarSnow|CarRally|CarDesert> <out.glb>\n  extract <out> [pak filter...]            crawl packs into an asset dir\n  verify <extract/GameData>                decoding vs the game's extraction\n  check [pak filter]                       decode every file, summarise\n  find <game path>                         pack, key, index of a file\n  paths [substring]                        game paths of all packed files\n  cat <game path> <out>                    decode one file by game path\n  unpack <pak> <key> <index> <out> [ref]   decode one file\n  embedded <map> <path substring> <out>    a file embedded in a map\n  list <pak> [key]                         file table\n  info <pak>...                            pack headers"
+
+fn parse_car(name: str) -> engine.vehicle.Car fails { gearbox_cli.Error } {
+    match engine.vehicle.Car.from_name(name) {
+        .Some(c) => c,
+        .None => fail gearbox_cli.Error.new("unknown car $name"),
+    }
+}
+
+fn hex_bytes(b: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(b.len() * 2)
+    for i in 0..b.len() {
+        let v = b[i].to_u64()
+        out.push_byte(digits.byte(v >> 4))
+        out.push_byte(digits.byte(v & 0xF))
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+fn hex_u32_8(v: u32) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(8)
+    let shift: u32 = 28
+    for _ in 0..8u64 {
+        out.push_byte(digits.byte(((v >> shift) & 0xF).to_u64()))
+        if shift >= 4 { shift = shift - 4 }
+    }
+    (try out.to_str()).ok() ?? "00000000"
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 { .Some(b - 48) }
+    else if b >= 65 && b <= 70 { .Some(b - 55) }
+    else if b >= 97 && b <= 102 { .Some(b - 87) }
+    else { .None }
+}
+
+fn parse_key(s: str) -> [u8; 16] fails { gearbox_cli.Error } {
+    if s.len() != 32 {
+        fail gearbox_cli.Error.new("key must be 32 hex digits")
+    }
+    let k: [u8; 16] = [0; 16]
+    for i in 0..16u64 {
+        let .Some(hi) = hex_nibble(s.byte(2 * i)) else { fail gearbox_cli.Error.new("key must be 32 hex digits") }
+        let .Some(lo) = hex_nibble(s.byte(2 * i + 1)) else { fail gearbox_cli.Error.new("key must be 32 hex digits") }
+        k[i] = (hi << 4) | lo
+    }
+    k
+}
+
+fn starts_with_gbx(b: [u8]) -> bool {
+    b.len() >= 3 && b[0] == 71 && b[1] == 66 && b[2] == 88
+}
+
+fn ends_with_facade(b: [u8]) -> bool {
+    let n = b.len()
+    n >= 4 && b[n - 4] == 0x01 && b[n - 3] == 0xde && b[n - 2] == 0xca && b[n - 1] == 0xfa
+}
+
+fn write_asset(path: str, bytes: [u8]) -> u64 needs { std.sys.Fs } fails { gearbox_cli.Error } {
+    let to_write: Vec<u8> = if starts_with_gbx(bytes) {
+        match try packs.embedded.plain_gbx(bytes) {
+            .Ok(p) => p,
+            .Err(e) => fail gearbox_cli.Error.new(e.msg),
+        }
+    } else {
+        let v = Vec.with_capacity<u8>(bytes.len())
+        for i in 0..bytes.len() { v.push(bytes[i]) }
+        v
+    }
+    let n = to_write.len()
+    match try std.sys.Fs.write(path, to_write) {
+        .Ok(_) => {},
+        .Err(_) => fail gearbox_cli.Error.new("writing $path"),
+    }
+    n
+}
+
+fn locate_game(game: Option<str>) -> packs.install.Game needs { std.sys.Fs, std.sys.Env } fails { gearbox_cli.Error } {
+    match try packs.install.Game.locate(game) {
+        .Ok(g) => g,
+        .Err(e) => fail gearbox_cli.Error.new(e.msg),
+    }
+}
+
+fn walk_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { gearbox_cli.Error } {
+    let entries = match try std.sys.Fs.list(dir) {
+        .Ok(es) => es,
+        .Err(_) => fail gearbox_cli.Error.new("reading $dir"),
+    }
+    for e in entries {
+        let p = std.path.join(dir, e.name)
+        if e.kind == std.sys.FileKind.Dir {
+            walk_files(p, mut out)?
+        } else if e.kind == std.sys.FileKind.File {
+            out.push(p)
+        }
+    }
+}
+
+fn file_basename(path: str) -> str {
+    match try std.path.file_name(path) {
+        .Ok(n) => n,
+        .Err(_) => path.clone(),
+    }
+}
+
+fn verify(packs_dir: str, gamedata: str) needs { std.sys.Fs, std.sys.Stdio } fails { gearbox_cli.Error } {
+    let set = match try packs.packs.PackSet.open(packs_dir) {
+        .Ok(s) => s,
+        .Err(e) => fail gearbox_cli.Error.new(e.msg),
+    }
+    let files: Vec<str> = []
+    walk_files(gamedata, mut files)?
+    files.sort_by(|a, b| {
+        let n = if a.len() < b.len() { a.len() } else { b.len() }
+        for i in 0..n {
+            if a.byte(i) != b.byte(i) {
+                return if a.byte(i) < b.byte(i) { std.Ordering.Less } else { std.Ordering.Greater }
+            }
+        }
+        if a.len() < b.len() { std.Ordering.Less } else if a.len() > b.len() { std.Ordering.Greater } else { std.Ordering.Equal }
+    })
+    let prefix = if gamedata.ends_with("/") { gamedata.clone() } else { "$gamedata/" }
+    let stats: Map<str, [u64; 4]> = Map.new()
+    let missing: u64 = 0
+    for f in files {
+        let stripped = if f.starts_with(prefix) { f[prefix.len()..f.len()].clone() } else { f.clone() }
+        let rel = stripped.replace("/", "\\")
+        if rel.ends_with(".DS_Store") {
+            continue
+        }
+        let .Some(r) = set.find(rel) else {
+            missing = missing + 1
+            gearbox_cli.println("MISSING $rel")
+            continue
+        }
+        let pak_name = file_basename(set.paks[r.pak].path)
+        let st = stats.lookup(pak_name) ?? [0u64; 4]
+        let reference = match try std.sys.Fs.read(f) {
+            .Ok(b) => b,
+            .Err(_) => fail gearbox_cli.Error.new("reading $f"),
+        }
+        match try set.read(r) {
+            .Ok(out) => {
+                if out == reference {
+                    st[0] = st[0] + 1
+                } else if reference.len() < out.len() && out.view_of()[0..reference.len()] == reference.view_of() {
+                    st[1] = st[1] + 1
+                } else {
+                    st[2] = st[2] + 1
+                    let m: Option<u64> = .None
+                    let n = if out.len() < reference.len() { out.len() } else { reference.len() }
+                    for k in 0..n {
+                        if out[k] != reference[k] {
+                            m = .Some(k)
+                            break
+                        }
+                    }
+                    gearbox_cli.println("DIFF $rel (${out.len()} vs ${reference.len()} bytes, first diff $m, ends with FACADE01: ours ${ends_with_facade(out.view_of())} reference ${ends_with_facade(reference.view_of())})")
+                }
+            },
+            .Err(e) => {
+                st[3] = st[3] + 1
+                gearbox_cli.println("ERR $rel: ${e.msg}")
+            },
+        }
+        let _ = stats.insert(pak_name, st)
+    }
+    for (p, s) in stats.entries() {
+        gearbox_cli.println("$p: ${s[0]} identical, ${s[1]} reference truncated, ${s[2]} differ, ${s[3]} errors")
+    }
+    gearbox_cli.println("$missing reference files not found in packs")
+}
+
+pub fn run(args: [str], game: Option<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { gearbox_cli.Error } {
+    if args.is_empty() || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
+        gearbox_cli.println(USAGE)
+        return
+    }
+    let cmd = args[0]
+    if cmd == "gltf" && args.len() == 3 {
+        let set = match try locate_game(game)?.open() {
+            .Ok(s) => s,
+            .Err(e) => fail gearbox_cli.Error.new(e.msg),
+        }
+        export_visual(set, VisualModel.Map(args[1].clone()), args[2])?
+        return
+    }
+    if cmd == "gltf-car" && args.len() == 3 {
+        let car = parse_car(args[1])?
+        let set = match try locate_game(game)?.open() {
+            .Ok(s) => s,
+            .Err(e) => fail gearbox_cli.Error.new(e.msg),
+        }
+        export_visual(set, VisualModel.Car(car), args[2])?
+        return
+    }
+    if cmd == "info" && args.len() >= 2 {
+        for i in 1..args.len() {
+            let p = args[i]
+            let pak = match try packs.pak.Pak.open(p, .None) {
+                .Ok(v) => v,
+                .Err(e) => fail gearbox_cli.Error.new(e.msg),
+            }
+            gearbox_cli.println("$p: v${pak.version} flags ${pak.header_flags} header max ${pak.header_max_size} title ${pak.title_id} subdir ${pak.usage_sub_dir} build ${pak.creation_build_info} checksum ${hex_bytes(pak.checksum)}")
+        }
+        return
+    }
+    if cmd == "list" && (args.len() == 2 || args.len() == 3) {
+        let key: [u8; 16] = if args.len() == 3 { parse_key(args[2])? } else { [0u8; 16] }
+        let pak = match try packs.pak.Pak.open(args[1], .Some(key)) {
+            .Ok(v) => v,
+            .Err(e) => fail gearbox_cli.Error.new(e.msg),
+        }
+        gearbox_cli.println("${pak.folders.len()} folders, ${pak.files.len()} files, flags ${pak.flags}")
+        for i in 0..pak.files.len() {
+            let f = pak.files[i]
+            gearbox_cli.println("$i ${pak.file_path(i)} class ${hex_u32_8(f.class_id)} size ${f.uncompressed_size} comp ${f.compressed_size} off ${f.offset} flags ${f.flags} unk ${f.unknown}")
+        }
+        return
+    }
+    if cmd == "unpack" && (args.len() == 5 || args.len() == 6) {
+        let key = parse_key(args[2])?
+        let idx_opt: Option<u64> = try std.num.parse_u64(args[3])
+        let .Some(index) = idx_opt else { fail gearbox_cli.Error.new("invalid index ${args[3]}") }
+        let pak = match try packs.pak.Pak.open(args[1], .Some(key)) {
+            .Ok(v) => v,
+            .Err(e) => fail gearbox_cli.Error.new(e.msg),
+        }
+        let bytes = match try packs.unpack.unpack(pak, index) {
+            .Ok(b) => b,
+            .Err(e) => fail gearbox_cli.Error.new(e.msg),
+        }
+        let n = bytes.len()
+        let copy = bytes.clone()
+        match try std.sys.Fs.write(args[4], bytes) {
+            .Ok(_) => {},
+            .Err(_) => fail gearbox_cli.Error.new("writing ${args[4]}"),
+        }
+        gearbox_cli.println("$n bytes")
+        if args.len() == 6 {
+            let r = match try std.sys.Fs.read(args[5]) {
+                .Ok(b) => b,
+                .Err(_) => fail gearbox_cli.Error.new("reading ${args[5]}"),
+            }
+            let m: Option<u64> = .None
+            let lim = if copy.len() < r.len() { copy.len() } else { r.len() }
+            for k in 0..lim {
+                if copy[k] != r[k] {
+                    m = .Some(k)
+                    break
+                }
+            }
+            gearbox_cli.println("reference ${r.len()} bytes, first mismatch $m")
+        }
+        return
+    }
+    if cmd == "find" && args.len() == 2 {
+        let set = match try locate_game(game)?.open() {
+            .Ok(s) => s,
+            .Err(e) => fail gearbox_cli.Error.new(e.msg),
+        }
+        let .Some(r) = set.find(args[1]) else { fail gearbox_cli.Error.new("not found") }
+        let pak = set.paks[r.pak]
+        let .Some(k) = pak.key() else { fail gearbox_cli.Error.new("pack has no key") }
+        gearbox_cli.println("${file_basename(pak.path)} ${hex_bytes(k)} ${r.file}")
+        return
+    }
+    if cmd == "check" && (args.len() == 1 || args.len() == 2) {
+        let set = match try locate_game(game)?.open() {
+            .Ok(s) => s,
+            .Err(e) => fail gearbox_cli.Error.new(e.msg),
+        }
+        let filter: Option<str> = if args.len() == 2 { .Some(gearbox_cli.ascii_lower(args[1])) } else { .None }
+        let stats: Map<str, [u64; 3]> = Map.new()
+        let decoded: u64 = 0
+        let failed: u64 = 0
+        for pi in 0..set.paks.len() {
+            let pak_name = file_basename(set.paks[pi].path)
+            if filter is .Some(fl) {
+                if !gearbox_cli.ascii_lower(pak_name).contains(fl) {
+                    continue
+                }
+            }
+            for fi in 0..set.paks[pi].files.len() {
+                let f = set.paks[pi].files[fi]
+                let key = "$pak_name ${hex_u32_8(f.class_id)}"
+                let st = stats.lookup(key) ?? [0u64; 3]
+                let r = packs.packs.FileRef { pak: pi, file: fi }
+                match try set.read(r) {
+                    .Ok(b) => {
+                        let ok = !starts_with_gbx(b.view_of()) || ends_with_facade(b.view_of())
+                        if ok { st[0] = st[0] + 1 } else { st[1] = st[1] + 1 }
+                        decoded = decoded + 1
+                    },
+                    .Err(e) => {
+                        st[2] = st[2] + 1
+                        failed = failed + 1
+                        gearbox_cli.println("ERR $pak_name ${set.paks[pi].file_path(fi)} class ${hex_u32_8(f.class_id)}: ${e.msg}")
+                    },
+                }
+                let _ = stats.insert(key, st)
+            }
+        }
+        for (k, s) in stats.entries() {
+            gearbox_cli.println("$k: ${s[0]} ok, ${s[1]} no end marker, ${s[2]} errors")
+        }
+        gearbox_cli.println("total: $decoded decoded, $failed failures")
+        if failed != 0 {
+            fail gearbox_cli.Error.new("$failed pack files failed to decode")
+        }
+        return
+    }
+    if cmd == "paths" && (args.len() == 1 || args.len() == 2) {
+        let set = match try locate_game(game)?.open() {
+            .Ok(s) => s,
+            .Err(e) => fail gearbox_cli.Error.new(e.msg),
+        }
+        let sub: Option<str> = if args.len() == 2 { .Some(gearbox_cli.ascii_lower(args[1])) } else { .None }
+        for pi in 0..set.paks.len() {
+            for fi in 0..set.paks[pi].files.len() {
+                let p = set.paks[pi].file_path(fi)
+                let keep = match sub {
+                    .Some(s) => gearbox_cli.ascii_lower(p).contains(s),
+                    .None => true,
+                }
+                if keep {
+                    gearbox_cli.println("${hex_u32_8(set.paks[pi].files[fi].class_id)} $p")
+                }
+            }
+        }
+        return
+    }
+    if cmd == "cat" && args.len() == 3 {
+        let set = match try locate_game(game)?.open() {
+            .Ok(s) => s,
+            .Err(e) => fail gearbox_cli.Error.new(e.msg),
+        }
+        let .Some(r) = set.find(args[1]) else { fail gearbox_cli.Error.new("not found") }
+        let b = match try set.read(r) {
+            .Ok(v) => v,
+            .Err(e) => fail gearbox_cli.Error.new(e.msg),
+        }
+        let n = write_asset(args[2], b.view_of())?
+        gearbox_cli.println("$n bytes")
+        return
+    }
+    if cmd == "embedded" && args.len() == 4 {
+        let bytes = match try std.sys.Fs.read(args[1]) {
+            .Ok(b) => b,
+            .Err(_) => fail gearbox_cli.Error.new("reading ${args[1]}"),
+        }
+        let map = match try gbx.map.Map.parse(bytes.view_of()) {
+            .Ok(m) => m,
+            .Err(e) => fail gearbox_cli.Error.new(e.msg),
+        }
+        for f in map.embedded.files {
+            if f.path.contains(args[2]) {
+                let n = write_asset(args[3], f.data.view_of())?
+                gearbox_cli.println("${f.path} $n bytes")
+                return
+            }
+        }
+        fail gearbox_cli.Error.new("not found")
+    }
+    if cmd == "extract" && args.len() >= 2 {
+        let filters: Vec<str> = []
+        for i in 2..args.len() {
+            filters.push(args[i].clone())
+        }
+        extract(locate_game(game)?.packs, args[1], filters.view_of())?
+        return
+    }
+    if cmd == "verify" && args.len() == 2 {
+        verify(locate_game(game)?.packs, args[1])?
+        return
+    }
+    fail gearbox_cli.Error.new("unknown assets command $cmd\n$USAGE")
+}

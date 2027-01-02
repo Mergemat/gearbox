@@ -1,0 +1,372 @@
+namespace packs.car_aux
+
+@derive(Eq, Show)
+pub struct Aux {
+    pub wheel_impact_max: f32,
+    pub wheel_impact_min: f32,
+    pub body_impact_max: f32,
+    pub body_impact_min: f32,
+    pub curves: Vec<engine.curve.Curve>,
+    pub groups: Vec<Vec<u32>>,
+    pub times: [u32; 4],
+    pub materials: Vec<engine.vehicle.SurfaceMaterial>,
+}
+
+fn head(b: [u8]) -> packs.unpack.GbxHead fails { packs.Error } {
+    match packs.unpack.parse_head(b) {
+        .Some(.Ok(h)) => h,
+        .Some(.Err(e)) => fail e,
+        .None => fail packs.err("truncated car asset"),
+    }
+}
+
+fn chunk(b: [u8], class: u32, id: u32) -> gbx.reader.Reader fails { packs.Error } {
+    let l = packs.nodes.layout(b)?
+    if l.head.class_id != class {
+        fail packs.err("wrong car auxiliary class")
+    }
+    let b0 = (id & 0xFF).to_u8()
+    let b1 = ((id >> 8) & 0xFF).to_u8()
+    let b2 = ((id >> 16) & 0xFF).to_u8()
+    let b3 = ((id >> 24) & 0xFF).to_u8()
+    let matches: Vec<u64> = []
+    if l.head.body_start <= b.len() && b.len() - l.head.body_start >= 4 {
+        let limit = b.len() - 4
+        let p = l.head.body_start
+        while p <= limit {
+            if b[p] == b0 && b[p + 1] == b1 && b[p + 2] == b2 && b[p + 3] == b3 {
+                let inside_child = false
+                for ni in 1..l.nodes.len() {
+                    let n = l.nodes[ni]
+                    if n.start <= p {
+                        if n.end is .Some(e) {
+                            if p < e {
+                                inside_child = true
+                                break
+                            }
+                        }
+                    }
+                }
+                if !inside_child {
+                    matches.push(p)
+                }
+            }
+            p = p + 1
+        }
+    }
+    if matches.len() != 1 {
+        fail packs.err("expected one car chunk $id, got ${matches.len()}")
+    }
+    try {
+        let r = gbx.reader.Reader.new(b)
+        r.skip(matches[0] + 4)?
+        r
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+}
+
+fn curve(mut r: gbx.reader.Reader) -> engine.curve.Curve fails { packs.Error } {
+    try {
+        if r.u32()? != 3 {
+            fail packs.err("car simple curve version")
+        }
+        let n = r.u32()?.to_u64()
+        if n >= 65536 {
+            fail packs.err("car curve count")
+        }
+        let flags = r.u16()?.to_u32()
+        let keys = Vec.with_capacity<engine.curve.Key>(n)
+        for _ in 0..n {
+            let x = r.f32()?
+            let y = r.f32()?
+            keys.push(engine.curve.Key { x, y })
+        }
+        engine.curve.Curve.new(flags, move keys)
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+pub fn selection(ps: packs.packs.PackSet, car: str) -> (str, str) needs { std.sys.Fs } fails { packs.Error } {
+    let own = "Vehicles/Items/Cars/$car.Item.Gbx"
+    let b = ps.read_path(own)?
+    let l = packs.nodes.layout(b.view_of())?
+    let start_opt: Option<u64> = .None
+    for i in 0..l.nodes.len() {
+        if l.nodes[i].class_id == 0x2e01c000 {
+            start_opt = .Some(l.nodes[i].start)
+            break
+        }
+    }
+    let .Some(start) = start_opt else {
+        fail packs.err("VehicleStruct absent")
+    }
+    let ctx = packs.prefab.Ctx.new(b.view_of(), l, own)
+    selection_at(ctx, start)?
+}
+
+pub fn selection_at(ctx: packs.prefab.Ctx, start: u64) -> (str, str) fails { packs.Error } {
+    try {
+        let r = gbx.reader.Reader.new(ctx.buf.view_of())
+        r.skip(start)?
+        if r.u32()? != 0x2e01c000 || r.u32()? != 3 {
+            fail packs.err("unsupported VehicleStruct version")
+        }
+        let model = r.u32()?
+        let visual = r.u32()?
+        if r.u32()? != 0 || r.u32()? != 0 || r.u32()? != gbx.reader.FACADE {
+            fail packs.err("unsupported VehicleStruct extra objects")
+        }
+        let .Some(model_path) = ctx.layout.head.ref_path(ctx.path, model) else {
+            fail packs.err("vehicle physics reference")
+        }
+        let .Some(visual_path) = ctx.layout.head.ref_path(ctx.path, visual) else {
+            fail packs.err("vehicle visual reference")
+        }
+        (model_path, visual_path)
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+pub fn load(
+    ps: packs.packs.PackSet,
+    visual: str,
+    paths: [Option<str>; 2],
+) -> Aux needs { std.sys.Fs } fails { packs.Error } {
+    let b = ps.read_path(visual)?
+    let h = head(b.view_of())?
+    let r = chunk(b.view_of(), 0x090e7000, 0x090e7000)?
+    let shared_path: str = try {
+        if r.u32()? != 18 {
+            fail packs.err("unsupported visual model version")
+        }
+        let idx = r.u32()?
+        let .Some(sp) = h.ref_path(visual, idx) else {
+            fail packs.err("shared visual reference")
+        }
+        sp
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+    let r2 = chunk(b.view_of(), 0x090e7000, 0x090e7002)?
+    let (wheel_impact_max, wheel_impact_min, body_impact_max, body_impact_min): (f32, f32, f32, f32) = try {
+        if r2.u32()? != 5 {
+            fail packs.err("unsupported visual thresholds version")
+        }
+        let wmax = r2.f32()?
+        let wmin = r2.f32()?
+        let bmax = r2.f32()?
+        let bmin = r2.f32()?
+        (wmax, wmin, bmax, bmin)
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+    let sb = ps.read_path(shared_path)?
+    let r3 = chunk(sb.view_of(), 0x090e8000, 0x090e8021)?
+    let curves: Vec<engine.curve.Curve> = try {
+        if r3.u32()? != 5 {
+            fail packs.err("unsupported shared visual curves version")
+        }
+        let cs: Vec<engine.curve.Curve> = []
+        for _ in 0..4u64 {
+            cs.push(curve(mut r3)?)
+        }
+        cs
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+    let r4 = chunk(sb.view_of(), 0x090e8000, 0x090e8012)?
+    let groups: Vec<Vec<u32>> = try {
+        if r4.u32()? != 10 {
+            fail packs.err("material group array version")
+        }
+        let n = r4.u32()?
+        if n >= 256 {
+            fail packs.err("material group count")
+        }
+        let gs: Vec<Vec<u32>> = []
+        for _ in 0..n.to_u64() {
+            let _ = r4.u32()?
+            if r4.u32()? != 0x090e9000 || r4.u32()? != 0x090e9000 {
+                fail packs.err("material group class/chunk")
+            }
+            let count = r4.u32()?
+            if count >= 256 {
+                fail packs.err("material group size")
+            }
+            let ids = Vec.with_capacity<u32>(count.to_u64())
+            for _ in 0..count.to_u64() {
+                ids.push(r4.u32()?)
+            }
+            if r4.u32()? != gbx.reader.FACADE {
+                fail packs.err("material group end")
+            }
+            gs.push(move ids)
+        }
+        gs
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+    let r5 = chunk(sb.view_of(), 0x090e8000, 0x090e8023)?
+    let times: [u32; 4] = try {
+        if r5.u32()? != 1 {
+            fail packs.err("visual impact timers version")
+        }
+        let _ = r5.u32()?
+        let _ = r5.u32()?
+        let t0 = r5.u32()?
+        let t1 = r5.u32()?
+        let t2 = r5.u32()?
+        let t3 = r5.u32()?
+        [t0, t1, t2, t3]
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+    let materials: Vec<engine.vehicle.SurfaceMaterial> = []
+    for pi in 0..2u64 {
+        if paths[pi] is .Some(p) {
+            let mb = ps.read_path(p)?
+            let ms = read_materials(mb.view_of())?
+            for mi in 0..ms.len() {
+                materials.push(ms[mi].clone())
+            }
+        }
+    }
+    Aux {
+        wheel_impact_max,
+        wheel_impact_min,
+        body_impact_max,
+        body_impact_min,
+        curves,
+        groups,
+        times,
+        materials,
+    }
+}
+
+fn read_materials(b: [u8]) -> Vec<engine.vehicle.SurfaceMaterial> fails { packs.Error } {
+    let h = head(b)?
+    if h.class_id != 0x01026000 {
+        fail packs.err("not material RefBuffer")
+    }
+    let r = gbx.reader.Reader.new(b)
+    try {
+        r.skip(h.body_start)?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+    read_materials_body(mut r)?
+}
+
+pub fn read_materials_body(mut r: gbx.reader.Reader) -> Vec<engine.vehicle.SurfaceMaterial> fails { packs.Error } {
+    try {
+        if r.u32()? != 0x01026000
+            || r.u32()? != 0x090f1000
+            || r.u32()? != 1
+            || r.u32()? != 10
+        {
+            fail packs.err("material RefBuffer header")
+        }
+        let n = r.u32()?
+        if n >= 256 {
+            fail packs.err("material count")
+        }
+        let out = Vec.with_capacity<engine.vehicle.SurfaceMaterial>(n.to_u64())
+        for _ in 0..n.to_u64() {
+            out.push(material(mut r)?)
+        }
+        out
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn material(mut r: gbx.reader.Reader) -> engine.vehicle.SurfaceMaterial fails { packs.Error } {
+    try {
+        let _ = r.u32()?
+        if r.u32()? != 0x090f1000 {
+            fail packs.err("material class")
+        }
+        if r.u32()? != 0x090f100f {
+            fail packs.err("material scalar chunk")
+        }
+        let bump_speed_period = r.f32()?
+        let bump_amplitude_scale = r.f32()?
+        if r.u32()? != 0x090f1010 || r.u32()? != 14 {
+            fail packs.err("material v14 chunk")
+        }
+        let speed_limit_scale = r.f32()?
+        let grip_scale = r.f32()?
+        let thrust_scale = r.f32()?
+        let brake_scale = r.f32()?
+        let index = r.u8()?
+        let bump_scale = r.f32()?
+        let bump_limit = r.f32()?
+        r.skip(16)?
+        let rolling_response = r.f32()?
+        let sliding_response = r.f32()?
+        let contact_response = r.f32()?
+        let bumps_enabled = r.u32()?
+        let bump_period_x = r.f32()?
+        let bump_period_z = r.f32()?
+        let lateral_thrust = r.f32()?
+        let lateral_drag = r.f32()?
+        let gripping = r.u32()?
+        let thrust_by_speed = curve(mut r)?
+        let steering_angle_by_speed = curve(mut r)?
+        let steering_visual_rate = r.f32()?
+        let steering_by_speed = curve(mut r)?
+        let grip_by_immersion = curve(mut r)?
+        let immersion_brake_drain = r.f32()?
+        let steering_rate = r.f32()?
+        let pivot_enabled = r.u32()?
+        let thrust_by_alignment = curve(mut r)?
+        let yaw_drag = r.f32()?
+        if r.u32()? != gbx.reader.FACADE {
+            fail packs.err("material end")
+        }
+        engine.vehicle.SurfaceMaterial {
+            speed_limit_scale,
+            thrust_scale,
+            brake_scale,
+            grip_scale,
+            rolling_response,
+            sliding_response,
+            contact_response,
+            lateral_drag,
+            lateral_thrust,
+            yaw_drag,
+            gripping,
+            immersion_brake_drain,
+            steering_rate,
+            steering_visual_rate,
+            pivot_enabled,
+            bump_scale,
+            bump_limit,
+            bumps_enabled,
+            bump_period_x,
+            bump_period_z,
+            index,
+            thrust_by_speed,
+            steering_angle_by_speed,
+            steering_by_speed,
+            grip_by_immersion,
+            thrust_by_alignment,
+            bump_speed_period,
+            bump_amplitude_scale,
+        }
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}

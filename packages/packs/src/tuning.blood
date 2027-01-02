@@ -1,0 +1,355 @@
+namespace packs.tuning
+
+pub const CARS: [(str, str); 4] = [
+    ("CarSport", "Vehicles\\Cars\\CarSport\\TuningsSport.VehicleTunings.Gbx"),
+    ("CarSnow", "Vehicles\\Cars\\CarSnow\\TuningsSnow.VehicleTunings.Gbx"),
+    ("CarRally", "Vehicles\\Cars\\CarRally\\CarRally.VehicleTunings.Gbx"),
+    ("CarDesert", "Vehicles\\Cars\\CarDesert\\DesertCar.VehicleTunings.Gbx"),
+]
+
+const TUNINGS: u32 = 0x090ec000
+const TUNING: u32 = 0x090ed000
+const TUNING_LIST: u32 = 0x090eb000
+const WATER_MODEL: u32 = 0x0915f000
+const MATERIALS: u32 = 0x01026000
+const MAX_ELEMENTS: u64 = 65536
+
+pub struct CarTunings {
+    pub tunings: Vec<engine.vehicle.Tuning>,
+    pub active: u64,
+    priv models: Vec<Models>,
+}
+
+pub fn CarTunings.fluid(t: CarTunings, index: u64) -> engine.water.drag.FluidTuning fails { packs.Error } {
+    if index >= t.models.len() {
+        fail packs.err("missing car water model")
+    }
+    let .Some(owner) = t.models[index].water else {
+        fail packs.err("missing car water model")
+    }
+    t.models[owner].fluid.clone()
+}
+
+pub fn CarTunings.active_materials(t: CarTunings) -> Option<Vec<engine.vehicle.SurfaceMaterial>> {
+    if t.active >= t.models.len() {
+        return .None
+    }
+    t.models[t.active].materials.clone()
+}
+
+struct Models {
+    fluid: engine.water.drag.FluidTuning,
+    water: Option<u64>,
+    materials: Option<Vec<engine.vehicle.SurfaceMaterial>>,
+}
+
+struct Entry {
+    index: u64,
+    tuning: engine.vehicle.Tuning,
+    models: Models,
+}
+
+@derive(Copy, Eq)
+enum Target {
+    Water,
+    Materials,
+    Other,
+}
+
+enum Node {
+    Tuning,
+    Water(u64),
+    Materials(Vec<engine.vehicle.SurfaceMaterial>),
+    Other,
+}
+
+struct Archive {
+    reader: gbx.reader.Reader,
+    layout: packs.nodes.Layout,
+    nodes: Map<u32, Node>,
+    starts: Map<u32, u64>,
+    ids_started: bool,
+}
+
+pub fn decode(buf: [u8]) -> CarTunings fails { packs.Error } {
+    let layout = packs.nodes.layout(buf)?
+    if layout.head.class_id != TUNINGS {
+        fail packs.err("not VehicleTunings")
+    }
+    let reader = gbx.reader.Reader.new(buf)
+    try {
+        reader.skip(layout.head.body_start)?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+    let starts = Map.new<u32, u64>()
+    for i in 0..layout.nodes.len() {
+        starts.insert(layout.nodes[i].index, layout.nodes[i].start)
+    }
+    let archive = Archive {
+        reader: move reader,
+        layout: move layout,
+        nodes: Map.new<u32, Node>(),
+        starts: move starts,
+        ids_started: false,
+    }
+    try {
+        if archive.reader.u32()? != TUNINGS {
+            fail packs.err("VehicleTunings chunk")
+        }
+        if archive.reader.u32()? != 10 {
+            fail packs.err("unsupported VehicleTunings version")
+        }
+        let count = archive.reader.u32()?.to_u64()
+        if count < 1 || count >= 128 {
+            fail packs.err("tuning count $count")
+        }
+        let tunings = Vec.with_capacity<engine.vehicle.Tuning>(count)
+        let models = Vec.with_capacity<Models>(count)
+        for index in 0..count {
+            let node = archive.reader.u32()?
+            if node == std.u32.MAX
+                || archive.nodes.contains(node)
+                || archive.layout.head.refs.contains(node)
+            {
+                fail packs.err("expected unshared tuning node, got $node")
+            }
+            if archive.reader.u32()? != TUNING {
+                fail packs.err("expected car tuning class")
+            }
+            let (tuning, fluid) = constructed()
+            let entry = Entry {
+                index,
+                tuning: move tuning,
+                models: Models { fluid: move fluid, water: .Some(index), materials: .None },
+            }
+            archive.nodes.insert(node, Node.Tuning)
+            archive.chunks(TUNING, mut entry)?
+            tunings.push(move entry.tuning)
+            models.push(move entry.models)
+        }
+        let active = archive.reader.u32()?.to_u64()
+        if active >= count {
+            fail packs.err("active tuning $active / $count")
+        }
+        if archive.reader.u32()? != gbx.reader.FACADE || archive.reader.remaining() != 0 {
+            fail packs.err("VehicleTunings trailing data")
+        }
+        CarTunings { tunings: move tunings, active, models: move models }
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+pub fn load(ps: packs.packs.PackSet, car: str) -> CarTunings needs { std.sys.Fs } fails { packs.Error } {
+    let found: Option<str> = .None
+    for i in 0..4u64 {
+        if CARS[i].0 == car {
+            found = .Some(CARS[i].1)
+            break
+        }
+    }
+    let .Some(file) = found else {
+        fail packs.err("unknown car $car")
+    }
+    let bytes = ps.read_path(file)?
+    decode(bytes.view_of())?
+}
+
+fn Archive.chunks(mut a: Archive, class: u32, mut entry: Entry) fails { packs.Error } {
+    loop {
+        let position = a.reader.pos()
+        let id = try {
+            a.reader.u32()?
+        } catch {
+            gbx.Error { msg } => fail packs.err(msg),
+        }
+        if id == gbx.reader.FACADE {
+            return
+        }
+        let masked = id & (0xfffu32 ^ std.u32.MAX)
+        if masked != class && masked != TUNING_LIST {
+            fail packs.err("unexpected chunk class $id at $position")
+        }
+        a.chunk(id, mut entry)?
+    }
+}
+
+fn Archive.node(mut a: Archive, mut entry: Entry, target: Target) fails { packs.Error } {
+    let index = try {
+        a.reader.u32()?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+    let start_ok = match a.starts.lookup(index) {
+        .Some(start) => start == a.reader.pos() + 4,
+        .None => true,
+    }
+    if index != std.u32.MAX
+        && !a.layout.head.refs.contains(index)
+        && !a.nodes.contains(index)
+        && start_ok
+    {
+        let node = a.new_node(mut entry, target)?
+        a.nodes.insert(index, move node)
+    }
+    match target {
+        Target.Water => {
+            entry.models.water = match a.nodes.lookup(index) {
+                .Some(Node.Water(owner)) => .Some(owner),
+                .Some(Node.Tuning) => fail packs.err("unsupported tuning as water model"),
+                _ => .None,
+            }
+        },
+        Target.Materials => {
+            if a.nodes.lookup(index) is .Some(Node.Materials(materials)) {
+                entry.models.materials = .Some(materials.clone())
+            }
+        },
+        Target.Other => {},
+    }
+}
+
+fn Archive.new_node(mut a: Archive, mut entry: Entry, target: Target) -> Node fails { packs.Error } {
+    let class = try {
+        a.reader.u32()?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+    if class == WATER_MODEL {
+        a.chunks(class, mut entry)?
+        return Node.Water(entry.index)
+    }
+    let start = a.reader.pos()
+    let end_opt: Option<u64> = match a.layout.by_start.lookup(start) {
+        .Some(i) => a.layout.nodes[i].end,
+        .None => .None,
+    }
+    let .Some(end) = end_opt else {
+        fail packs.err("unknown end for tuning node $class at $start")
+    }
+    if end < start {
+        fail packs.err("invalid tuning node span")
+    }
+    let span = end - start
+    let body = try {
+        a.reader.bytes_vec(span)?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+    if class == MATERIALS && target == Target.Materials {
+        let br = gbx.reader.Reader.from_vec(move body)
+        Node.Materials(packs.car_aux.read_materials_body(mut br)?)
+    } else {
+        Node.Other
+    }
+}
+
+fn Archive.node_array(mut a: Archive, mut entry: Entry, versioned: bool) fails { packs.Error } {
+    if versioned {
+        a.version(10)?
+    }
+    let count = try {
+        a.reader.u32()?.to_u64()
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+    if count >= MAX_ELEMENTS {
+        fail packs.err("tuning node array length $count")
+    }
+    for _ in 0..count {
+        a.node(mut entry, Target.Other)?
+    }
+}
+
+fn Archive.version(mut a: Archive, expected: u32) fails { packs.Error } {
+    let version = try {
+        a.reader.u32()?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+    if version != expected {
+        fail packs.err("unsupported tuning chunk version $version")
+    }
+}
+
+fn Archive.id(mut a: Archive) fails { packs.Error } {
+    try {
+        if !a.ids_started {
+            if a.reader.u32()? != 3 {
+                fail packs.err("identifier archive version")
+            }
+            a.ids_started = true
+        }
+        let id = a.reader.u32()?
+        let hi = id & 0xc000_0000
+        if (hi == 0x4000_0000 || hi == 0x8000_0000) && (id & 0x3fff_ffff) == 0 {
+            let _ = a.reader.string()?
+        }
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn Archive.curve_header(mut a: Archive) -> (u64, u32) fails { packs.Error } {
+    a.version(3)?
+    try {
+        let count = a.reader.u32()?.to_u64()
+        if count >= MAX_ELEMENTS {
+            fail packs.err("curve has $count keys")
+        }
+        let flags = a.reader.u16()?.to_u32()
+        (count, flags)
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn Archive.curve(mut a: Archive) -> engine.curve.Curve fails { packs.Error } {
+    let (count, flags) = a.curve_header()?
+    if (flags & engine.curve.CURVE_SPLINE) != 0 {
+        fail packs.err("unsupported spline car tuning curve")
+    }
+    try {
+        let keys = Vec.with_capacity<engine.curve.Key>(count)
+        for _ in 0..count {
+            let x = a.reader.f32()?
+            let y = a.reader.f32()?
+            keys.push(engine.curve.Key { x, y })
+        }
+        engine.curve.Curve.new(flags, move keys)
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+}
+
+fn Archive.skip_curves(mut a: Archive, n: u64) fails { packs.Error } {
+    for _ in 0..n {
+        let (count, _) = a.curve_header()?
+        try {
+            a.reader.skip(count * 8)?
+        } catch {
+            gbx.Error { msg } => fail packs.err(msg),
+        }
+    }
+}
+
+fn Archive.floats(mut a: Archive) -> Vec<f32> fails { packs.Error } {
+    try {
+        let count = a.reader.u32()?.to_u64()
+        if count >= MAX_ELEMENTS {
+            fail packs.err("tuning array has $count elements")
+        }
+        let out = Vec.with_capacity<f32>(count)
+        for _ in 0..count {
+            out.push(a.reader.f32()?)
+        }
+        out
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}

@@ -1,0 +1,131 @@
+namespace engine.dyna
+
+const MAT3_ZERO: engine.math.Mat3 = engine.math.Mat3 {
+    rows: [engine.math.VEC3_ZERO, engine.math.VEC3_ZERO, engine.math.VEC3_ZERO],
+}
+
+@derive(Copy, Eq, Show)
+pub struct DynaBody {
+    pub flags: SolverFlags = SOLVER_FLAGS_EMPTY,
+    pub added_mass: f32 = 0.0,
+    pub coefficient: f32 = 0.0,
+    pub has_pre_collision_callback: bool = false,
+    pub parent: u32 = 0,
+    pub parent_slot: u32 = 0,
+}
+
+pub const DYNA_BODY_DEFAULT: DynaBody = DynaBody {
+    flags: SOLVER_FLAGS_EMPTY,
+    added_mass: 0.0,
+    coefficient: 0.0,
+    has_pre_collision_callback: false,
+    parent: 0,
+    parent_slot: 0,
+}
+
+@inline
+pub fn DynaBody.default() -> DynaBody {
+    DYNA_BODY_DEFAULT
+}
+
+@derive(Copy, Eq, Show)
+pub struct BodyState {
+    pub rot: engine.math.Mat3 = engine.math.MAT3_IDENTITY,
+    pub pos: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub quat: engine.math.Quat = engine.math.QUAT_IDENTITY,
+    pub vel: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub ang_vel: engine.math.Vec3 = engine.math.VEC3_ZERO,
+}
+
+pub const BODY_STATE_DEFAULT: BodyState = BodyState {
+    rot: engine.math.MAT3_IDENTITY,
+    pos: engine.math.VEC3_ZERO,
+    quat: engine.math.QUAT_IDENTITY,
+    vel: engine.math.VEC3_ZERO,
+    ang_vel: engine.math.VEC3_ZERO,
+}
+
+@inline
+pub fn BodyState.default() -> BodyState {
+    BODY_STATE_DEFAULT
+}
+
+@derive(Copy, Eq, Show)
+pub struct BodyInertia {
+    pub diagonal: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub inverse_mass: f32 = 0.0,
+}
+
+pub const BODY_INERTIA_DEFAULT: BodyInertia = BodyInertia {
+    diagonal: engine.math.VEC3_ZERO,
+    inverse_mass: 0.0,
+}
+
+@inline
+pub fn BodyInertia.default() -> BodyInertia {
+    BODY_INERTIA_DEFAULT
+}
+
+@derive(Copy, Eq, Show)
+pub struct BodyIndex {
+    pub rest_since: u32 = 0,
+    pub index: u16 = 0,
+    pub wake_disabled: u8 = 0,
+}
+
+pub const BODY_INDEX_DEFAULT: BodyIndex = BodyIndex {
+    rest_since: 0,
+    index: 0,
+    wake_disabled: 0,
+}
+
+@inline
+pub fn BodyIndex.default() -> BodyIndex {
+    BODY_INDEX_DEFAULT
+}
+
+@derive(Copy, Eq, Show)
+pub struct ForceAcc {
+    pub force: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub torque: engine.math.Vec3 = engine.math.VEC3_ZERO,
+}
+
+pub const FORCE_ACC_DEFAULT: ForceAcc = ForceAcc {
+    force: engine.math.VEC3_ZERO,
+    torque: engine.math.VEC3_ZERO,
+}
+
+@inline
+pub fn ForceAcc.default() -> ForceAcc {
+    FORCE_ACC_DEFAULT
+}
+
+@derive(Copy, Eq, Show)
+pub struct DynaModel {
+    pub mass: f32 = 0.0,
+    pub inverse_inertia_matrix: engine.math.Mat3 = MAT3_ZERO,
+    pub center_x: f32 = 0.0,
+    pub center_y: f32 = 0.0,
+    pub center_z: f32 = 0.0,
+    pub max_angular_velocity: f32 = 0.0,
+    pub externally_simulated: u32 = 0,
+    pub substep_distance: f32 = 0.0,
+    pub kind: u8 = 0,
+}
+
+pub const DYNA_MODEL_DEFAULT: DynaModel = DynaModel {
+    mass: 0.0,
+    inverse_inertia_matrix: MAT3_ZERO,
+    center_x: 0.0,
+    center_y: 0.0,
+    center_z: 0.0,
+    max_angular_velocity: 0.0,
+    externally_simulated: 0,
+    substep_distance: 0.0,
+    kind: 0,
+}
+
+@inline
+pub fn DynaModel.default() -> DynaModel {
+    DYNA_MODEL_DEFAULT
+}

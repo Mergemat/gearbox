@@ -1,0 +1,124 @@
+namespace engine.water.buoyancy
+
+const LOG10_2: f32 = 0.30103
+const FRICTION_NUMERATOR: f32 = 0.075
+const MIN_TRIANGLE_CROSS_SQUARED: f32 = 1.0000001e-6
+
+@derive(Copy, Eq, Show)
+pub struct Triangle {
+    pub vertices: [engine.math.Vec3; 3] = [engine.math.VEC3_ZERO, engine.math.VEC3_ZERO, engine.math.VEC3_ZERO],
+    pub normal: engine.math.Vec3 = engine.math.VEC3_ZERO,
+}
+
+pub trait Geometry {
+    fn height(mut g: Self, grid: engine.water.surface.SurfaceGrid, point: engine.math.Vec3) -> f32
+    fn split_horizontal(mut g: Self, triangle: Triangle, remaining: u64) -> ([Triangle; 2], u64)
+}
+
+pub fn water_grid(water: engine.world_water.Water, bounds: engine.math.Aabb) -> Option<engine.water.surface.SurfaceGrid> {
+    let half_height = std.f32.abs(bounds.half.y)
+    let point = engine.math.Vec3.new(bounds.center.x, bounds.center.y - half_height, bounds.center.z)
+    let res = engine.water.query(water, point, half_height + half_height, true)
+    if !res.hit {
+        return .None
+    }
+    .Some(engine.water.surface.SurfaceGrid.flat(
+        [bounds.center.x, bounds.center.z],
+        [bounds.half.x, bounds.half.z],
+        [2, 2],
+        res.depth,
+    ))
+}
+
+pub fn body_forces<G: Geometry>(
+    state: engine.dyna.BodyState,
+    center: engine.math.Vec3,
+    bounds: engine.math.Aabb,
+    tuning: engine.water.drag.FluidTuning,
+    grid: engine.water.surface.SurfaceGrid,
+    mut geometry: G,
+) -> engine.dyna.ForceAcc {
+    let span = bounds.half.z * 2.0
+    let speed = std.f32.sqrt(state.vel.dot(state.vel))
+    let reynolds = speed * span / tuning.reference_length
+    let log = engine.math.fast_log2(reynolds) * LOG10_2 - 2.0
+    let friction = FRICTION_NUMERATOR / (log * log)
+    let triangles = submerged_triangles(bounds, state.pose(), grid, mut geometry)
+    let idx = triangles.len()
+    while idx > 0 {
+        idx = idx - 1
+        let a = triangles[idx].vertices[0]
+        let b = triangles[idx].vertices[1]
+        let c = triangles[idx].vertices[2]
+        let first = b.sub(a)
+        let second = c.sub(a)
+        let cross = engine.math.Vec3.new(
+            first.y * second.z - second.y * first.z,
+            second.x * first.z - first.x * second.z,
+            first.x * second.y - first.y * second.x,
+        )
+        if MIN_TRIANGLE_CROSS_SQUARED > cross.dot(cross) {
+            let _ = try triangles.swap_remove(idx)
+        }
+    }
+    integrate(state, center, tuning, friction, grid, triangles.view_of(), mut geometry).total()
+}
+
+pub fn apply_to_bodies<G: Geometry>(
+    water: engine.world_water.Water,
+    mut bodies: Vec<engine.dyna.Body>,
+    handles: engine.dyna.Handles,
+    handle: engine.dyna.BodyHandle,
+    bounds: engine.math.Aabb,
+    world_bounds: engine.math.Aabb,
+    tuning: engine.water.drag.FluidTuning,
+    mut geometry: G,
+) -> engine.dyna.ForceAcc {
+    let grid = water_grid(water, world_bounds)
+    bodies[0].record.flags.set(engine.dyna.SOLVER_FLAGS_IN_WATER, grid.is_some())
+    let body_idx = handles.slot(handle).to_u64()
+    let body_state = bodies[body_idx].state
+    let body_center = bodies[body_idx].model.center()
+    let body_mass = bodies[body_idx].model.mass
+    let body_diag = bodies[body_idx].inertia.diagonal
+    let force = match grid {
+        .Some(g) => body_forces(body_state, body_center, bounds, tuning, g, mut geometry),
+        .None => engine.dyna.ForceAcc {},
+    }
+    let inverse_mass = 1.0 / body_mass
+    engine.dyna.ForceAcc {
+        force: engine.math.Vec3.scale_l(inverse_mass, force.force),
+        torque: engine.math.Vec3.new(
+            body_diag.x * force.torque.x,
+            body_diag.y * force.torque.y,
+            body_diag.z * force.torque.z,
+        ),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct CollisionGeometry {}
+
+impl Geometry for CollisionGeometry {
+    fn height(mut _g: CollisionGeometry, grid: engine.water.surface.SurfaceGrid, point: engine.math.Vec3) -> f32 {
+        engine.collision.profile.height_at_planes(
+            grid.planes.view_of(),
+            grid.origin,
+            grid.size,
+            grid.inverse_cell,
+            grid.cell,
+            point,
+        )
+    }
+
+    fn split_horizontal(mut _g: CollisionGeometry, triangle: Triangle, remaining: u64) -> ([Triangle; 2], u64) {
+        let (tris, count) = engine.shape.split_horizontal_arr(triangle.vertices, triangle.normal, remaining)
+        (
+            [
+                Triangle { vertices: tris[0].vertices, normal: tris[0].normal },
+                Triangle { vertices: tris[1].vertices, normal: tris[1].normal },
+            ],
+            count,
+        )
+    }
+}

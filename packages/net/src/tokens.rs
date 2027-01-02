@@ -234,7 +234,7 @@ impl Tokens {
         let mut local: HashMap<u32, Option<usize>> = HashMap::new();
         let mut shapes: Vec<Shape> = Vec::new();
         let mut placed: Vec<(usize, [f32; PIECE])> = Vec::new();
-        for item in &session.world.statics.items {
+        for item in session.static_items() {
             if item.flags.contains(ItemEvents::CONTACT_TIME) {
                 continue;
             }

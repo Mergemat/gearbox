@@ -1,0 +1,620 @@
+namespace run
+
+const COUNTDOWN_MS: i32 = -1500
+const OVERRUN_TICKS: u64 = 100
+const STEER_LIMIT_KEYS: u64 = (1u64 << 15) | (1u64 << 17) | (1u64 << 19) | (1u64 << 21) | (1u64 << 23)
+const STEER_LIMITS: [f32; 5] = [0.2, 0.4, 0.6, 0.8, 1.0]
+
+@derive(Eq, Show)
+pub enum Playback {
+    Controls,
+    Ghost(Vec<engine.race.InputState>, Option<(u64, f32)>, bool),
+}
+
+@derive(Copy, Eq, Show)
+pub struct Respawn {
+    pub tick: u64 = 0,
+    pub standing: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Driven {
+    pub finish_ms: Option<i32> = .None,
+    pub waypoints: u64 = 0,
+    pub position: [f32; 3] = [0.0, 0.0, 0.0],
+}
+
+@derive(Eq, Show)
+pub struct Record {
+    pub run: Run = Run {},
+    pub respawns: Vec<Respawn> = [],
+    pub time_ms: i32 = 0,
+    pub checkpoints_ms: Vec<i32> = [],
+    pub player: Option<str> = .None,
+    pub build: Option<str> = .None,
+    pub start_landmark: Option<u32> = .None,
+    pub playback: Playback = Playback.Controls,
+}
+
+fn ends_with_inputs(path: str) -> bool {
+    let suffix = ".inputs"
+    let n = path.len()
+    let m = suffix.len()
+    n >= m && path[n - m..n] == suffix
+}
+
+fn find_substr(haystack: str, needle: str) -> Option<u64> {
+    let hn = haystack.len()
+    let nn = needle.len()
+    if nn == 0 {
+        return .Some(0)
+    }
+    if nn > hn {
+        return .None
+    }
+    let i: u64 = 0
+    while i + nn <= hn {
+        if haystack[i..i + nn] == needle {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+pub fn Record.read(path: str) -> Record needs { std.sys.Fs } fails { Error } {
+    if ends_with_inputs(path) {
+        let r = Run.read(path)?
+        return Record.from_run(move r)?
+    }
+    let bytes = match try std.sys.Fs.read(path) {
+        .Ok(b) => b,
+        .Err(_) => fail Error.new("reading ${path}"),
+    }
+    Record.parse(bytes.view_of())?
+}
+
+pub fn Record.parse(bytes: [u8]) -> Record fails { Error } {
+    let rep = match try gbx.replay.Replay.parse(bytes) {
+        .Ok(r) => r,
+        .Err(e) => fail Error.new("parsing replay: ${e.msg}"),
+    }
+    Record.from_replay(rep)?
+}
+
+pub fn Record.from_run(move run: Run) -> Record fails { Error } {
+    if run.controls.is_empty() {
+        fail Error.new("the inputs are empty")
+    }
+    for a in run.actions {
+        if a != 0 {
+            fail Error.new("the inputs press actions (respawns)")
+        }
+    }
+    let time_ms = run.end_ms()
+    Record {
+        time_ms,
+        run: move run,
+        respawns: [],
+        checkpoints_ms: [],
+        player: .None,
+        build: .None,
+        start_landmark: .None,
+        playback: Playback.Controls,
+    }
+}
+
+pub fn Record.from_replay(replay: gbx.replay.Replay) -> Record fails { Error } {
+    for i in 0..replay.ghosts.len() {
+        let g = replay.ghosts[i]
+        if g.race_time_ms.is_some() && !g.inputs.is_empty() {
+            return Record.from_ghost(g)?
+        }
+    }
+    fail Error.new("no finished ghost with inputs")
+}
+
+pub fn Record.from_ghost(ghost: gbx.replay.Ghost) -> Record fails { Error } {
+    let .Some(time_ms) = ghost.race_time_ms else {
+        fail Error.new("the ghost didn't finish")
+    }
+    if ghost.inputs.is_empty() {
+        fail Error.new("the ghost has no inputs")
+    }
+    let inputs = match try ghost.inputs[0].decode() {
+        .Ok(dec) => dec,
+        .Err(e) => fail Error.new("decoding inputs: ${e.msg}"),
+    }
+    if inputs.ticks.is_empty() {
+        fail Error.new("the ghost has no input ticks")
+    }
+    let start = if inputs.start_offset_ms >= 0 { COUNTDOWN_MS } else { inputs.start_offset_ms }
+    let clock = match try engine.session.Clock.new(start) {
+        .Ok(c) => c,
+        .Err(_) => fail Error.new("invalid clock start"),
+    }
+    let t0 = clock.race_ms
+    let offset = inputs.start_offset_ms.to_i64()
+    if offset + 10 * inputs.ticks.len().to_i64() > std.i32.MAX.to_i64() {
+        fail Error.new("ghost inputs exceed race time")
+    }
+    let countdown = ((offset - t0.to_i64()) / 10).to_u64()
+    let respawns: Vec<Respawn> = []
+    let total_ticks = countdown + inputs.ticks.len()
+    let actions = Vec.with_capacity<u32>(total_ticks)
+    for _ in 0..total_ticks {
+        actions.push(0u32)
+    }
+    for event in inputs.events {
+        if !(event.tick != 0 && offset + 10 * event.tick.to_i64() >= 0) {
+            continue
+        }
+        let standing = false
+        let bits: u32 = 0
+        match event.kind {
+            .Respawn => {
+                standing = false
+                bits = 0x20
+            },
+            .SecondaryRespawn => {
+                standing = true
+                bits = 0x1000
+            },
+            .Horn(_) => continue,
+        }
+        let tick = countdown + event.tick
+        if tick >= actions.len() {
+            fail Error.new("respawn outside input coverage")
+        }
+        actions[tick] = actions[tick] | bits
+        respawns.push(Respawn { tick, standing })
+    }
+    let states = input_states(inputs, countdown)
+    let first_tick: u64 = if inputs.start_offset_ms > 0 { (-COUNTDOWN_MS / 10).to_u64() } else { countdown }
+    let first = states[countdown]
+    let fi = first_tick
+    while fi < countdown {
+        states[fi] = first
+        fi = fi + 1
+    }
+    let start_limit: Option<(u64, f32)> = match starting_steer_limit(ghost, inputs) {
+        .Some(limit) => .Some((first_tick, limit)),
+        .None => .None,
+    }
+    let controls = Vec.with_capacity<engine.session.Controls>(states.len())
+    for index in 0..states.len() {
+        let state = states[index]
+        if index > countdown && (state.bits.raw & 0xf) != (states[index - 1].bits.raw & 0xf) {
+            controls.push(engine.session.Controls {})
+        } else {
+            controls.push(engine.session.Controls {
+                gas: state.axes[1],
+                brake: state.axes[2],
+                steer: state.axes[0],
+            })
+        }
+    }
+    let seed: Option<u32> = match ghost.validation_seed {
+        .Some(s) => {
+            let su = s.to_u32()
+            if su != 0 { .Some(su) } else { .None }
+        },
+        .None => .None,
+    }
+    let checkpoints_ms: Vec<i32> = []
+    for cp in ghost.checkpoints_ms {
+        if cp is .Some(ms) {
+            checkpoints_ms.push(ms)
+        }
+    }
+    let player: Option<str> = match ghost.nickname {
+        .Some(n) => .Some(n.clone()),
+        .None => ghost.login.clone(),
+    }
+    Record {
+        run: Run { t0, seed, controls: move controls, actions: move actions },
+        respawns: move respawns,
+        time_ms,
+        checkpoints_ms: move checkpoints_ms,
+        player,
+        build: ghost.exe_version.clone(),
+        start_landmark: ghost.start_landmark,
+        playback: Playback.Ghost(move states, start_limit, ghost.validate_with_clones),
+    }
+}
+
+pub fn Record.build_date(r: Record) -> Option<str> {
+    let .Some(build) = r.build else { return .None }
+    let .Some(pos) = find_substr(build, "date=") else { return .None }
+    let at = pos + 5
+    if at + 10 <= build.len() {
+        .Some(build[at..at + 10].clone())
+    } else {
+        .None
+    }
+}
+
+pub fn Record.open(
+    r: Record,
+    map: gbx.map.Map,
+    ps: packs.packs.PackSet,
+) -> engine.session.Session needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    r.open_target(map, ps, engine.ghost.PlaybackTarget.Client)?
+}
+
+pub fn Record.open_target(
+    r: Record,
+    map: gbx.map.Map,
+    ps: packs.packs.PackSet,
+    target: engine.ghost.PlaybackTarget,
+) -> engine.session.Session needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let prepared = match try world.session.Prepared.new_for_target(map, ps, target) {
+        .Ok(p) => p,
+        .Err(e) => fail Error.new(e.message),
+    }
+    r.open_prepared(prepared)?
+}
+
+pub fn Record.open_prepared(
+    r: Record,
+    prepared: world.session.Prepared,
+) -> engine.session.Session needs { std.sys.Fs } fails { Error } {
+    let options = world.session.OpenOptions { t0: r.run.t0, seed: r.run.seed, car: .None }
+    match try prepared.open_record(options, r.start_landmark, r.uses_author_clones()) {
+        .Ok(s) => s,
+        .Err(e) => fail Error.new(e.message),
+    }
+}
+
+pub fn Record.drive(
+    r: Record,
+    map: gbx.map.Map,
+    ps: packs.packs.PackSet,
+) -> Driven needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let s = r.open(map, ps)?
+    r.drive_from(mut s)
+}
+
+pub fn Record.applied(
+    r: Record,
+    map: gbx.map.Map,
+    ps: packs.packs.PackSet,
+) -> Run needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let session = r.open(map, ps)?
+    r.prepare(mut session)
+    let controls = Vec.with_capacity<engine.session.Controls>(r.run.controls.len())
+    for tick in 0..r.run.controls.len() {
+        if !r.step(mut session, tick) {
+            fail Error.new("respawn at tick ${tick} without a spawn")
+        }
+        controls.push(session.applied)
+    }
+    Run { t0: r.run.t0, seed: r.run.seed, controls: move controls, actions: r.run.actions.clone() }
+}
+
+pub fn Record.prepare(r: Record, mut session: engine.session.Session) {
+    session.seed = r.run.seed
+    if !r.respawns.is_empty() {
+        session.track_respawns()
+    }
+}
+
+pub fn Record.uses_author_clones(r: Record) -> bool {
+    match r.playback {
+        .Ghost(_, _, author_clones) => author_clones,
+        .Controls => true,
+    }
+}
+
+pub fn Record.step(r: Record, mut session: engine.session.Session, tick: u64) -> bool {
+    session.seed = r.run.seed
+    if tick == 0 && !r.uses_author_clones() && !session.config.ghosts.clones.is_empty() {
+        session.config.ghosts = engine.ghost.Playback.default()
+    }
+    if r.playback is .Ghost(_, .Some(sl), _) {
+        if tick == sl.0 {
+            session.vehicle.steer_limit = sl.1
+        }
+    }
+    for respawn in r.respawns {
+        if respawn.tick == tick {
+            if !session.respawn(respawn.standing) {
+                return false
+            }
+        }
+    }
+    let controls = if tick < r.run.controls.len() {
+        r.run.controls[tick]
+    } else if !r.run.controls.is_empty() {
+        r.run.controls[r.run.controls.len() - 1]
+    } else {
+        engine.session.Controls {}
+    }
+    match r.playback {
+        .Controls => session.step(controls),
+        .Ghost(states, _, _) => {
+            let input = if tick < states.len() {
+                states[tick]
+            } else if !states.is_empty() {
+                states[states.len() - 1]
+            } else {
+                engine.race.InputState {}
+            }
+            session.step_with_input(controls, input)
+        },
+    }
+    true
+}
+
+pub fn Record.drive_from(r: Record, mut session: engine.session.Session) -> Driven {
+    r.prepare(mut session)
+    let span = r.time_ms.to_i64() - r.run.t0.to_i64()
+    let ticks: u64 = if span > 0 { (span.to_u64() + 9) / 10 } else { 0 }
+    let limit = (if ticks > r.run.controls.len() { ticks } else { r.run.controls.len() }) + OVERRUN_TICKS
+    for tick in 0..limit {
+        if !r.step(mut session, tick) {
+            break
+        }
+        if session.is_finished() {
+            break
+        }
+    }
+    let finish_ms: Option<i32> = match session.finish_ms() {
+        .Some(t) => .Some(t.to_i32()),
+        .None => .None,
+    }
+    Driven {
+        finish_ms,
+        waypoints: session.checkpoint_count().to_u64(),
+        position: session.vehicle.pos.to_array(),
+    }
+}
+
+fn starting_steer_limit(ghost: gbx.replay.Ghost, inputs: gbx.inputs.DecodedInputs) -> Option<f32> {
+    if inputs.start_offset_ms < 0 {
+        return .None
+    }
+    let held: u64 = 0
+    let first_press = std.u64.MAX
+    for sw in inputs.state_words {
+        let pressed = sw.word & (held ^ std.u64.MAX) & STEER_LIMIT_KEYS
+        held = sw.word
+        if sw.tick > 0 && pressed != 0 {
+            first_press = sw.tick
+            break
+        }
+    }
+    let end = first_press
+    for ev in inputs.events {
+        let is_respawn = match ev.kind {
+            .Respawn | .SecondaryRespawn => true,
+            _ => false,
+        }
+        if is_respawn && ev.tick > 0 && ev.tick < end {
+            end = ev.tick
+        }
+    }
+    let entities = ghost.record_entity_list()
+    let samples: Vec<(f32, f32)> = []
+    let found_entity = false
+    for ent in entities {
+        if ent.class_id == gbx.record.CLASS_VEHICLE_VIS {
+            found_entity = true
+            for sample in ent.samples {
+                let elapsed = sample.time_ms.to_i64() - inputs.start_offset_ms.to_i64()
+                if elapsed < 0 {
+                    continue
+                }
+                let tick = (elapsed / 10).to_u64()
+                if tick >= inputs.ticks.len() || tick >= end {
+                    continue
+                }
+                if sample.vehicle is .Some(v) {
+                    samples.push((inputs.ticks[tick].steer.to_f32() / 127.0, v.steer))
+                }
+            }
+            break
+        }
+    }
+    if !found_entity {
+        return .None
+    }
+    sample_steer_limit(samples.view_of())
+}
+
+fn clamp_f32_sym(x: f32, limit: f32) -> f32 {
+    if x < -limit { -limit } else if x > limit { limit } else { x }
+}
+
+pub fn sample_steer_limit(samples: [(f32, f32)]) -> Option<f32> {
+    let matched: Option<f32> = .None
+    for li in 0..5u64 {
+        let limit = STEER_LIMITS[li]
+        let ok = false
+        for ci in 0..2u64 {
+            let clamp = ci == 1
+            let all_ok = true
+            for s in samples {
+                let expected = if clamp { clamp_f32_sym(s.0, limit) } else { s.0 * limit }
+                if std.f32.abs(expected - s.1) >= 0.012 {
+                    all_ok = false
+                    break
+                }
+            }
+            if all_ok {
+                ok = true
+                break
+            }
+        }
+        if ok {
+            if matched.is_some() {
+                return .None
+            }
+            matched = .Some(limit)
+        }
+    }
+    matched
+}
+
+fn input_states(inputs: gbx.inputs.DecodedInputs, countdown: u64) -> Vec<engine.race.InputState> {
+    let wi: u64 = 0
+    let ei: u64 = 0
+    let state = engine.race.InputState {}
+    let states = Vec.with_capacity<engine.race.InputState>(countdown + inputs.ticks.len())
+    for _ in 0..countdown {
+        states.push(state)
+    }
+    for tick in 0..inputs.ticks.len() {
+        let controls = inputs.ticks[tick]
+        while wi < inputs.state_words.len() && inputs.state_words[wi].tick <= tick {
+            let packed = engine.race.InputState.from_packed_bits(inputs.state_words[wi].word)
+            state.bits = packed.bits
+            state.buttons = packed.buttons
+            wi = wi + 1
+        }
+        while ei < inputs.extra_words.len() && inputs.extra_words[ei].tick <= tick {
+            let w = inputs.extra_words[ei].word
+            state.shorts = [(w & 0xffff).to_u16(), (w >> 16).to_u16()]
+            ei = ei + 1
+        }
+        state.axes = [
+            controls.steer.to_f32() / 127.0,
+            if controls.gas { 1.0 } else { 0.0 },
+            if controls.brake { 1.0 } else { 0.0 },
+            0.0,
+        ]
+        states.push(state)
+    }
+    states
+}
+
+test "only_ghost_playback_requires_the_clone_validation_flag" {
+    let ghost = gbx.replay.Ghost {
+        race_time_ms: .Some(10),
+        inputs: [gbx.inputs.PlayerInputs {
+            version: 12,
+            start_offset_ms: .Some(0),
+            ticks: 1,
+            data: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        }],
+        ..gbx.replay.Ghost {}
+    }
+    let original = Record.from_ghost(ghost)?
+    ghost.validate_with_clones = true
+    let with_clones = Record.from_ghost(ghost)?
+    assert !original.uses_author_clones()
+    assert with_clones.uses_author_clones()
+    assert Record.from_run(move original.run)?.uses_author_clones()
+}
+
+test "respawns_count_from_the_race_start_by_their_recorded_time" {
+    let ghost = gbx.replay.Ghost {
+        race_time_ms: .Some(60),
+        inputs: [gbx.inputs.PlayerInputs {
+            version: 12,
+            start_offset_ms: .Some(0),
+            ticks: 6,
+            data: [8, 0, 0, 0, 48, 2, 0, 0, 128, 172, 35, 0, 0, 0, 224, 8, 0, 0, 0, 240, 1],
+        }],
+        ..gbx.replay.Ghost {}
+    }
+    let starts: [i32; 6] = [0, -10, -20, -30, -40, -1530]
+    for si in 0..6u64 {
+        let start = starts[si]
+        ghost.inputs[0].start_offset_ms = .Some(start)
+        let rec = Record.from_ghost(ghost)?
+        let expected: Vec<(i32, bool)> = match start {
+            0 => [(10, false), (30, true)],
+            -10 => [(0, false), (20, true)],
+            -20 => [(10, true)],
+            -30 => [(0, true)],
+            _ => [],
+        }
+        let pressed: Vec<(i32, bool)> = []
+        for rp in rec.respawns {
+            pressed.push((rec.run.t0 + 10 * rp.tick.to_i32(), rp.standing))
+        }
+        assert pressed == expected
+        let act_bits: Vec<(i32, u32)> = []
+        for ti in 0..rec.run.actions.len() {
+            if rec.run.actions[ti] != 0 {
+                act_bits.push((rec.run.t0 + 10 * ti.to_i32(), rec.run.actions[ti]))
+            }
+        }
+        let exp_bits: Vec<(i32, u32)> = []
+        for ep in expected {
+            exp_bits.push((ep.0, if ep.1 { 0x1000u32 } else { 0x20u32 }))
+        }
+        assert act_bits == exp_bits
+    }
+}
+
+test "short_countdown_aligns_controls_and_respawns_with_the_session_clock" {
+    let ghost = gbx.replay.Ghost {
+        race_time_ms: .Some(20),
+        inputs: [gbx.inputs.PlayerInputs {
+            version: 12,
+            start_offset_ms: .Some(-10),
+            ticks: 3,
+            data: [8, 0, 0, 0, 16, 64, 8, 0, 0, 0, 242, 1],
+        }],
+        ..gbx.replay.Ghost {}
+    }
+    let rec = Record.from_ghost(ghost)?
+    assert rec.run.t0 == -20
+    assert rec.run.end_ms() == 20
+    assert rec.run.at(-20) == engine.session.Controls {}
+    assert rec.run.at(-10).gas == 1.0
+    let exp_actions: Vec<u32> = [0, 0, 0x20, 0]
+    assert rec.run.actions == exp_actions
+    assert rec.respawns.len() == 1
+    assert rec.respawns[0] == Respawn { tick: 2, standing: false }
+    match rec.playback {
+        .Ghost(states, _, _) => {
+            assert states[0] == engine.race.InputState {}
+            assert states[1].axes[1] == 1.0
+        },
+        .Controls => assert false,
+    }
+}
+
+test "direct_inputs_have_no_ghost_state_and_require_playable_controls" {
+    assert (try Record.from_run(move Run.blank(0))) is .Err(_)
+    let r_act = Run.parse("T0 0\n1 0 0 32\n")?
+    assert (try Record.from_run(move r_act)) is .Err(_)
+    let r_ok = Run.parse("T0 -10\n0 0 0\n1 0 0.5\n")?
+    let rec = Record.from_run(move r_ok)?
+    assert rec.playback == Playback.Controls
+    assert rec.time_ms == 10
+}
+
+test "initial_steering_requires_consistent_samples" {
+    let s1: [(f32, f32); 2] = [(1.0, 0.4), (-1.0, 1.0)]
+    let s2: [(f32, f32); 1] = [(1.0, -0.4)]
+    let s3: [(f32, f32); 1] = [(0.0, 0.003921628)]
+    assert sample_steer_limit(s1) is .None
+    assert sample_steer_limit(s2) is .None
+    assert sample_steer_limit(s3) is .None
+}
+
+test "analog_samples_can_identify_a_carried_steering_limit" {
+    let samples: [(f32, f32); 3] = [
+        (2.0 / 127.0, 0.003921628),
+        (18.0 / 127.0, 0.05098045),
+        (33.0 / 127.0, 0.09803927),
+    ]
+    assert sample_steer_limit(samples) == .Some(0.4f32)
+}
+
+test "the_build_date_comes_from_the_exe_version" {
+    let r1 = Record {
+        build: .Some("Trackmania date=2022-11-16_12_57 git=115165-0f026e419dc GameVersion=3.3.0"),
+        ..Record {}
+    }
+    let r2 = Record {
+        build: .Some("Trackmania GameVersion=3.3.0"),
+        ..Record {}
+    }
+    assert r1.build_date() == .Some("2022-11-16")
+    assert r2.build_date() is .None
+}

@@ -1,0 +1,1358 @@
+namespace packs.catalog
+
+const KEEP_CATALOGS: u64 = 4
+const CACHE_MAGIC: [u8; 8] = [0x47, 0x42, 0x43, 0x41, 0x54, 0x30, 0x30, 0x32] // "GBCAT002"
+const CACHE_VERSION_TAG: str = "gearbox-catalog-v2"
+
+pub const PAKS: [str; 7] = [
+    "stadium.pak",
+    "stadium256.pak",
+    "greencoast.pak",
+    "redisland.pak",
+    "bluebay.pak",
+    "whiteshore.pak",
+    "maniaplanet_modelssport.pak",
+]
+
+pub fn cached(set: packs.packs.PackSet) -> Catalog needs { std.sys.Fs, std.sys.Env } fails { packs.Error } {
+    crawl_cached(set, PAKS, packs.install.cache_dir())?
+}
+
+fn read_cache_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let .Ok(fd) = try std.sys.Fs.open(path, .Read) else {
+        return .None
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let .Ok(len) = try std.sys.Fs.size(fd) else {
+        return .None
+    }
+    match try std.sys.Fs.read_exact_at(fd, 0, len) {
+        .Ok(bytes) => .Some(move bytes),
+        .Err(_) => .None,
+    }
+}
+
+pub fn crawl_cached(
+    set: packs.packs.PackSet,
+    paks: [str],
+    cache: str,
+) -> Catalog needs { std.sys.Fs } fails { packs.Error } {
+    let key_hex = hex_lower_u64_padded16(cache_key(set, paks))
+    let file = std.path.join(cache, "catalog-${key_hex}.bin")
+    if read_cache_file(file) is .Some(bytes) {
+        if (try decode_catalog_owned(move bytes)) is .Ok(catalog) {
+            if catalog.surfaces.len() == catalog.index.surfaces.len() {
+                let _ = try std.sys.Fs.set_times(file, .Omit, .Now)
+                return catalog
+            }
+        }
+    }
+    let catalog = crawl(set, paks)?
+    if (try std.sys.Fs.make_dir_all(cache)) is .Ok(_) {
+        let encoded = encode_catalog(catalog)
+        if (try packs.install.publish(file, encoded.view_of())) is .Ok(_) {
+            remove_stale(cache, file)
+        }
+    }
+    catalog
+}
+
+@overflow(wrap)
+fn fnv64_bytes(mut h: u64, bytes: [u8]) {
+    for i in 0..bytes.len() {
+        h = h ^ bytes[i].to_u64()
+        h = h * 0x0000_0100_0000_01b3u64
+    }
+}
+
+@overflow(wrap)
+fn fnv64_u64(mut h: u64, v: u64) {
+    let b: [u8; 8] = [
+        (v & 0xFF).to_u8(),
+        ((v >> 8) & 0xFF).to_u8(),
+        ((v >> 16) & 0xFF).to_u8(),
+        ((v >> 24) & 0xFF).to_u8(),
+        ((v >> 32) & 0xFF).to_u8(),
+        ((v >> 40) & 0xFF).to_u8(),
+        ((v >> 48) & 0xFF).to_u8(),
+        ((v >> 56) & 0xFF).to_u8(),
+    ]
+    fnv64_bytes(mut h, b)
+}
+
+fn fnv64_str(mut h: u64, s: str) {
+    let b = std.bytes.of_str(s)
+    fnv64_u64(mut h, b.len())
+    fnv64_bytes(mut h, b.view_of())
+}
+
+pub fn cache_key(set: packs.packs.PackSet, paks: [str]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    fnv64_u64(mut h, paks.len())
+    for i in 0..paks.len() {
+        fnv64_str(mut h, paks[i])
+    }
+    fnv64_u64(mut h, set.paks.len())
+    for i in 0..set.paks.len() {
+        let pak = set.paks[i]
+        fnv64_str(mut h, pak.path)
+        fnv64_u64(mut h, pak.len)
+        fnv64_bytes(mut h, pak.checksum)
+    }
+    fnv64_str(mut h, CACHE_VERSION_TAG)
+    h
+}
+
+fn remove_stale(cache: str, current: str) needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(cache) else {
+        return
+    }
+    let kept: Vec<(i64, str)> = []
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if !name.starts_with("catalog-") || !name.ends_with(".bin") {
+            continue
+        }
+        let path = std.path.join(cache, name)
+        if path == current {
+            continue
+        }
+        let mtime: i64 = match (try std.sys.Fs.stat(path)) {
+            .Ok(st) => st.modified.ns,
+            .Err(_) => 0,
+        }
+        kept.push((mtime, path))
+    }
+    kept.sort_by { a, b =>
+        if a.0 > b.0 {
+            std.Ordering.Less
+        } else if a.0 < b.0 {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
+        }
+    }
+    let keep_n = KEEP_CATALOGS - 1
+    if kept.len() > keep_n {
+        for i in keep_n..kept.len() {
+            let _ = try std.sys.Fs.remove(kept[i].1)
+        }
+    }
+}
+
+// =========================================================================
+// Binary Catalog serialization (exact f32 bits, lossless round-trip)
+// =========================================================================
+
+struct BinW {
+    buf: std.bytes.Bytes,
+}
+
+fn BinW.with_capacity(cap: u64) -> BinW {
+    BinW { buf: std.bytes.Bytes.with_capacity(cap) }
+}
+
+fn BinW.u8(mut w: BinW, v: u8) {
+    w.buf.push_byte(v)
+}
+
+fn BinW.u16(mut w: BinW, v: u16) {
+    w.buf.push_byte((v & 0xFF).to_u8())
+    w.buf.push_byte(((v >> 8) & 0xFF).to_u8())
+}
+
+fn BinW.i16(mut w: BinW, v: i16) {
+    w.u16(v.to_u16())
+}
+
+fn BinW.bool(mut w: BinW, v: bool) {
+    w.buf.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+fn BinW.u32(mut w: BinW, v: u32) {
+    w.buf.push_u32_le(v)
+}
+
+fn BinW.i32(mut w: BinW, v: i32) {
+    w.buf.push_u32_le(v.to_u32())
+}
+
+fn BinW.u64(mut w: BinW, v: u64) {
+    w.buf.push_u64_le(v)
+}
+
+fn BinW.f32(mut w: BinW, v: f32) {
+    w.buf.push_u32_le(std.f32.to_bits(v))
+}
+
+fn BinW.str(mut w: BinW, s: str) {
+    let b = std.bytes.of_str(s)
+    w.u32(b.len().to_u32())
+    w.buf.push_bytes(b.view_of())
+}
+
+fn BinW.opt_str(mut w: BinW, v: Option<str>) {
+    match v {
+        .Some(s) => {
+            w.u8(1)
+            w.str(s)
+        },
+        .None => w.u8(0),
+    }
+}
+
+fn BinW.opt_u32(mut w: BinW, v: Option<u32>) {
+    match v {
+        .Some(x) => {
+            w.u8(1)
+            w.u32(x)
+        },
+        .None => w.u8(0),
+    }
+}
+
+fn BinW.opt_u64(mut w: BinW, v: Option<u64>) {
+    match v {
+        .Some(x) => {
+            w.u8(1)
+            w.u64(x)
+        },
+        .None => w.u8(0),
+    }
+}
+
+fn BinW.f32x3(mut w: BinW, v: [f32; 3]) {
+    w.f32(v[0])
+    w.f32(v[1])
+    w.f32(v[2])
+}
+
+fn BinW.i32x3(mut w: BinW, v: [i32; 3]) {
+    w.i32(v[0])
+    w.i32(v[1])
+    w.i32(v[2])
+}
+
+fn BinW.opt_f32x3(mut w: BinW, v: Option<[f32; 3]>) {
+    match v {
+        .Some(a) => {
+            w.u8(1)
+            w.f32x3(a)
+        },
+        .None => w.u8(0),
+    }
+}
+
+fn BinW.opt_i32x3(mut w: BinW, v: Option<[i32; 3]>) {
+    match v {
+        .Some(a) => {
+            w.u8(1)
+            w.i32x3(a)
+        },
+        .None => w.u8(0),
+    }
+}
+
+fn BinW.ent_model(mut w: BinW, m: EntModel) {
+    match m {
+        .None => w.u8(0),
+        .Prefab(s) => {
+            w.u8(1)
+            w.str(s)
+        },
+        .Static { shape, mesh_collidable, source } => {
+            w.u8(2)
+            w.opt_u64(shape)
+            w.bool(mesh_collidable)
+            w.opt_str(source)
+        },
+        .Surface(id) => {
+            w.u8(3)
+            w.u64(id)
+        },
+        .Trigger { waypoint, shape, mergeable, loc } => {
+            w.u8(4)
+            w.opt_u32(waypoint)
+            w.opt_u64(shape)
+            w.bool(mergeable)
+            match loc {
+                .Some(a) => {
+                    w.u8(1)
+                    for i in 0..12u64 {
+                        w.f32(a[i])
+                    }
+                },
+                .None => w.u8(0),
+            }
+        },
+        .BlockTrigger { waypoint, shape } => {
+            w.u8(5)
+            w.opt_u32(waypoint)
+            w.u64(shape)
+        },
+        .Dyna { dyna_shape, static_shape, is_static, source } => {
+            w.u8(6)
+            w.opt_u64(dyna_shape)
+            w.opt_u64(static_shape)
+            w.bool(is_static)
+            w.opt_str(source)
+        },
+        .Other { class_id, path } => {
+            w.u8(7)
+            w.opt_u32(class_id)
+            w.opt_str(path)
+        },
+        .Vehicle { physics, visual } => {
+            w.u8(8)
+            w.str(physics)
+            w.str(visual)
+        },
+    }
+}
+
+fn BinW.block(mut w: BinW, b: Block) {
+    w.opt_str(b.name)
+    w.str(b.path)
+    w.u32(b.class_id)
+    w.opt_str(b.waypoint)
+    w.bool(b.no_respawn)
+    w.u32(b.variants.len().to_u32())
+    for vi in 0..b.variants.len() {
+        let v = b.variants[vi]
+        w.bool(v.ground)
+        w.u64(v.index)
+        w.u32(v.mobils.len().to_u32())
+        for gi in 0..v.mobils.len() {
+            let g = v.mobils[gi]
+            w.u32(g.len().to_u32())
+            for mi in 0..g.len() {
+                let m = g[mi]
+                w.opt_str(m.prefab)
+                w.opt_f32x3(m.geom_translation)
+                w.opt_f32x3(m.geom_rotation)
+            }
+        }
+        w.u32(v.units.len().to_u32())
+        for ui in 0..v.units.len() {
+            w.i32x3(v.units[ui])
+        }
+        w.u32(v.unit_clips.len().to_u32())
+        for ui in 0..v.unit_clips.len() {
+            let uc = v.unit_clips[ui]
+            w.u32(uc.len().to_u32())
+            for ci in 0..uc.len() {
+                w.str(uc[ci])
+            }
+        }
+        w.opt_str(v.waypoint_trigger)
+        w.opt_u64(v.waypoint_trigger_surface)
+    }
+    w.opt_str(b.material_modifier)
+    w.opt_str(b.material_modifier2)
+    w.u32(b.clip_type)
+    w.opt_str(b.symmetrical_clip)
+}
+
+fn write_cat_opt_mat(mut w: BinW, v1: bool, m: Option<i16>) {
+    if v1 {
+        w.i16(m ?? 0i16)
+    }
+}
+
+fn write_cat_fs(mut w: BinW, v: [f32]) {
+    for i in 0..v.len() {
+        w.f32(v[i])
+    }
+}
+
+fn write_catalog_surf_node(mut w: BinW, n: packs.surface.SurfNode, surf_version: u32) {
+    w.i32(n.kind)
+    let v1 = surf_version >= 1
+    match n.surf {
+        .Sphere { radius, material } => {
+            w.f32(radius)
+            write_cat_opt_mat(mut w, v1, material)
+        },
+        .Ellipsoid { size, material } => {
+            w.f32x3(size)
+            write_cat_opt_mat(mut w, v1, material)
+        },
+        .Box { bounds, material } => {
+            write_cat_fs(mut w, bounds)
+            write_cat_opt_mat(mut w, v1, material)
+        },
+        .Mesh { version, vertices, triangles } => {
+            w.i32(version)
+            w.u32(vertices.len().to_u32())
+            for i in 0..vertices.len() {
+                w.f32x3(vertices[i])
+            }
+            w.u32(triangles.len().to_u32())
+            let compact = vertices.len() <= 65535
+            if compact {
+                for i in 0..triangles.len() {
+                    let t = triangles[i]
+                    if t.v[0] < 0 || t.v[0] > 65535
+                        || t.v[1] < 0 || t.v[1] > 65535
+                        || t.v[2] < 0 || t.v[2] > 65535
+                    {
+                        compact = false
+                        break
+                    }
+                }
+            }
+            w.bool(compact)
+            if compact {
+                for i in 0..triangles.len() {
+                    let t = triangles[i]
+                    w.u16(t.v[0].to_u16())
+                    w.u16(t.v[1].to_u16())
+                    w.u16(t.v[2].to_u16())
+                    w.u8(t.flags[0])
+                    w.u8(t.flags[1])
+                    w.i16(t.material)
+                }
+            } else {
+                for i in 0..triangles.len() {
+                    let t = triangles[i]
+                    w.i32(t.v[0])
+                    w.i32(t.v[1])
+                    w.i32(t.v[2])
+                    w.u8(t.flags[0])
+                    w.u8(t.flags[1])
+                    w.i16(t.material)
+                }
+            }
+        },
+        .VCylinder { radius, height, material } => {
+            w.f32(radius)
+            w.f32(height)
+            w.i16(material)
+        },
+        .MultiSphere { spheres, material } => {
+            w.u32(spheres.len().to_u32())
+            for i in 0..spheres.len() {
+                w.f32(spheres[i].0)
+                w.f32x3(spheres[i].1)
+            }
+            w.i16(material)
+        },
+        .ConvexPolyhedron { version, representation, raw, material } => {
+            w.i32(version)
+            w.i32(representation)
+            w.u32(raw.len().to_u32())
+            w.buf.push_bytes(raw.view_of())
+            w.i16(material)
+        },
+        .Capsule { center, dir, length, material } => {
+            w.f32x3(center)
+            w.f32x3(dir)
+            w.f32(length)
+            w.i16(material)
+        },
+        .Circle { center, normal, radius } => {
+            w.f32x3(center)
+            w.f32x3(normal)
+            w.f32(radius)
+        },
+        .Compound { surfs, locs, joints } => {
+            w.u32(surfs.len().to_u32())
+            for i in 0..surfs.len() {
+                write_catalog_surf_node(mut w, surfs[i], surf_version)
+            }
+            for i in 0..locs.len() {
+                write_cat_fs(mut w, locs[i])
+            }
+            if surf_version >= 1 {
+                w.u32(joints.len().to_u32())
+                for i in 0..joints.len() {
+                    w.i16(joints[i])
+                }
+            }
+        },
+        .SphereLocated { center, radius, material } => {
+            w.f32x3(center)
+            w.f32(radius)
+            w.i16(material)
+        },
+        .CompoundInstance => {},
+        .Voxel => {},
+        .Cylinder { radius_y, radius_xz, material } => {
+            w.f32(radius_y)
+            w.f32(radius_xz)
+            w.i16(material)
+        },
+        .SphericalShell { inner, outer, skip_in_to_out, material } => {
+            w.f32(inner)
+            w.f32(outer)
+            w.bool(skip_in_to_out)
+            w.i16(material)
+        },
+        .Diggable { bounds, u } => {
+            write_cat_fs(mut w, bounds)
+            for i in 0..5u64 {
+                w.u32(u[i])
+            }
+        },
+    }
+    if surf_version >= 2 {
+        let dir: [f32; 3] = match n.gameplay_main_dir {
+            .Some(d) => d,
+            .None => [0.0; 3],
+        }
+        w.f32x3(dir)
+    }
+}
+
+fn write_catalog_surface(mut w: BinW, s: packs.surface.Surface) {
+    w.u32(s.version)
+    w.u32(s.surf_version)
+    let sv = if s.version == 1 { 1u32 } else { s.surf_version }
+    match s.surf {
+        .Some(node) => write_catalog_surf_node(mut w, node, sv),
+        .None => w.i32(-1),
+    }
+    w.u32(s.materials.len().to_u32())
+    for i in 0..s.materials.len() {
+        match s.materials[i] {
+            .Material(idx) => {
+                w.u8(1)
+                w.u32(idx)
+            },
+            .SurfaceId(id) => {
+                w.u8(0)
+                w.i16(id)
+            },
+        }
+    }
+    w.u32(s.material_ids.len().to_u32())
+    for i in 0..s.material_ids.len() {
+        w.u16(s.material_ids[i])
+    }
+}
+
+@overflow(wrap)
+fn decode_cat_vertices(vb: [u8], nv: u64) -> Vec<[f32; 3]> {
+    let vertices = Vec.with_capacity<[f32; 3]>(nv)
+    let off: u64 = 0
+    for _ in 0..nv {
+        let x = gbx.reader.f32_le_at(vb, off)
+        let y = gbx.reader.f32_le_at(vb, off + 4)
+        let z = gbx.reader.f32_le_at(vb, off + 8)
+        vertices.push([x, y, z])
+        off = off + 12
+    }
+    vertices
+}
+
+@overflow(wrap)
+fn decode_cat_tris_compact(tb: [u8], nt: u64) -> Vec<packs.surface.MeshTri> {
+    let triangles = Vec.with_capacity<packs.surface.MeshTri>(nt)
+    let off: u64 = 0
+    for _ in 0..nt {
+        let v0 = gbx.reader.u16_le_at(tb, off).to_i32()
+        let v1 = gbx.reader.u16_le_at(tb, off + 2).to_i32()
+        let v2 = gbx.reader.u16_le_at(tb, off + 4).to_i32()
+        let f0 = tb[off + 6]
+        let f1 = tb[off + 7]
+        let mat = gbx.reader.i16_le_at(tb, off + 8)
+        triangles.push(packs.surface.MeshTri { v: [v0, v1, v2], flags: [f0, f1], material: mat })
+        off = off + 10
+    }
+    triangles
+}
+
+@overflow(wrap)
+fn decode_cat_tris_wide(tb: [u8], nt: u64) -> Vec<packs.surface.MeshTri> {
+    let triangles = Vec.with_capacity<packs.surface.MeshTri>(nt)
+    let off: u64 = 0
+    for _ in 0..nt {
+        let v0 = gbx.reader.i32_le_at(tb, off)
+        let v1 = gbx.reader.i32_le_at(tb, off + 4)
+        let v2 = gbx.reader.i32_le_at(tb, off + 8)
+        let f0 = tb[off + 12]
+        let f1 = tb[off + 13]
+        let mat = gbx.reader.i16_le_at(tb, off + 14)
+        triangles.push(packs.surface.MeshTri { v: [v0, v1, v2], flags: [f0, f1], material: mat })
+        off = off + 16
+    }
+    triangles
+}
+
+@overflow(wrap)
+fn decode_cat_locs(lb: [u8], n: u64) -> Vec<[f32; 12]> {
+    let locs = Vec.with_capacity<[f32; 12]>(n)
+    let off: u64 = 0
+    for _ in 0..n {
+        locs.push([
+            gbx.reader.f32_le_at(lb, off),
+            gbx.reader.f32_le_at(lb, off + 4),
+            gbx.reader.f32_le_at(lb, off + 8),
+            gbx.reader.f32_le_at(lb, off + 12),
+            gbx.reader.f32_le_at(lb, off + 16),
+            gbx.reader.f32_le_at(lb, off + 20),
+            gbx.reader.f32_le_at(lb, off + 24),
+            gbx.reader.f32_le_at(lb, off + 28),
+            gbx.reader.f32_le_at(lb, off + 32),
+            gbx.reader.f32_le_at(lb, off + 36),
+            gbx.reader.f32_le_at(lb, off + 40),
+            gbx.reader.f32_le_at(lb, off + 44),
+        ])
+        off = off + 48
+    }
+    locs
+}
+
+@overflow(wrap)
+fn decode_cat_i16s(jb: [u8], k: u64) -> Vec<i16> {
+    let out = Vec.with_capacity<i16>(k)
+    let off: u64 = 0
+    for _ in 0..k {
+        out.push(gbx.reader.i16_le_at(jb, off))
+        off = off + 2
+    }
+    out
+}
+
+@overflow(wrap)
+fn decode_cat_u16s(mb: [u8], k: u64) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(k)
+    let off: u64 = 0
+    for _ in 0..k {
+        out.push(gbx.reader.u16_le_at(mb, off))
+        off = off + 2
+    }
+    out
+}
+
+fn read_cat_f6(mut r: gbx.reader.Reader) -> [f32; 6] fails { gbx.Error } {
+    let b = r.bytes(24)?
+    [
+        gbx.reader.f32_le_at(b, 0),
+        gbx.reader.f32_le_at(b, 4),
+        gbx.reader.f32_le_at(b, 8),
+        gbx.reader.f32_le_at(b, 12),
+        gbx.reader.f32_le_at(b, 16),
+        gbx.reader.f32_le_at(b, 20),
+    ]
+}
+
+fn read_cat_count(mut r: gbx.reader.Reader, max: u64) -> u64 fails { gbx.Error, packs.Error } {
+    let n = r.u32()?.to_u64()
+    if n > max {
+        fail packs.err("catalog cache: count $n too large")
+    }
+    n
+}
+
+fn read_catalog_surf_node(
+    mut r: gbx.reader.Reader,
+    surf_version: u32,
+) -> Option<packs.surface.SurfNode> fails { gbx.Error, packs.Error } {
+    let kind = r.i32()?
+    if kind == -1 {
+        return .None
+    }
+    let v1 = surf_version >= 1
+    let surf: packs.surface.Surf = match kind {
+        0 => packs.surface.Surf.Sphere {
+            radius: r.f32()?,
+            material: if v1 { .Some(r.i16()?) } else { .None },
+        },
+        1 => packs.surface.Surf.Ellipsoid {
+            size: r.vec3()?,
+            material: if v1 { .Some(r.i16()?) } else { .None },
+        },
+        6 => packs.surface.Surf.Box {
+            bounds: read_cat_f6(mut r)?,
+            material: if v1 { .Some(r.i16()?) } else { .None },
+        },
+        7 => {
+            let version = r.i32()?
+            let nv = read_cat_count(mut r, 1u64 << 22)?
+            let vb = r.bytes(nv * 12)?
+            let vertices = decode_cat_vertices(vb, nv)
+            let nt = read_cat_count(mut r, 1u64 << 22)?
+            let compact = r.bool8()?
+            let triangles = if compact {
+                let tb = r.bytes(nt * 10)?
+                decode_cat_tris_compact(tb, nt)
+            } else {
+                let tb = r.bytes(nt * 16)?
+                decode_cat_tris_wide(tb, nt)
+            }
+            packs.surface.Surf.Mesh { version, vertices, triangles }
+        },
+        8 => packs.surface.Surf.VCylinder {
+            radius: r.f32()?,
+            height: r.f32()?,
+            material: r.i16()?,
+        },
+        9 => {
+            let n = read_cat_count(mut r, 10)?
+            let spheres = Vec.with_capacity<(f32, [f32; 3])>(n)
+            for _ in 0..n {
+                let rad = r.f32()?
+                let c = r.vec3()?
+                spheres.push((rad, c))
+            }
+            packs.surface.Surf.MultiSphere { spheres, material: r.i16()? }
+        },
+        10 => {
+            let version = r.i32()?
+            let representation = r.i32()?
+            let raw_len = r.u32()?.to_u64()
+            let raw = r.bytes_vec(raw_len)?
+            let material = r.i16()?
+            packs.surface.Surf.ConvexPolyhedron { version, representation, raw, material }
+        },
+        11 => packs.surface.Surf.Capsule {
+            center: r.vec3()?,
+            dir: r.vec3()?,
+            length: r.f32()?,
+            material: r.i16()?,
+        },
+        12 => packs.surface.Surf.Circle {
+            center: r.vec3()?,
+            normal: r.vec3()?,
+            radius: r.f32()?,
+        },
+        13 => {
+            let n = read_cat_count(mut r, 1u64 << 16)?
+            let surfs = Vec.with_capacity<packs.surface.SurfNode>(n)
+            for _ in 0..n {
+                let .Some(child) = read_catalog_surf_node(mut r, surf_version)? else {
+                    fail packs.err("catalog cache: null compound child")
+                }
+                surfs.push(move child)
+            }
+            let lb = r.bytes(n * 48)?
+            let locs = decode_cat_locs(lb, n)
+            let joints: Vec<i16> = if surf_version >= 1 {
+                let k = read_cat_count(mut r, 1u64 << 16)?
+                let jb = r.bytes(k * 2)?
+                decode_cat_i16s(jb, k)
+            } else {
+                []
+            }
+            packs.surface.Surf.Compound { surfs, locs, joints }
+        },
+        14 => packs.surface.Surf.SphereLocated {
+            center: r.vec3()?,
+            radius: r.f32()?,
+            material: r.i16()?,
+        },
+        15 => packs.surface.Surf.CompoundInstance,
+        16 => packs.surface.Surf.Cylinder {
+            radius_y: r.f32()?,
+            radius_xz: r.f32()?,
+            material: r.i16()?,
+        },
+        17 => packs.surface.Surf.SphericalShell {
+            inner: r.f32()?,
+            outer: r.f32()?,
+            skip_in_to_out: r.bool8()?,
+            material: r.i16()?,
+        },
+        18 => packs.surface.Surf.Voxel,
+        19 => {
+            let bounds = read_cat_f6(mut r)?
+            let u0 = r.u32()?
+            let u1 = r.u32()?
+            let u2 = r.u32()?
+            let u3 = r.u32()?
+            let u4 = r.u32()?
+            packs.surface.Surf.Diggable { bounds, u: [u0, u1, u2, u3, u4] }
+        },
+        k => fail packs.err("catalog cache: unknown surf kind $k"),
+    }
+    let gameplay_main_dir: Option<[f32; 3]> = if surf_version >= 2 {
+        .Some(r.vec3()?)
+    } else {
+        .None
+    }
+    .Some(packs.surface.SurfNode { kind, surf, gameplay_main_dir })
+}
+
+fn read_catalog_surface(mut r: gbx.reader.Reader) -> packs.surface.Surface fails { gbx.Error, packs.Error } {
+    let version = r.u32()?
+    let surf_version = r.u32()?
+    let surf = read_catalog_surf_node(mut r, if version == 1 { 1u32 } else { surf_version })?
+    let n = read_cat_count(mut r, 1u64 << 16)?
+    let materials = Vec.with_capacity<packs.surface.SurfMaterial>(n)
+    for _ in 0..n {
+        if r.u8()? != 0 {
+            materials.push(packs.surface.SurfMaterial.Material(r.u32()?))
+        } else {
+            materials.push(packs.surface.SurfMaterial.SurfaceId(r.i16()?))
+        }
+    }
+    let k = read_cat_count(mut r, 1u64 << 16)?
+    let mb = r.bytes(k * 2)?
+    let material_ids = decode_cat_u16s(mb, k)
+    packs.surface.Surface { version, surf_version, surf, materials, material_ids }
+}
+
+pub fn encode_catalog(cat: Catalog) -> Vec<u8> {
+    let idx = cat.index
+    let est = 65536u64
+        + cat.surfaces.len() * 2048
+        + idx.blocks.len() * 512
+        + idx.prefabs.len() * 256
+    let w = BinW.with_capacity(est)
+    w.buf.push_bytes(CACHE_MAGIC)
+    // blocks
+    let bkeys = idx.blocks.keys_view()
+    w.u32(bkeys.len().to_u32())
+    for i in 0..bkeys.len() {
+        let k = bkeys[i]
+        if idx.blocks.get_view(k) is .Some(b) {
+            w.str(k)
+            w.block(b)
+        }
+    }
+    // prefabs
+    let pkeys = idx.prefabs.keys_view()
+    w.u32(pkeys.len().to_u32())
+    for i in 0..pkeys.len() {
+        let k = pkeys[i]
+        if idx.prefabs.get_view(k) is .Some(p) {
+            w.str(k)
+            w.u32(p.ents.len().to_u32())
+            for ei in 0..p.ents.len() {
+                let e = p.ents[ei]
+                w.ent_model(e.model)
+                for ri in 0..4u64 {
+                    w.f32(e.rotation[ri])
+                }
+                w.f32x3(e.position)
+                w.opt_u32(e.params_class)
+                w.str(e.name)
+            }
+        }
+    }
+    // surface infos
+    w.u32(idx.surfaces.len().to_u32())
+    for i in 0..idx.surfaces.len() {
+        let s = idx.surfaces[i]
+        w.str(s.source)
+        w.u32(s.materials.len().to_u32())
+        for mi in 0..s.materials.len() {
+            w.opt_str(s.materials[mi])
+        }
+        w.u32(s.extra_refs)
+        match s.tree {
+            .Some(t) => {
+                w.u8(1)
+                w.f32(t.scale_variation)
+                w.f32(t.tilt_degrees)
+                w.bool(t.random_y)
+            },
+            .None => w.u8(0),
+        }
+    }
+    // materials
+    let mkeys = idx.materials.keys_view()
+    w.u32(mkeys.len().to_u32())
+    for i in 0..mkeys.len() {
+        let k = mkeys[i]
+        if idx.materials.get_view(k) is .Some(pair) {
+            w.str(k)
+            w.u8(pair.0)
+            w.u8(pair.1)
+        }
+    }
+    // modifiers
+    let modkeys = idx.modifiers.keys_view()
+    w.u32(modkeys.len().to_u32())
+    for i in 0..modkeys.len() {
+        let k = modkeys[i]
+        if idx.modifiers.get_view(k) is .Some(m) {
+            w.str(k)
+            w.opt_str(m.skin)
+            w.str(m.folder)
+            w.u32(m.skinned.len().to_u32())
+            for si in 0..m.skinned.len() {
+                w.str(m.skinned[si].0)
+                w.str(m.skinned[si].1)
+            }
+        }
+    }
+    // items
+    let ikeys = idx.items.keys_view()
+    w.u32(ikeys.len().to_u32())
+    for i in 0..ikeys.len() {
+        let k = ikeys[i]
+        if idx.items.get_view(k) is .Some(it) {
+            w.str(k)
+            w.u32(it.models.len().to_u32())
+            for mi in 0..it.models.len() {
+                w.ent_model(it.models[mi])
+            }
+            w.u32(it.variants.len().to_u32())
+            for vi in 0..it.variants.len() {
+                let v = it.variants[vi]
+                w.u32(v.len().to_u32())
+                for mi in 0..v.len() {
+                    w.ent_model(v[mi])
+                }
+            }
+            w.opt_str(it.material_modifier)
+        }
+    }
+    // decorations
+    let dkeys = idx.decorations.keys_view()
+    w.u32(dkeys.len().to_u32())
+    for i in 0..dkeys.len() {
+        let k = dkeys[i]
+        if idx.decorations.get_view(k) is .Some(d) {
+            w.str(k)
+            w.str(d.name)
+            w.opt_str(d.map)
+            w.opt_str(d.collection)
+            w.i32x3(d.size)
+            w.opt_i32x3(d.map_size)
+            w.u32(d.blocks.len().to_u32())
+            for bi in 0..d.blocks.len() {
+                let (bn, dir, coord, flags) = d.blocks[bi]
+                w.str(bn)
+                w.u8(dir)
+                w.i32x3(coord)
+                w.u32(flags)
+            }
+            w.opt_u32(d.level0)
+        }
+    }
+    // collection_modifiers
+    let cmkeys = idx.collection_modifiers.keys_view()
+    w.u32(cmkeys.len().to_u32())
+    for i in 0..cmkeys.len() {
+        let k = cmkeys[i]
+        if idx.collection_modifiers.get_view(k) is .Some(v) {
+            w.str(k)
+            w.str(v)
+        }
+    }
+    // errors
+    w.u32(idx.errors.len().to_u32())
+    for i in 0..idx.errors.len() {
+        w.str(idx.errors[i])
+    }
+    // surfaces (compact GBCAT002 encoding)
+    w.u32(cat.surfaces.len().to_u32())
+    for i in 0..cat.surfaces.len() {
+        write_catalog_surface(mut w, cat.surfaces[i])
+    }
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+fn read_u64_le(mut r: gbx.reader.Reader) -> u64 fails { gbx.Error } {
+    let lo = r.u32()?.to_u64()
+    let hi = r.u32()?.to_u64()
+    lo | (hi << 32)
+}
+
+fn read_opt_str(mut r: gbx.reader.Reader) -> Option<str> fails { gbx.Error } {
+    if r.bool8()? {
+        .Some(r.string()?)
+    } else {
+        .None
+    }
+}
+
+fn read_opt_u32(mut r: gbx.reader.Reader) -> Option<u32> fails { gbx.Error } {
+    if r.bool8()? {
+        .Some(r.u32()?)
+    } else {
+        .None
+    }
+}
+
+fn read_opt_u64(mut r: gbx.reader.Reader) -> Option<u64> fails { gbx.Error } {
+    if r.bool8()? {
+        .Some(read_u64_le(mut r)?)
+    } else {
+        .None
+    }
+}
+
+fn read_i32x3(mut r: gbx.reader.Reader) -> [i32; 3] fails { gbx.Error } {
+    let a = r.i32()?
+    let b = r.i32()?
+    let c = r.i32()?
+    [a, b, c]
+}
+
+fn read_opt_f32x3(mut r: gbx.reader.Reader) -> Option<[f32; 3]> fails { gbx.Error } {
+    if r.bool8()? {
+        .Some(r.vec3()?)
+    } else {
+        .None
+    }
+}
+
+fn read_opt_i32x3(mut r: gbx.reader.Reader) -> Option<[i32; 3]> fails { gbx.Error } {
+    if r.bool8()? {
+        .Some(read_i32x3(mut r)?)
+    } else {
+        .None
+    }
+}
+
+fn read_ent_model(mut r: gbx.reader.Reader) -> EntModel fails { packs.Error } {
+    try {
+        match r.u8()? {
+            0 => EntModel.None,
+            1 => EntModel.Prefab(r.string()?),
+            2 => EntModel.Static {
+                shape: read_opt_u64(mut r)?,
+                mesh_collidable: r.bool8()?,
+                source: read_opt_str(mut r)?,
+            },
+            3 => EntModel.Surface(read_u64_le(mut r)?),
+            4 => {
+                let waypoint = read_opt_u32(mut r)?
+                let shape = read_opt_u64(mut r)?
+                let mergeable = r.bool8()?
+                let loc: Option<[f32; 12]> = if r.bool8()? {
+                    let a: [f32; 12] = [0.0; 12]
+                    for i in 0..12u64 {
+                        a[i] = r.f32()?
+                    }
+                    .Some(a)
+                } else {
+                    .None
+                }
+                EntModel.Trigger { waypoint, shape, mergeable, loc }
+            },
+            5 => EntModel.BlockTrigger {
+                waypoint: read_opt_u32(mut r)?,
+                shape: read_u64_le(mut r)?,
+            },
+            6 => EntModel.Dyna {
+                dyna_shape: read_opt_u64(mut r)?,
+                static_shape: read_opt_u64(mut r)?,
+                is_static: r.bool8()?,
+                source: read_opt_str(mut r)?,
+            },
+            7 => EntModel.Other {
+                class_id: read_opt_u32(mut r)?,
+                path: read_opt_str(mut r)?,
+            },
+            8 => EntModel.Vehicle {
+                physics: r.string()?,
+                visual: r.string()?,
+            },
+            tag => fail packs.err("invalid EntModel tag $tag"),
+        }
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn read_block(mut r: gbx.reader.Reader) -> Block fails { packs.Error } {
+    try {
+        let name = read_opt_str(mut r)?
+        let path = r.string()?
+        let class_id = r.u32()?
+        let waypoint = read_opt_str(mut r)?
+        let no_respawn = r.bool8()?
+        let nv = r.u32()?.to_u64()
+        let variants = Vec.with_capacity<Variant>(nv)
+        for _ in 0..nv {
+            let ground = r.bool8()?
+            let index = read_u64_le(mut r)?
+            let ng = r.u32()?.to_u64()
+            let mobils = Vec.with_capacity<Vec<Mobil>>(ng)
+            for _ in 0..ng {
+                let nm = r.u32()?.to_u64()
+                let g = Vec.with_capacity<Mobil>(nm)
+                for _ in 0..nm {
+                    let prefab = read_opt_str(mut r)?
+                    let geom_translation = read_opt_f32x3(mut r)?
+                    let geom_rotation = read_opt_f32x3(mut r)?
+                    g.push(Mobil { prefab, geom_translation, geom_rotation })
+                }
+                mobils.push(move g)
+            }
+            let nu = r.u32()?.to_u64()
+            let units = Vec.with_capacity<[i32; 3]>(nu)
+            for _ in 0..nu {
+                units.push(read_i32x3(mut r)?)
+            }
+            let nuc = r.u32()?.to_u64()
+            let unit_clips = Vec.with_capacity<Vec<str>>(nuc)
+            for _ in 0..nuc {
+                let nc = r.u32()?.to_u64()
+                let uc = Vec.with_capacity<str>(nc)
+                for _ in 0..nc {
+                    uc.push(r.string()?)
+                }
+                unit_clips.push(move uc)
+            }
+            let waypoint_trigger = read_opt_str(mut r)?
+            let waypoint_trigger_surface = read_opt_u64(mut r)?
+            variants.push(Variant {
+                ground,
+                index,
+                mobils: move mobils,
+                units: move units,
+                unit_clips: move unit_clips,
+                waypoint_trigger,
+                waypoint_trigger_surface,
+            })
+        }
+        let material_modifier = read_opt_str(mut r)?
+        let material_modifier2 = read_opt_str(mut r)?
+        let clip_type = r.u32()?
+        let symmetrical_clip = read_opt_str(mut r)?
+        Block {
+            name,
+            path,
+            class_id,
+            waypoint,
+            no_respawn,
+            variants: move variants,
+            material_modifier,
+            material_modifier2,
+            clip_type,
+            symmetrical_clip,
+        }
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+}
+
+pub fn decode_catalog(bytes: [u8]) -> Catalog fails { packs.Error } {
+    decode_catalog_owned(bytes.to_vec())?
+}
+
+pub fn decode_catalog_owned(move bytes: Vec<u8>) -> Catalog fails { packs.Error } {
+    try {
+        let r = gbx.reader.Reader.from_vec(move bytes)
+        let magic = r.bytes(8)?
+        for i in 0..8u64 {
+            if magic[i] != CACHE_MAGIC[i] {
+                fail packs.err("catalog cache: bad magic")
+            }
+        }
+        let idx = Index.default()
+        // blocks
+        let nb = r.u32()?.to_u64()
+        idx.blocks = Map.with_capacity<str, Block>(nb)
+        for _ in 0..nb {
+            let k = r.string()?
+            let b = read_block(mut r)?
+            idx.blocks.insert(k, move b)
+        }
+        // prefabs
+        let np = r.u32()?.to_u64()
+        idx.prefabs = Map.with_capacity<str, Prefab>(np)
+        for _ in 0..np {
+            let k = r.string()?
+            let ne = r.u32()?.to_u64()
+            let ents = Vec.with_capacity<Ent>(ne)
+            for _ in 0..ne {
+                let model = read_ent_model(mut r)?
+                let rx = r.f32()?
+                let ry = r.f32()?
+                let rz = r.f32()?
+                let rw = r.f32()?
+                let position = r.vec3()?
+                let params_class = read_opt_u32(mut r)?
+                let name = r.string()?
+                ents.push(Ent {
+                    model: move model,
+                    rotation: [rx, ry, rz, rw],
+                    position,
+                    params_class,
+                    name,
+                })
+            }
+            idx.prefabs.insert(k, Prefab { ents: move ents })
+        }
+        // surface infos
+        let nsi = r.u32()?.to_u64()
+        idx.surfaces = Vec.with_capacity<SurfaceInfo>(nsi)
+        for _ in 0..nsi {
+            let source = r.string()?
+            let nm = r.u32()?.to_u64()
+            let mats = Vec.with_capacity<Option<str>>(nm)
+            for _ in 0..nm {
+                mats.push(read_opt_str(mut r)?)
+            }
+            let extra_refs = r.u32()?
+            let tree: Option<packs.veget.Params> = if r.bool8()? {
+                let scale_variation = r.f32()?
+                let tilt_degrees = r.f32()?
+                let random_y = r.bool8()?
+                .Some(packs.veget.Params { scale_variation, tilt_degrees, random_y })
+            } else {
+                .None
+            }
+            idx.surfaces.push(SurfaceInfo {
+                source,
+                materials: move mats,
+                extra_refs,
+                tree,
+            })
+        }
+        // materials
+        let nmat = r.u32()?.to_u64()
+        idx.materials = Map.with_capacity<str, (u8, u8)>(nmat)
+        for _ in 0..nmat {
+            let k = r.string()?
+            let s = r.u8()?
+            let g = r.u8()?
+            idx.materials.insert(k, (s, g))
+        }
+        // modifiers
+        let nmod = r.u32()?.to_u64()
+        idx.modifiers = Map.with_capacity<str, Modifier>(nmod)
+        for _ in 0..nmod {
+            let k = r.string()?
+            let skin = read_opt_str(mut r)?
+            let folder = r.string()?
+            let ns = r.u32()?.to_u64()
+            let skinned = Vec.with_capacity<(str, str)>(ns)
+            for _ in 0..ns {
+                let a = r.string()?
+                let b = r.string()?
+                skinned.push((a, b))
+            }
+            idx.modifiers.insert(k, Modifier { skin, folder, skinned: move skinned })
+        }
+        // items
+        let nit = r.u32()?.to_u64()
+        idx.items = Map.with_capacity<str, Item>(nit)
+        for _ in 0..nit {
+            let k = r.string()?
+            let nmods = r.u32()?.to_u64()
+            let models = Vec.with_capacity<EntModel>(nmods)
+            for _ in 0..nmods {
+                models.push(read_ent_model(mut r)?)
+            }
+            let nvars = r.u32()?.to_u64()
+            let variants = Vec.with_capacity<Vec<EntModel>>(nvars)
+            for _ in 0..nvars {
+                let n = r.u32()?.to_u64()
+                let v = Vec.with_capacity<EntModel>(n)
+                for _ in 0..n {
+                    v.push(read_ent_model(mut r)?)
+                }
+                variants.push(move v)
+            }
+            let material_modifier = read_opt_str(mut r)?
+            idx.items.insert(k, Item { models: move models, variants: move variants, material_modifier })
+        }
+        // decorations
+        let ndec = r.u32()?.to_u64()
+        idx.decorations = Map.with_capacity<str, Decoration>(ndec)
+        for _ in 0..ndec {
+            let k = r.string()?
+            let name = r.string()?
+            let map = read_opt_str(mut r)?
+            let collection = read_opt_str(mut r)?
+            let size = read_i32x3(mut r)?
+            let map_size = read_opt_i32x3(mut r)?
+            let ndb = r.u32()?.to_u64()
+            let blocks = Vec.with_capacity<(str, u8, [i32; 3], u32)>(ndb)
+            for _ in 0..ndb {
+                let bn = r.string()?
+                let dir = r.u8()?
+                let coord = read_i32x3(mut r)?
+                let flags = r.u32()?
+                blocks.push((bn, dir, coord, flags))
+            }
+            let level0 = read_opt_u32(mut r)?
+            idx.decorations.insert(k, Decoration {
+                name,
+                map,
+                collection,
+                size,
+                map_size,
+                blocks: move blocks,
+                level0,
+            })
+        }
+        // collection_modifiers
+        let ncm = r.u32()?.to_u64()
+        idx.collection_modifiers = Map.with_capacity<str, str>(ncm)
+        for _ in 0..ncm {
+            let k = r.string()?
+            let v = r.string()?
+            idx.collection_modifiers.insert(k, v)
+        }
+        // errors
+        let nerr = r.u32()?.to_u64()
+        idx.errors = Vec.with_capacity<str>(nerr)
+        for _ in 0..nerr {
+            idx.errors.push(r.string()?)
+        }
+        // surfaces
+        let nsurf = r.u32()?.to_u64()
+        let surfaces = Vec.with_capacity<packs.surface.Surface>(nsurf)
+        for _ in 0..nsurf {
+            let surf = read_catalog_surface(mut r)?
+            surfaces.push(move surf)
+        }
+        if r.remaining() != 0 {
+            fail packs.err("catalog cache: trailing bytes")
+        }
+        Catalog { index: move idx, surfaces: move surfaces }
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+test "catalog_binary_roundtrip" {
+    let cat = Catalog.default()
+    cat.index.materials.insert("Stadium\\Media\\Material\\Road.Material.Gbx", (2u8, 0u8))
+    cat.index.collection_modifiers.insert("Stadium", "Stadium\\Mod.TerrainModifier.Gbx")
+    cat.index.errors.push("sample error")
+    cat.index.surfaces.push(SurfaceInfo {
+        source: "Test.Shape.Gbx",
+        materials: [.Some("Road"), .None],
+        extra_refs: 1,
+        tree: .Some(packs.veget.Params { scale_variation: 0.25, tilt_degrees: 5.0, random_y: true }),
+    })
+    cat.surfaces.push(packs.surface.Surface {
+        version: 4,
+        surf_version: 2,
+        surf: .Some(packs.surface.SurfNode {
+            kind: 13,
+            surf: packs.surface.Surf.Compound {
+                surfs: [
+                    packs.surface.SurfNode {
+                        kind: 7,
+                        surf: packs.surface.Surf.Mesh {
+                            version: 7,
+                            vertices: [[0.0, 1.0, 2.0], [3.5, -4.0, 5.25], [6.0, 7.0, 8.0]],
+                            triangles: [packs.surface.MeshTri { v: [0, 1, 2], flags: [16u8, 0u8], material: 1i16 }],
+                        },
+                        gameplay_main_dir: .Some([0.0, 0.0, 1.0]),
+                    },
+                    packs.surface.SurfNode {
+                        kind: 7,
+                        surf: packs.surface.Surf.Mesh {
+                            version: 7,
+                            vertices: [[1.0, 2.0, 3.0]],
+                            triangles: [packs.surface.MeshTri { v: [0, 70000, -1], flags: [1u8, 2u8], material: -1i16 }],
+                        },
+                        gameplay_main_dir: .Some([0.0, 0.0, 1.0]),
+                    },
+                ],
+                locs: [[1.0; 12], [2.0; 12]],
+                joints: [0i16, 1i16],
+            },
+            gameplay_main_dir: .Some([0.0, 1.0, 0.0]),
+        }),
+        materials: [packs.surface.SurfMaterial.Material(7), packs.surface.SurfMaterial.SurfaceId(16i16)],
+        material_ids: [16u16],
+    })
+    let bytes = encode_catalog(cat)
+    let back = decode_catalog(bytes.view_of())?
+    assert back == cat
+}

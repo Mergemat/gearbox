@@ -1,0 +1,282 @@
+namespace engine.vehicle.forces
+
+const BOOSTED_DAMPING_SCALE: f32 = 3.0
+
+pub fn angular_control(
+    mut vehicle: engine.vehicle.Vehicle,
+    mut dyna: engine.dyna.Dyna,
+    step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+    no_damping: bool,
+    freeze: bool,
+) {
+    let tick = step.tick
+    let dt = step.dt
+    let water_exit_deadline = vehicle.water_exit_until
+    let held = water_exit_deadline != std.u32.MAX && water_exit_deadline > tick
+    vehicle.yaw_input_direction = 0.0
+    vehicle.angular_control_scratch = 0
+    vehicle.pitch_input_direction = 0.0
+    let car_kind = tuning.car_model_kind().uses_water_angular_hold()
+    if car_kind && (vehicle.in_water != 0 || held) {
+        if tuning.water_enabled == 0 {
+            return
+        }
+        vehicle.angular_control_hold_time = tick
+        vehicle.held_pitch_rate = step.local_angular_velocity.x
+        vehicle.held_yaw_rate = step.local_angular_velocity.y
+        vehicle.roll_stabilization_active = 0
+        return
+    }
+    let state = body_state(dyna, step)
+    let rotation = state.rot.to_array()
+    let pitch_rate = step.local_angular_velocity.x
+    let yaw_rate = step.local_angular_velocity.y
+    let roll_rate = step.local_angular_velocity.z
+    let damping_pitch = -pitch_rate
+    let damping_yaw = -yaw_rate
+    let damping_roll = -roll_rate
+
+    let do_tail = false
+    if freeze || vehicle.angular_freeze != 0 {
+        if freeze {
+            vehicle.angular_control_hold_time = tick
+        }
+        vehicle.held_pitch_rate = pitch_rate
+        vehicle.held_yaw_rate = yaw_rate
+        vehicle.roll_stabilization_active = 0
+        do_tail = true
+    }
+    if !do_tail {
+        if tuning.roll_stabilization_enabled != 0 {
+            roll_stabilization(mut vehicle, tuning, mut dyna, step, rotation, pitch_rate, tick, state.vel.y)
+        }
+        let since = vehicle.angular_control_hold_time
+        if !(since != 0 && engine.numeric.wrap_sub_u32(tick, since) >= tuning.air_control_window) {
+            let steering_disabled = vehicle_has_effect_flag(vehicle, 8)
+            let level = vehicle_level(vehicle)
+            let until = engine.numeric.wrap_add_u32(tuning.level_air_control_delay_ms, since)
+            let control = tuning.level_air_control != 0 && level != 0 && tick > until && !steering_disabled
+            let (sel_yaw, boosted) = choose_held_yaw(mut vehicle, tuning, yaw_rate, control)
+            let pr = pitch_rate
+            if tuning.roll_stabilization_enabled == 0 && car_kind {
+                if vehicle.controls.brake > EPS && vehicle.held_pitch_rate > 0.0 && !control {
+                    pr = 0.0
+                }
+                vehicle.held_pitch_rate = pr
+            }
+            if boosted {
+                damping_yaw = damping_yaw * BOOSTED_DAMPING_SCALE
+                damping_pitch = damping_pitch * BOOSTED_DAMPING_SCALE
+                damping_roll = damping_roll * BOOSTED_DAMPING_SCALE
+            }
+            if !no_damping {
+                damping_roll = damping_roll * tuning.roll_damping.eval(std.f32.abs(roll_rate))
+            }
+            let vel = if control {
+                apply_air_input(mut vehicle, tuning, mut dyna, step, engine.math.Vec3.new(pr, sel_yaw, roll_rate), dt)
+            } else {
+                engine.math.Vec3.new(pr, sel_yaw, roll_rate)
+            }
+            body_set_local_angular_velocity(mut dyna, step, vel)
+        }
+    }
+    damping_torque(mut dyna, step, tuning, no_damping, damping_pitch, damping_yaw, damping_roll)
+}
+
+fn roll_stabilization(
+    mut vehicle: engine.vehicle.Vehicle,
+    tuning: engine.vehicle.Tuning,
+    mut dyna: engine.dyna.Dyna,
+    step: ForceStep,
+    rotation: [f32; 9],
+    pitch_rate: f32,
+    tick: u32,
+    vertical_velocity: f32,
+) {
+    let a = rotation[7]
+    let b = rotation[1]
+    let len = std.f32.sqrt(a * a + b * b)
+    let sg = sign_one(rotation[5])
+    let s4 = rotation[4]
+    let roll = engine.math.angle_approx(len, s4) * HALF_TURN_DEGREES / PI * -sg
+    let x0 = vehicle.controls.brake
+    if x0 > EPS && vehicle.roll_stabilization_active == 0 {
+        vehicle.roll_stabilization_start = tick
+        vehicle.roll_stabilization_active = 1
+        vehicle.roll_stabilization_released = 0
+    }
+    if vehicle.roll_stabilization_active != 0 {
+        let tq = -pitch_rate * tuning.roll_angular_damping
+        if x0 > EPS && vehicle.roll_stabilization_released == 0 {
+            let until = engine.numeric.wrap_add_u32(vehicle.roll_stabilization_start, tuning.roll_stabilization_ms)
+            if tick < until && tuning.roll_vertical_speed_limit > vertical_velocity {
+                let c = tuning.roll_stabilization_force.eval(roll)
+                let k = c * tuning.roll_force_scale
+                let c0 = c + 0.0
+                let fz = k * a + 0.0
+                let fy = k * b + 0.0
+                let out = engine.math.Vec3.new(
+                    (c0 * rotation[3] + fy * rotation[0]) + fz * rotation[6],
+                    (c0 * rotation[4] + fy * rotation[1]) + fz * rotation[7],
+                    (fy * rotation[2] + c0 * rotation[5]) + fz * rotation[8],
+                )
+                body_add_local_force(mut dyna, step, out)
+            }
+            tq = tq - tuning.roll_stabilization_torque.eval(roll)
+        } else {
+            vehicle.roll_stabilization_released = 1
+        }
+        body_add_local_torque(mut dyna, step, engine.math.Vec3.new(tq, 0.0, 0.0))
+    }
+}
+
+fn limit_pitch(
+    vehicle: engine.vehicle.Vehicle,
+    tuning: engine.vehicle.Tuning,
+    mut dyna: engine.dyna.Dyna,
+    step: ForceStep,
+    pitch_rate: f32,
+    drag_in: f32,
+) -> f32 {
+    let drag = drag_in
+    let gas = vehicle.controls.gas
+    let brake = vehicle.controls.brake
+    let qw = vehicle.quat.w
+    let qx = vehicle.quat.x
+    let qy = vehicle.quat.y
+    let qz = vehicle.quat.z
+    let a0 = qw * 0.0
+    let b0 = qx * 0.0
+    let c0 = qy * 0.0
+    let d0 = qz * 0.0
+    let x1 = (qx - c0) + a0
+    let x4 = (b0 - c0) + qw
+    let x2 = (c0 - qz) + a0
+    let x11 = (d0 - b0) + qw
+    let p = x1 * qy - x11 * qz
+    let r = x11 * qx - x2 * qy
+    let qq = x2 * qz - x1 * qx
+    let y1 = (qy - d0) + a0
+    let x8 = (d0 - qx) + a0
+    let u = x4 * qy - qz * x8
+    let s2 = qx * x8 - y1 * qy
+    let t2 = y1 * qz - qx * x4
+    let fwd = (((p + p) + 0.0) * 0.0 + ((qq + qq) + 1.0)) + ((r + r) + 0.0) * 0.0
+    let up = ((((u + u) + 0.0) * 0.0) + ((t2 + t2) + 0.0)) + ((s2 + s2) + 1.0) * 0.0
+    let pitch_limit = tuning.pitch_limit_degrees * PI / HALF_TURN_DEGREES
+    let negative_limit = -pitch_limit
+    let gas_pressed = gas > PEDAL_THRESHOLD
+    let brake_pressed = brake > PEDAL_THRESHOLD
+    let torque: f32 = 0.0
+    if (fwd > negative_limit && pitch_limit > up) || (pitch_limit > fwd && up > negative_limit) {
+        if gas_pressed {
+            let c = tuning.pitch_limit_scale.eval(up * HALF_TURN_DEGREES / PI)
+            drag = drag * c
+        }
+        if pitch_rate > 0.0 {
+            torque = tuning.pitch_limit_torque.eval(pitch_rate)
+        }
+    }
+    if (fwd > negative_limit && up > negative_limit) || (pitch_limit > fwd && pitch_limit > up) {
+        if brake_pressed {
+            let c = tuning.pitch_limit_scale.eval(up * HALF_TURN_DEGREES / PI)
+            drag = drag * c
+        }
+        if 0.0 > pitch_rate {
+            torque = tuning.pitch_limit_torque.eval(pitch_rate)
+        }
+    }
+    body_add_local_torque(mut dyna, step, engine.math.Vec3.new(torque, 0.0, 0.0))
+    drag
+}
+
+fn choose_held_yaw(
+    mut vehicle: engine.vehicle.Vehicle,
+    tuning: engine.vehicle.Tuning,
+    yaw_rate: f32,
+    control: bool,
+) -> (f32, bool) {
+    let boosted = false
+    let selected_yaw: f32 = yaw_rate
+    if vehicle.axis_torque_enabled != 0 || control {
+        vehicle.held_yaw_rate = selected_yaw
+    } else {
+        let steer = vehicle.controls.steer
+        let held_rate = vehicle.held_yaw_rate
+        if (steer > EPS && held_rate > 0.0) || (-EPS > steer && 0.0 > held_rate) {
+            selected_yaw = yaw_rate
+            boosted = true
+            vehicle.held_yaw_rate = selected_yaw
+        } else if std.f32.abs(steer) > EPS {
+            if std.f32.abs(yaw_rate) > tuning.yaw_hold_threshold {
+                boosted = true
+                selected_yaw = yaw_rate
+                vehicle.held_yaw_rate = selected_yaw
+            } else {
+                selected_yaw = held_rate
+            }
+        } else {
+            selected_yaw = yaw_rate
+            vehicle.held_yaw_rate = selected_yaw
+        }
+    }
+    (selected_yaw, boosted)
+}
+
+fn apply_air_input(
+    mut vehicle: engine.vehicle.Vehicle,
+    tuning: engine.vehicle.Tuning,
+    mut dyna: engine.dyna.Dyna,
+    step: ForceStep,
+    angular_velocity: engine.math.Vec3,
+    dt: f32,
+) -> engine.math.Vec3 {
+    let pitch_rate = angular_velocity.x
+    let yaw_rate = angular_velocity.y
+    let steering_input = -vehicle.controls.steer
+    let response = tuning.yaw_control.eval(sign_one(steering_input * yaw_rate) * std.f32.abs(yaw_rate))
+    yaw_rate = yaw_rate + response * (steering_input * dt)
+    if steering_input != 0.0 {
+        vehicle.yaw_input_direction = sign_one(steering_input)
+    }
+    if tuning.pitch_control_enabled != 0 {
+        let gas = vehicle.controls.gas
+        let brake = vehicle.controls.brake
+        let pedal_difference = gas - brake
+        vehicle.pitch_input_active = if brake + gas > EPS { 1 } else { 0 }
+        let p_resp = tuning.pitch_control.eval(sign_one(pedal_difference * pitch_rate) * std.f32.abs(pitch_rate))
+        let pitch_delta = p_resp * (pedal_difference * dt)
+        if pedal_difference != 0.0 {
+            vehicle.pitch_input_direction = sign_one(pedal_difference)
+        }
+        if tuning.pitch_limit_enabled != 0 {
+            pitch_delta = limit_pitch(vehicle, tuning, mut dyna, step, pitch_rate, pitch_delta)
+        }
+        pitch_rate = pitch_rate + pitch_delta
+    }
+    engine.math.Vec3.new(pitch_rate, yaw_rate, angular_velocity.z)
+}
+
+fn damping_torque(
+    mut dyna: engine.dyna.Dyna,
+    step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+    no_damping: bool,
+    damping_pitch: f32,
+    damping_yaw: f32,
+    damping_roll: f32,
+) {
+    if !no_damping {
+        let len = std.f32.sqrt(damping_yaw * damping_yaw + damping_pitch * damping_pitch + damping_roll * damping_roll)
+        if len >= EPS {
+            let inv = 1.0 / len
+            let k = len * tuning.angular_drag_quadratic * len + len * tuning.angular_drag_linear
+            body_add_local_torque(
+                mut dyna,
+                step,
+                engine.math.Vec3.new(damping_pitch * inv * k, damping_yaw * inv * k, damping_roll * inv * k),
+            )
+        }
+    }
+}

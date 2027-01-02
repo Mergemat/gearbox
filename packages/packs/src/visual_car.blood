@@ -1,0 +1,409 @@
+namespace packs.visual
+
+@derive(Eq)
+pub struct WheelPivot {
+    pub name: str,
+    pub transform: [f32; 12],
+    pub steering: bool,
+    pub driven: bool,
+    pub instances: Vec<u64>,
+    pub hubs: Vec<u64>,
+    pub physics_transform: [f32; 12],
+}
+
+@derive(Eq, Show)
+pub struct Bone {
+    pub name: str,
+    pub bind_transform: [f32; 12],
+    pub parent: i16,
+}
+
+@derive(Eq)
+pub struct CarVisual {
+    pub car: str,
+    pub instances: Vec<Instance>,
+    pub wheels: Vec<WheelPivot>,
+    pub skeleton: Vec<Bone>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+fn bits_to_transform(raw: [u32; 12]) -> [f32; 12] {
+    let out: [f32; 12] = [0.0; 12]
+    for i in 0..12u64 {
+        out[i] = std.f32.from_bits(raw[i])
+    }
+    out
+}
+
+fn strip_suffix_opt(s: str, suffix: str) -> Option<str> {
+    if s.ends_with(suffix) {
+        .Some(s[0..(s.len() - suffix.len())].clone())
+    } else {
+        .None
+    }
+}
+
+fn last_after_underscore(s: str) -> str {
+    let parts = s.split("_")
+    if parts.is_empty() {
+        ""
+    } else {
+        parts[parts.len() - 1].clone()
+    }
+}
+
+fn car_load(
+    mut cache: VisualCache,
+    car: engine.vehicle.Car,
+) -> CarVisual needs { std.sys.Fs } fails { packs.Error } {
+    let begin = cache.diagnostics.len()
+    let .Some(ps) = cache.packs else {
+        fail packs.err("no pack set")
+    }
+    let model = packs.car_model.load(ps, car.name())?
+    let .Some(skel) = model.collision.skeleton else {
+        fail packs.err("car skeleton absent")
+    }
+    let wheels = Vec.with_capacity<WheelPivot>(model.wheels.len())
+    for wi in 0..model.wheels.len() {
+        let w = model.wheels[wi]
+        let found: Option<u64> = .None
+        for si in 0..skel.names.len() {
+            if skel.names[si] == w.name {
+                found = .Some(si)
+                break
+            }
+        }
+        let .Some(idx) = found else {
+            fail packs.err("wheel pivot absent")
+        }
+        let t = bits_to_transform(skel.transforms[idx])
+        wheels.push(WheelPivot {
+            name: w.name.clone(),
+            transform: t,
+            steering: w.steering != 0,
+            driven: w.driven != 0,
+            instances: [],
+            hubs: [],
+            physics_transform: t,
+        })
+    }
+
+    let folder: str = match car {
+        .Sport => "Stadium/Standard",
+        .Snow => "Snow",
+        .Rally => "Rally",
+        .Desert => "Desert",
+    }
+    let path = "Skins/Models/CarSport/${folder}/MainBody.Mesh.gbx"
+    let parts = cache.file_parts(path, 0, 0)?
+    let texture_folder: str = if car == .Sport { "Stadium/Common" } else { folder }
+    let skeleton_path = "Skins/Models/CarSport/${texture_folder}/MainBody.Skel.Gbx"
+    let bytes = cache.read(skeleton_path)?
+    let layout = packs.nodes.layout(bytes.view_of())?
+    let reader = vis_cursor(bytes.view_of(), layout.head.body_start)?
+    let skeleton: Vec<Bone> = []
+    try {
+        let cls = reader.u32()?
+        let ver = reader.u32()?
+        if cls != 0x090ba000 || ver != 20 {
+            fail packs.err("visual skeleton archive")
+        }
+        let _ = reader.id()?
+        let n_bones = reader.u16()?.to_u64()
+        for _ in 0..n_bones {
+            let .Some(bname) = reader.id()? else {
+                fail packs.err("visual bone name absent")
+            }
+            let parent = reader.i16()?
+            let bind_transform = IDENTITY
+            for i in 0..12u64 {
+                bind_transform[i] = reader.f32()?
+            }
+            skeleton.push(Bone { name: bname, parent, bind_transform })
+        }
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+
+    for wi in 0..wheels.len() {
+        let base: str = match strip_suffix_opt(wheels[wi].name, "Surf") {
+            .Some(p) => p,
+            .None => wheels[wi].name.clone(),
+        }
+        let visual_name = "${base}Wheel"
+        let found: Option<[f32; 12]> = .None
+        for bi in 0..skeleton.len() {
+            if skeleton[bi].name == visual_name {
+                found = .Some(skeleton[bi].bind_transform)
+                break
+            }
+        }
+        let .Some(bt) = found else {
+            fail packs.err("visual wheel joint $visual_name absent")
+        }
+        wheels[wi].transform = bt
+    }
+
+    let overrides = Map.new<u64, u64>()
+    let tex_specs: [(str, TextureRole); 4] = [
+        ("B", TextureRole.Albedo),
+        ("N", TextureRole.Normal),
+        ("R", TextureRole.Specular),
+        ("I", TextureRole.Emissive),
+    ]
+    for pi in 0..parts.len() {
+        let submeshes = cache.meshes[parts[pi].mesh].submeshes.clone()
+        for si in 0..submeshes.len() {
+            let s = submeshes[si]
+            let name = cache.materials[s.material].name.clone()
+            let tail = std.text.ascii_lower_str(last_after_underscore(name))
+            let group: str = match tail {
+                "skin" => "Skin",
+                "details" => "Details",
+                "wheels" => "Wheels",
+                "glass" => "Glass",
+                _ => continue,
+            }
+            let material = cache.materials[s.material].clone()
+            for ti in 0..4u64 {
+                let (suffix, role) = tex_specs[ti]
+                let tpath = "Skins/Models/CarSport/${texture_folder}/${group}_${suffix}.dds"
+                let has_tex = match cache.packs {
+                    .Some(ps2) => ps2.find(tpath) is .Some(_),
+                    .None => false,
+                }
+                if !has_tex {
+                    continue
+                }
+                match try cache.texture(tpath) {
+                    .Ok(texture) => material.textures.push(TextureBinding {
+                        sampler: "${group}_${suffix}",
+                        role,
+                        texture,
+                        bitmap_usage: .None,
+                    }),
+                    .Err(e) => cache.report("car-texture", tpath, e.msg),
+                }
+            }
+            if !overrides.contains(s.material) {
+                let id = cache.materials.len()
+                cache.materials.push(move material)
+                overrides.insert(s.material, id)
+            }
+        }
+    }
+
+    let instances: Vec<Instance> = []
+    for pi in 0..parts.len() {
+        let part = parts[pi]
+        let mesh = cache.meshes[part.mesh].clone()
+        let joints: Vec<Option<(u64, bool)>> = Vec.with_capacity(mesh.skin_bones.len())
+        for bi in 0..mesh.skin_bones.len() {
+            let bname = mesh.skin_bones[bi]
+            let match_info: Option<(str, bool)> = match strip_suffix_opt(bname, "Wheel") {
+                .Some(prefix) => .Some((prefix, false)),
+                .None => match strip_suffix_opt(bname, "Hub") {
+                    .Some(prefix) => .Some((prefix, true)),
+                    .None => .None,
+                },
+            }
+            let resolved: Option<(u64, bool)> = match match_info {
+                .Some((prefix, hub)) => {
+                    let wi_opt: Option<u64> = .None
+                    for wi in 0..wheels.len() {
+                        if strip_suffix_opt(wheels[wi].name, "Surf") == .Some(prefix.clone()) {
+                            wi_opt = .Some(wi)
+                            break
+                        }
+                    }
+                    match wi_opt {
+                        .Some(wi) => .Some((wi, hub)),
+                        .None => .None,
+                    }
+                },
+                .None => .None,
+            }
+            joints.push(resolved)
+        }
+
+        let wheel_tris = Map.new<u64, Vec<u32>>()
+        let body: Vec<u32> = []
+        let n_tris = mesh.indices.len() / 3
+        let rigid_joints = mesh.joint_indices.len() == mesh.positions.len() && mesh.blend_weights.is_empty()
+        for ti in 0..n_tris {
+            let i0 = mesh.indices[ti * 3]
+            let i1 = mesh.indices[ti * 3 + 1]
+            let i2 = mesh.indices[ti * 3 + 2]
+            let wheel_opt: Option<(u64, bool)> = .None
+            if rigid_joints {
+                let j = mesh.joint_indices[i0.to_u64()][0]
+                if j.to_u64() < joints.len() {
+                    if joints[j.to_u64()] is .Some(wh) {
+                        if mesh.joint_indices[i1.to_u64()][0] == j && mesh.joint_indices[i2.to_u64()][0] == j {
+                            wheel_opt = .Some(wh)
+                        }
+                    }
+                }
+            }
+            match wheel_opt {
+                .Some((w_idx, hub)) => {
+                    let wkey = w_idx * 2 + (if hub { 1u64 } else { 0u64 })
+                    if !wheel_tris.contains(wkey) {
+                        wheel_tris.insert(wkey, [])
+                    }
+                    let _ = wheel_tris.modify(wkey) { mut v =>
+                        v.push(i0)
+                        v.push(i1)
+                        v.push(i2)
+                    }
+                },
+                .None => {
+                    body.push(i0)
+                    body.push(i1)
+                    body.push(i2)
+                },
+            }
+        }
+
+        if !body.is_empty() {
+            let id: u64 = if wheel_tris.is_empty() {
+                part.mesh
+            } else {
+                let nid = cache.meshes.len()
+                cache.meshes.push(car_subset(mesh, body.view_of(), IDENTITY))
+                nid
+            }
+            instances.push(Instance {
+                name: "${car.name()}/body/${mesh.name}",
+                mesh_id: id,
+                transform: transform(chain(part.chain.view_of())),
+                material_overrides: overrides.clone(),
+            })
+        }
+
+        let wkeys = wheel_tris.keys()
+        wkeys.sort()
+        for ki in 0..wkeys.len() {
+            let wkey = wkeys[ki]
+            let wheel_idx = wkey / 2
+            let hub = (wkey % 2) == 1
+            let .Some(indices) = wheel_tris.remove(wkey) else {
+                continue
+            }
+            let pivot = wheels[wheel_idx].transform
+            let inv = car_inverse(pivot)
+            let id = cache.meshes.len()
+            cache.meshes.push(car_subset(mesh, indices.view_of(), inv))
+            if hub {
+                wheels[wheel_idx].hubs.push(instances.len())
+            } else {
+                wheels[wheel_idx].instances.push(instances.len())
+            }
+            instances.push(Instance {
+                name: "${car.name()}/${wheels[wheel_idx].name}",
+                mesh_id: id,
+                transform: pivot,
+                material_overrides: overrides.clone(),
+            })
+        }
+    }
+
+    for wi in 0..wheels.len() {
+        if wheels[wi].instances.is_empty() {
+            cache.report("car-wheel", car.name(), "no rigid triangles assigned to ${wheels[wi].name}")
+        }
+    }
+
+    CarVisual {
+        car: car.name(),
+        instances,
+        wheels,
+        skeleton,
+        diagnostics: copy_diags(cache.diagnostics.view_of(), begin),
+    }
+}
+
+fn car_inverse(t: [f32; 12]) -> [f32; 12] {
+    let out = IDENTITY
+    for i in 0..3u64 {
+        for j in 0..3u64 {
+            out[i * 3 + j] = t[j * 3 + i]
+        }
+    }
+    for i in 0..3u64 {
+        out[9 + i] = -(out[i * 3] * t[9] + out[i * 3 + 1] * t[10] + out[i * 3 + 2] * t[11])
+    }
+    out
+}
+
+fn car_rotate_vec(t: [f32; 12], v: [f32; 3]) -> [f32; 3] {
+    [
+        t[0] * v[0] + t[1] * v[1] + t[2] * v[2],
+        t[3] * v[0] + t[4] * v[1] + t[5] * v[2],
+        t[6] * v[0] + t[7] * v[1] + t[8] * v[2],
+    ]
+}
+
+fn car_subset(source: Mesh, indices: [u32], t: [f32; 12]) -> Mesh {
+    let uvs: Vec<Vec<[f32; 2]>> = Vec.with_capacity(source.uvs.len())
+    for _ in 0..source.uvs.len() {
+        uvs.push([])
+    }
+    let colors: Vec<Vec<[f32; 4]>> = Vec.with_capacity(source.colors.len())
+    for _ in 0..source.colors.len() {
+        colors.push([])
+    }
+    let mesh = Mesh {
+        name: source.name.clone(),
+        uvs,
+        colors,
+        ..Mesh.default()
+    }
+    let remap = Map.new<u32, u32>()
+    let n_pos = source.positions.len()
+    for ii in 0..indices.len() {
+        let index = indices[ii]
+        let mapped: u32 = match remap.lookup(index) {
+            .Some(m) => m,
+            .None => {
+                let i = index.to_u64()
+                let m = mesh.positions.len().to_u32()
+                mesh.positions.push(point(t, source.positions[i]))
+                if source.normals.len() == n_pos {
+                    mesh.normals.push(car_rotate_vec(t, source.normals[i]))
+                }
+                if source.tangent_u.len() == n_pos {
+                    mesh.tangent_u.push(car_rotate_vec(t, source.tangent_u[i]))
+                }
+                if source.tangent_v.len() == n_pos {
+                    mesh.tangent_v.push(car_rotate_vec(t, source.tangent_v[i]))
+                }
+                for ch in 0..source.uvs.len() {
+                    if source.uvs[ch].len() == n_pos {
+                        mesh.uvs[ch].push(source.uvs[ch][i])
+                    }
+                }
+                for ch in 0..source.colors.len() {
+                    if source.colors[ch].len() == n_pos {
+                        mesh.colors[ch].push(source.colors[ch][i])
+                    }
+                }
+                remap.insert(index, m)
+                m
+            },
+        }
+        mesh.indices.push(mapped)
+    }
+    for si in 0..source.submeshes.len() {
+        let s = source.submeshes[si]
+        mesh.submeshes.push(Submesh {
+            first_index: 0,
+            index_count: indices.len().to_u32(),
+            material: s.material,
+            lod_mask: s.lod_mask,
+        })
+    }
+    mesh
+}

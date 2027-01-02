@@ -1,0 +1,23 @@
+namespace engine.arrays
+
+@derive(Copy, Eq, Show)
+pub struct TreeNode {
+    pub bounds: engine.math.Aabb = engine.math.AABB_ZERO,
+    pub link: u32 = 0,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Triangle {
+    pub verts: [u32; 3] = [0, 0, 0],
+    pub surface: u8 = 0,
+    pub gameplay: u8 = 0,
+    pub tie_break: u16 = 0,
+}
+
+@derive(Copy, Eq, Show)
+pub struct CookedTriangle {
+    pub normal: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub offset: f32 = 0.0,
+    pub verts: [u32; 3] = [0, 0, 0],
+    pub ids: u16 = 0,
+}

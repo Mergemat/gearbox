@@ -1,0 +1,34 @@
+namespace world.statics.anchored
+
+pub fn item_iso(item: gbx.map.Item) -> packs.placement.Iso {
+    let (r, p) = world.statics.spawn.item_location(item)
+    packs.placement.Iso { q: packs.placement.rotation_quat(r), p }
+}
+
+pub fn items(
+    map: gbx.map.Map,
+    assets: packs.assets.Assets,
+    mut src: world.statics.packs.PackSource,
+) -> Vec<Result<Vec<world.statics.items.ItemSpec>, str>> {
+    let out: Vec<Result<Vec<world.statics.items.ItemSpec>, str>> = Vec.with_capacity(map.items.len())
+    for item in map.items {
+        let iso = item_iso(item)
+        let location = world.statics.spawn.item_location(item)
+        match try src.item_parts(assets, item, iso, location) {
+            .Ok(parts) => {
+                let specs: Vec<world.statics.items.ItemSpec> = Vec.with_capacity(parts.len())
+                for (role, shape, transform) in parts {
+                    let kind = match role {
+                        .SpecialTrigger => world.statics.items.Kind.Gate,
+                        .Waypoint(_) => world.statics.items.Kind.Waypoint(.None),
+                        _ => world.statics.items.Kind.Solid,
+                    }
+                    specs.push(world.statics.items.ItemSpec { kind, shape, transform })
+                }
+                out.push(.Ok(move specs))
+            },
+            .Err(e) => out.push(.Err(e.message)),
+        }
+    }
+    out
+}

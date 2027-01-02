@@ -1,7 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
-    "apps/cli", "apps/editor",
+    "apps/editor",
+    "packages/ffi",
     "packages/engine", "packages/gbx", "packages/net", "packages/packs", "packages/run", "packages/search", "packages/trace", "packages/world",
 ]
 
@@ -35,6 +36,7 @@ len_without_is_empty = "allow"
 
 [profile.release]
 debug = 1
+lto = "thin"
 
 [profile.fast]
 inherits = "release"

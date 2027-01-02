@@ -1,0 +1,128 @@
+namespace engine.dyna.solver
+
+@derive(Copy, Eq, Show)
+pub struct ContactRow {
+    pub body: u32 = 0,
+    pub point: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub normal: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub bias: f32 = 0.0,
+    pub mass_factor: f32 = 0.0,
+    pub impulse: f32 = 0.0,
+}
+
+pub const CONTACT_ROW_DEFAULT: ContactRow = ContactRow {
+    body: 0,
+    point: engine.math.VEC3_ZERO,
+    normal: engine.math.VEC3_ZERO,
+    bias: 0.0,
+    mass_factor: 0.0,
+    impulse: 0.0,
+}
+
+@inline
+pub fn ContactRow.default() -> ContactRow {
+    CONTACT_ROW_DEFAULT
+}
+
+@derive(Copy, Eq, Show)
+pub struct ImpulseContact {
+    pub point: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub normal: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub other: Option<engine.dyna.BodyHandle> = Option<engine.dyna.BodyHandle>.None,
+}
+
+pub fn contact_inverse_mass(
+    k: engine.dyna.BodyInertia,
+    state: engine.dyna.BodyState,
+    p: engine.math.Vec3,
+    n: engine.math.Vec3,
+) -> f32 {
+    let r = state.pos.sub(p)
+    let c0 = n.z * r.y - n.y * r.z
+    let c2 = n.y * r.x - n.x * r.y
+    let c1 = n.x * r.z - n.z * r.x
+    c1 * k.diagonal.y * c1 + c0 * k.diagonal.x * c0 + c2 * k.diagonal.z * c2 + k.inverse_mass
+}
+
+pub fn solve_contacts(mut bodies: Vec<engine.dyna.Body>, mut rows: Vec<ContactRow>) -> f32 {
+    let worst: f32 = 0.0
+    let i: u64 = 0
+    while i < rows.len() {
+        let row = rows[i]
+        let b_idx = row.body.to_u64()
+        let state = bodies[b_idx].state
+        let k = bodies[b_idx].inertia
+        let r = row.point.sub(state.pos)
+        let v = state.point_velocity(row.point)
+        let n = row.normal
+        let vn = v.dot_yxz(n) + row.bias
+        let acc = engine.math.maxss(0.0, (-vn) * row.mass_factor + row.impulse)
+        let change = acc - row.impulse
+        let d = engine.math.Vec3.new(n.x * change, n.y * change, n.z * change)
+        bodies[b_idx].state.vel.x = state.vel.x + k.inverse_mass * d.x
+        bodies[b_idx].state.vel.y = state.vel.y + d.y * k.inverse_mass
+        bodies[b_idx].state.vel.z = state.vel.z + d.z * k.inverse_mass
+        bodies[b_idx].state.ang_vel.x = state.ang_vel.x + (d.z * r.y - d.y * r.z) * k.diagonal.x
+        bodies[b_idx].state.ang_vel.y = state.ang_vel.y + (d.x * r.z - d.z * r.x) * k.diagonal.y
+        bodies[b_idx].state.ang_vel.z = state.ang_vel.z + (d.y * r.x - d.x * r.y) * k.diagonal.z
+        rows[i].impulse = acc
+        let absolute = std.f32.abs(change)
+        if !(worst >= absolute) {
+            worst = absolute
+        }
+        i = i + 1
+    }
+    worst
+}
+
+pub fn clip_sum(radius: f32, displacements: [engine.math.Vec3]) -> engine.math.Vec3 {
+    if displacements.len() == 0 {
+        return engine.math.VEC3_ZERO
+    }
+    let v = displacements[0]
+    let i: u64 = 1
+    while i < displacements.len() {
+        let p = displacements[i]
+        let dot = p.x * v.x + p.y * v.y + p.z * v.z
+        if dot > 0.0 {
+            let sq = v.x * v.x + v.y * v.y + v.z * v.z
+            if sq > engine.dyna.constants.MIN_CLIP_LENGTH_SQUARED {
+                let t = engine.math.minss(sq, dot) / sq
+                v = engine.math.Vec3.new(v.x - v.x * t, v.y - v.y * t, v.z - v.z * t)
+            }
+        }
+        v = v.add(p)
+        i = i + 1
+    }
+    let sq = v.x * v.x + v.y * v.y + v.z * v.z
+    if sq > radius * radius {
+        let s = 1.0 / std.f32.sqrt(sq)
+        engine.math.Vec3.new(v.x - v.x * s * radius, v.y - v.y * s * radius, v.z - v.z * s * radius)
+    } else {
+        engine.math.VEC3_ZERO
+    }
+}
+
+@overflow(wrap)
+fn wrap_sub_i64(a: i64, b: i64) -> i64 {
+    a - b
+}
+
+pub fn closest_time_ms(now: i64, max: f32, a: engine.math.Vec3, b: engine.math.Vec3) -> i64 {
+    let dot = b.dot_yxz(a)
+    let sq = b.x * b.x + b.y * b.y + b.z * b.z + engine.dyna.constants.SOLVER_EPSILON
+    let t = (-dot) / sq
+    let min = engine.dyna.constants.SAMPLE_DT
+    if t < min || std.f32.is_nan(t) {
+        t = min
+    } else if !(max >= t) {
+        t = max
+    }
+    let d = (max - t).to_f64() * -1.0e9
+    let i = if std.f64.is_nan(d) || !(d >= -9.223372036854775808e18 && d < 9.223372036854775807e18) {
+        std.i64.MIN
+    } else {
+        d.to_i64()
+    }
+    wrap_sub_i64(now, i) / 1000000i64
+}

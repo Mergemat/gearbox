@@ -1,0 +1,9 @@
+namespace world
+
+pub struct Error {
+    pub message: str = "",
+}
+
+pub fn Error.new(message: str) -> Error {
+    Error { message: message.clone() }
+}

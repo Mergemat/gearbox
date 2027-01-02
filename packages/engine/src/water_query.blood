@@ -1,0 +1,121 @@
+namespace engine.water
+
+pub const LAYER_MARGIN: f32 = 0.00001
+
+pub fn grid_cell_at(g: engine.world_water.Grid, point: [f32; 2]) -> [i32; 2] {
+    [
+        engine.math.cvtt(engine.numeric.floorf((point[0] - g.origin[0]) * g.inverse_cell[0])),
+        engine.math.cvtt(engine.numeric.floorf((point[1] - g.origin[1]) * g.inverse_cell[1])),
+    ]
+}
+
+pub fn grid_contains_cell(g: engine.world_water.Grid, cell: [i32; 2]) -> bool {
+    cell[0] >= 0 && cell[1] >= 0 && cell[0] < g.size[0].to_i32() && cell[1] < g.size[1].to_i32()
+}
+
+@overflow(wrap)
+fn grid_index(g: engine.world_water.Grid, cell: [i32; 2]) -> u64 {
+    (g.size[0] * cell[1].to_u32() + cell[0].to_u32()).to_u64()
+}
+
+pub fn grid_column_at(
+    g: engine.world_water.Grid,
+    cell: [i32; 2],
+    columns: [engine.world_water.Column],
+    default_col: engine.world_water.Column,
+) -> engine.world_water.Column {
+    if grid_contains_cell(g, cell) { columns[grid_index(g, cell)] } else { default_col }
+}
+
+pub fn grid_head_at(g: engine.world_water.Grid, cell: [i32; 2], heads: [u32]) -> u32 {
+    if grid_contains_cell(g, cell) { heads[grid_index(g, cell)] } else { g.default_value }
+}
+
+pub fn layer_span(l: engine.world_water.Layer, height: f32) -> [f32; 2] {
+    [
+        l.bottom.to_f32() * height - LAYER_MARGIN,
+        engine.numeric.wrap_add_u32(l.top, 1).to_f32() * height + LAYER_MARGIN,
+    ]
+}
+
+pub fn model_box_overlaps(
+    mb: engine.world_water.ModelBox,
+    model: engine.world_water.VoxelGrid,
+    point: engine.math.Vec3,
+    top: f32,
+) -> bool {
+    let row_x = mb.inverse.rot.rows[0]
+    let row_y = mb.inverse.rot.rows[1]
+    let row_z = mb.inverse.rot.rows[2]
+    let origin = mb.inverse.pos
+    let local_y = point.x * row_y.x + point.y * row_y.y + point.z * row_y.z + origin.y
+    let local_x = point.y * row_x.y + point.x * row_x.x + point.z * row_x.z + origin.x
+    let local_z = point.x * row_z.x + point.y * row_z.y + point.z * row_z.z + origin.z
+    let local_top = (top - point.y) + local_y
+    let next = grid_head_at(model.grid, grid_cell_at(model.grid, [local_x, local_z]), model.heads.view_of())
+    while next.to_u64() < model.entries.len() {
+        let entry = model.entries[next.to_u64()]
+        next = entry.next
+        let span = layer_span(model.layers[entry.value.to_u64()], model.height)
+        if !(local_top < span[0]) && span[1] >= local_y {
+            return true
+        }
+    }
+    false
+}
+
+pub fn model_box_surface(mb: engine.world_water.ModelBox, model: engine.world_water.VoxelGrid) -> f32 {
+    engine.numeric.wrap_add_u32(model.max_y, 1).to_f32() * model.height + mb.placement.pos.y
+}
+
+@derive(Copy, Eq, Show)
+pub struct QueryResult {
+    pub hit: bool = false,
+    pub depth: f32 = 0.0,
+    pub material: u32 = 0,
+}
+
+pub fn query(
+    water: engine.world_water.Water,
+    point: engine.math.Vec3,
+    height: f32,
+    want_depth: bool,
+) -> QueryResult {
+    let res = QueryResult {}
+    if water.queries_disabled || water.volumes.is_empty() {
+        return res
+    }
+    let horizontal: [f32; 2] = [point.x, point.z]
+    let top = point.y + height
+    let best = std.f32.MIN
+    for volume in water.volumes {
+        let col = grid_column_at(
+            volume.grid,
+            grid_cell_at(volume.grid, horizontal),
+            volume.columns.view_of(),
+            volume.default_column,
+        )
+        if col.surface > col.bottom && top > col.bottom && col.surface > point.y {
+            return QueryResult { hit: true, depth: col.surface, material: col.material }
+        }
+        let next = grid_head_at(volume.box_grid, grid_cell_at(volume.box_grid, horizontal), volume.heads.view_of())
+        while next.to_u64() < volume.entries.len() {
+            let entry = volume.entries[next.to_u64()]
+            next = entry.next
+            let mb = volume.boxes[entry.value.to_u64()]
+            let model = water.models[mb.model.to_u64()]
+            if model_box_overlaps(mb, model, point, top) {
+                res.hit = true
+                res.material = model.material
+                if !want_depth {
+                    return res
+                }
+                best = engine.math.maxss(model_box_surface(mb, model), best)
+            }
+        }
+        if want_depth {
+            res.depth = if res.hit { engine.math.minss(top, best) } else { 0.0 }
+        }
+    }
+    res
+}

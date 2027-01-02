@@ -1,0 +1,151 @@
+namespace packs.crypto
+
+pub struct Blowfish {
+    priv p: [u32; 18],
+    priv s: [[u32; 256]; 4],
+}
+
+const ROUNDS: u64 = 8
+
+@overflow(wrap)
+pub fn Blowfish.new(key: [u8]) -> Blowfish {
+    assert key.len() > 0
+    let bf = Blowfish { p: P, s: S }
+    let j: u64 = 0
+    for i in 0..(ROUNDS + 2) {
+        let data: u32 = 0
+        for k in 0..4u32 {
+            data = data | (key[j].to_u32() << (k * 8))
+            j = (j + 1) % key.len()
+        }
+        bf.p[i] = bf.p[i] ^ data
+    }
+    let l: u32 = 0
+    let r: u32 = 0
+    let i: u64 = 0
+    while i < ROUNDS + 2 {
+        bf.encrypt_lr(mut l, mut r)
+        bf.p[i] = l
+        bf.p[i + 1] = r
+        i = i + 2
+    }
+    for si in 0..4u64 {
+        let sj: u64 = 0
+        while sj < 256 {
+            bf.encrypt_lr(mut l, mut r)
+            bf.s[si][sj] = l
+            bf.s[si][sj + 1] = r
+            sj = sj + 2
+        }
+    }
+    for ri in 0..5u64 {
+        let tmp = bf.p[ri]
+        bf.p[ri] = bf.p[9 - ri]
+        bf.p[9 - ri] = tmp
+    }
+    bf
+}
+
+@inline
+@overflow(wrap)
+fn Blowfish.f(bf: Blowfish, x: u32) -> u32 {
+    let a = (x >> 24).to_u64()
+    let b = ((x >> 16) & 0xff).to_u64()
+    let c = ((x >> 8) & 0xff).to_u64()
+    let d = (x & 0xff).to_u64()
+    ((bf.s[0][a] + bf.s[1][b]) ^ bf.s[2][c]) + bf.s[3][d]
+}
+
+@inline
+@overflow(wrap)
+fn Blowfish.encrypt_lr(bf: Blowfish, mut l: u32, mut r: u32) {
+    let a = l
+    let b = r
+    for i in 0..ROUNDS {
+        a = a ^ bf.p[i]
+        b = b ^ bf.f(a)
+        let tmp = a
+        a = b
+        b = tmp
+    }
+    let tmp = a
+    a = b
+    b = tmp
+    b = b ^ bf.p[ROUNDS]
+    a = a ^ bf.p[ROUNDS + 1]
+    l = a
+    r = b
+}
+
+@inline
+@overflow(wrap)
+pub fn Blowfish.block(bf: Blowfish, c: u64) -> u64 {
+    let l = (c & 0xFFFFFFFF).to_u32()
+    let r = (c >> 32).to_u32()
+    bf.encrypt_lr(mut l, mut r)
+    l.to_u64() | (r.to_u64() << 32)
+}
+
+@overflow(wrap)
+pub fn iv_xor_feed(x_in: u64, bytes: [u8]) -> u64 {
+    let x = x_in
+    for b in bytes {
+        x = std.u64.rotate_left(x, 13) ^ (b | 0xaa).to_u64()
+    }
+    x
+}
+
+pub struct Cipher {
+    priv bf: Blowfish,
+    pub iv: u64,
+    pub iv_xor: u64,
+    priv buffer_index: u64,
+    priv total: u64,
+}
+
+pub fn Blowfish.zero() -> Blowfish {
+    Blowfish { p: [0u32; 18], s: [[0u32; 256]; 4] }
+}
+
+pub fn Cipher.new(bf: Blowfish, iv: u64) -> Cipher {
+    Cipher {
+        bf: bf.clone(),
+        iv,
+        iv_xor: 0,
+        buffer_index: 0,
+        total: 0,
+    }
+}
+
+pub fn Cipher.empty() -> Cipher {
+    Cipher {
+        bf: Blowfish.zero(),
+        iv: 0,
+        iv_xor: 0,
+        buffer_index: 0,
+        total: 0,
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn Cipher.next_block(mut c_state: Cipher, c: u64) -> u64 {
+    if c_state.total == 0 {
+        c_state.iv = c_state.iv ^ c_state.iv_xor
+        c_state.iv_xor = 0
+    }
+    if c_state.buffer_index == 0x100 {
+        c_state.iv = c_state.iv ^ c_state.iv_xor
+        c_state.iv_xor = 0
+        c_state.buffer_index = 0
+    }
+    let p = c_state.bf.block(c) ^ c_state.iv
+    c_state.iv = (c_state.iv >> 0x2f) ^ (c_state.iv * 9u64) ^ c
+    c_state.buffer_index = c_state.buffer_index + 8
+    c_state.total = c_state.total + 8
+    p
+}
+
+pub fn Cipher.dummy_write(mut c_state: Cipher, bytes: [u8]) {
+    c_state.iv_xor = iv_xor_feed(c_state.iv_xor, bytes)
+}

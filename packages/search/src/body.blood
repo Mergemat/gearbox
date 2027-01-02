@@ -1,0 +1,62 @@
+namespace search
+
+pub struct Error {
+    pub message: str = "",
+}
+
+pub fn Error.new(message: str) -> Error {
+    Error { message: message.clone() }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Body {
+    pub values: [f32; 22] = [0.0f32; 22],
+}
+
+pub fn Body.from_state(body: engine.dyna.BodyState) -> Body {
+    let r = body.rot.to_array()
+    let p = body.pos.to_array()
+    let q = body.quat.to_array()
+    let v = body.vel.to_array()
+    let a = body.ang_vel.to_array()
+    Body {
+        values: [
+            r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8],
+            p[0], p[1], p[2],
+            q[0], q[1], q[2], q[3],
+            v[0], v[1], v[2],
+            a[0], a[1], a[2],
+        ],
+    }
+}
+
+pub fn Body.position(b: Body) -> [f32; 3] {
+    [b.values[9], b.values[10], b.values[11]]
+}
+
+pub fn Body.rotation(b: Body) -> [f32; 9] {
+    [
+        b.values[0], b.values[1], b.values[2],
+        b.values[3], b.values[4], b.values[5],
+        b.values[6], b.values[7], b.values[8],
+    ]
+}
+
+pub fn Body.quat(b: Body) -> [f32; 4] {
+    [b.values[12], b.values[13], b.values[14], b.values[15]]
+}
+
+pub fn Body.local_velocity(b: Body) -> [f32; 3] {
+    [b.values[16], b.values[17], b.values[18]]
+}
+
+pub fn Body.local_angular_velocity(b: Body) -> [f32; 3] {
+    [b.values[19], b.values[20], b.values[21]]
+}
+
+pub fn distance(a: [f32; 3], b: [f32; 3]) -> f64 {
+    let dx = a[0].to_f64() - b[0].to_f64()
+    let dy = a[1].to_f64() - b[1].to_f64()
+    let dz = a[2].to_f64() - b[2].to_f64()
+    std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+}

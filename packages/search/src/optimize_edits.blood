@@ -1,0 +1,304 @@
+namespace search.optimize
+
+@derive(Copy, Eq, Show)
+pub struct TickRange {
+    pub start: u64 = 0,
+    pub end: u64 = 0,
+}
+
+pub fn TickRange.len(r: TickRange) -> u64 {
+    if r.end > r.start { r.end - r.start } else { 0 }
+}
+
+pub fn TickRange.is_empty(r: TickRange) -> bool {
+    r.start >= r.end
+}
+
+pub fn TickRange.contains(r: TickRange, k: u64) -> bool {
+    k >= r.start && k < r.end
+}
+
+@derive(Eq, Show)
+pub struct Constraints {
+    pub fixed: [bool; 3] = [false, false, false],
+    pub digital_steer: bool = false,
+    pub steer_limit: Option<f32> = .None,
+    pub locked: Vec<TickRange> = [],
+}
+
+fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn Constraints.validate(c: Constraints) fails { search.Error } {
+    if c.steer_limit is .Some(l) {
+        if !std.f32.is_finite(l) || l < 0.0 || l > 1.0 {
+            fail search.Error.new("steer limit must be in [0, 1]")
+        }
+    }
+    if c.fixed[0] && c.fixed[1] && c.fixed[2] {
+        fail search.Error.new("every channel is fixed: nothing can change")
+    }
+}
+
+pub fn Constraints.shape(
+    k_c: Constraints,
+    tick: u64,
+    proposed: engine.session.Controls,
+    original: engine.session.Controls,
+) -> engine.session.Controls {
+    if proposed == original {
+        return proposed
+    }
+    for r in k_c.locked {
+        if r.contains(tick) {
+            return original
+        }
+    }
+    let c = proposed
+    if k_c.fixed[0] {
+        c.gas = original.gas
+    }
+    if k_c.fixed[1] {
+        c.brake = original.brake
+    }
+    if k_c.fixed[2] {
+        c.steer = original.steer
+    } else {
+        let limit = k_c.steer_limit ?? 1.0f32
+        if k_c.digital_steer {
+            c.steer = if c.steer > 0.5 * limit {
+                limit
+            } else if c.steer < -0.5 * limit {
+                -limit
+            } else {
+                0.0
+            }
+        }
+        c.steer = clamp_f32(c.steer, -limit, limit)
+    }
+    c
+}
+
+pub fn Constraints.apply(
+    k_c: Constraints,
+    parent: [engine.session.Controls],
+    mut child: Vec<engine.session.Controls>,
+    band: TickRange,
+) {
+    for k in band.start..band.end {
+        if k >= parent.len() || k >= child.len() {
+            break
+        }
+        child[k] = k_c.shape(k, child[k], parent[k])
+    }
+}
+
+fn channel_val(c: engine.session.Controls, ch: u64) -> f32 {
+    if ch == 0 { c.gas } else if ch == 1 { c.brake } else { c.steer }
+}
+
+fn set_channel_val(c: engine.session.Controls, ch: u64, val: f32) -> engine.session.Controls {
+    let out = c
+    if ch == 0 {
+        out.gas = val
+    } else if ch == 1 {
+        out.brake = val
+    } else {
+        out.steer = val
+    }
+    out
+}
+
+pub fn polish(mut c: Vec<engine.session.Controls>, range: TickRange, k: u64, mut rng: std.rand.Rng) {
+    let kind = rng.below(3)
+    if kind == 0 {
+        let span_len = rng.below(10) + 1
+        let end = if k + span_len < range.end { k + span_len } else { range.end }
+        let x = c[k]
+        let pick_ch = rng.below(4)
+        let held = if pick_ch == 0 {
+            engine.session.Controls { gas: 1.0 - std.f32.round(x.gas), brake: x.brake, steer: x.steer }
+        } else if pick_ch == 1 {
+            engine.session.Controls { gas: x.gas, brake: 1.0 - std.f32.round(x.brake), steer: x.steer }
+        } else {
+            let steers: [f32; 5] = [-1.0, -0.5, 0.0, 0.5, 1.0]
+            engine.session.Controls { gas: x.gas, brake: x.brake, steer: steers[rng.below(5)] }
+        }
+        for i in k..end {
+            c[i] = held
+        }
+    } else if kind == 1 {
+        let channel = rng.below(3)
+        let chosen: Option<u64> = .None
+        let seen: u64 = 0
+        let lo = if k + 1 > range.start + 1 { k + 1 } else { range.start + 1 }
+        let hi = if k + 60 < range.end { k + 60 } else { range.end }
+        for i in lo..hi {
+            if channel_val(c[i - 1], channel) != channel_val(c[i], channel) {
+                seen = seen + 1
+                if rng.below(seen) == 0 {
+                    chosen = .Some(i)
+                }
+            }
+        }
+        let .Some(idx) = chosen else { return }
+        let shift = rng.below(10) + 1
+        let go_right = (rng.next() & 1) == 0
+        let span_start: u64 = 0
+        let span_end: u64 = 0
+        let value: f32 = 0.0
+        if go_right {
+            span_start = idx
+            span_end = if idx + shift < range.end { idx + shift } else { range.end }
+            value = channel_val(c[idx - 1], channel)
+        } else {
+            let sub = if idx > shift { idx - shift } else { 0 }
+            span_start = if sub > range.start { sub } else { range.start }
+            span_end = idx
+            value = channel_val(c[idx], channel)
+        }
+        for i in span_start..span_end {
+            c[i] = set_channel_val(c[i], channel, value)
+        }
+    } else {
+        let span_len = rng.below(40) + 1
+        let end = if k + span_len < range.end { k + span_len } else { range.end }
+        let delta = rng.range_f32(-0.6, 0.6)
+        for i in k..end {
+            c[i].steer = clamp_f32(c[i].steer + delta, -1.0, 1.0)
+        }
+    }
+}
+
+pub fn presses(c: [engine.session.Controls]) -> u32 {
+    let total: u32 = 0
+    for x in c {
+        if x.brake >= 0.5 {
+            total = total + 1
+        }
+        if x.gas < 0.5 {
+            total = total + 1
+        }
+    }
+    total
+}
+
+fn is_press_on(x: engine.session.Controls, brake: bool) -> bool {
+    if brake { x.brake >= 0.5 } else { x.gas < 0.5 }
+}
+
+pub fn clean(
+    mut c: Vec<engine.session.Controls>,
+    range: TickRange,
+    choose: |u64| -> u64,
+    claim: |u64, bool| -> bool,
+) -> bool {
+    let spans: Vec<(TickRange, bool)> = []
+    let modes: [bool; 2] = [false, true]
+    for mi in 0..2u64 {
+        let brake = modes[mi]
+        let k = range.start
+        while k < range.end {
+            if is_press_on(c[k], brake) {
+                let start = k
+                while k < range.end && is_press_on(c[k], brake) {
+                    k = k + 1
+                }
+                spans.push((TickRange { start, end: k }, brake))
+            } else {
+                k = k + 1
+            }
+        }
+    }
+    if spans.is_empty() {
+        return false
+    }
+    let idx = choose(spans.len())
+    let (span, brake) = spans[idx]
+    if !claim(span.start, brake) {
+        return false
+    }
+    for i in span.start..span.end {
+        if brake {
+            c[i].brake = 0.0
+        } else {
+            c[i].gas = 1.0
+        }
+    }
+    true
+}
+
+pub fn scribble(mut c: Vec<engine.session.Controls>, range: TickRange, mut rng: std.rand.Rng) {
+    let k = range.start
+    while k < range.end {
+        let step_len = rng.below(26) + 5
+        let end = if k + step_len < range.end { k + step_len } else { range.end }
+        let steer: f32 = if rng.unit() < 0.5 { rng.range_f32(-1.0, 1.0) } else { 0.0 }
+        let gas: f32 = if rng.unit() < 0.85 { 1.0 } else { 0.0 }
+        let brake: f32 = if rng.unit() < 0.15 { 1.0 } else { 0.0 }
+        let ctrl = engine.session.Controls { gas, brake, steer }
+        for i in k..end {
+            c[i] = ctrl
+        }
+        k = end
+    }
+}
+
+fn rand_angle_rad(max_deg: f32, mut rng: std.rand.Rng) -> f32 {
+    if rng.unit() < 0.5 {
+        rng.range_f32(-max_deg, max_deg) * (std.f32.PI / 180.0)
+    } else {
+        0.0
+    }
+}
+
+pub fn turn_car(p: search.pose.Placement, mut rng: std.rand.Rng) -> search.pose.Placement {
+    let yaw = rand_angle_rad(25.0, mut rng)
+    let pitch = rand_angle_rad(15.0, mut rng)
+    let roll = rand_angle_rad(15.0, mut rng)
+    let speed = rng.range_f32(0.8, 1.2)
+    search.pose.turned(p, yaw, pitch, roll, speed)
+}
+
+test "constraints_keep_locked_ticks_and_fixed_channels_and_round_keyboard_steer" {
+    let parent = Vec.filled(6, engine.session.Controls { gas: 1.0, brake: 0.0, steer: 0.2 })
+    let child = Vec.filled(6, engine.session.Controls { gas: 0.0, brake: 1.0, steer: -0.3 })
+    let k = Constraints {
+        fixed: [true, false, false],
+        digital_steer: true,
+        steer_limit: .Some(0.6f32),
+        locked: [TickRange { start: 3, end: 5 }],
+    }
+    k.apply(parent.view_of(), mut child, TickRange { start: 1, end: 6 })
+    assert child[0] == engine.session.Controls { gas: 0.0, brake: 1.0, steer: -0.3 }
+    assert child[1] == engine.session.Controls { gas: 1.0, brake: 1.0, steer: 0.0 }
+    assert child[3] == parent[3]
+    assert child[4] == parent[4]
+}
+
+test "cleaning_takes_out_one_whole_press_and_nothing_else" {
+    let line: Vec<engine.session.Controls> = []
+    for k in 0..30u64 {
+        let gas: f32 = if k >= 5 && k < 8 { 0.0 } else { 1.0 }
+        let brake: f32 = if k >= 20 && k < 24 { 1.0 } else { 0.0 }
+        line.push(engine.session.Controls { gas, brake, steer: 0.3 })
+    }
+    assert presses(line.view_of()) == 7
+    let x0 = line.clone()
+    let _ = clean(mut x0, TickRange { start: 0, end: 30 }, |n| { assert n == 2; 0 }, |_, _| true)
+    let exp0 = line.clone()
+    for i in 5..8u64 { exp0[i] = engine.session.Controls { gas: 1.0, brake: 0.0, steer: 0.3 } }
+    assert x0 == exp0
+
+    let x1 = line.clone()
+    let _ = clean(mut x1, TickRange { start: 0, end: 30 }, |n| { assert n == 2; 1 }, |_, _| true)
+    let exp1 = line.clone()
+    for i in 20..24u64 { exp1[i] = engine.session.Controls { gas: 1.0, brake: 0.0, steer: 0.3 } }
+    assert x1 == exp1
+
+    let straight = Vec.filled(10, engine.session.Controls { gas: 1.0, brake: 0.0, steer: 0.3 })
+    let ok = clean(mut straight, TickRange { start: 0, end: 10 }, |_| { assert false; 0 }, |_, _| true)
+    assert !ok
+    assert presses(straight.view_of()) == 0
+}

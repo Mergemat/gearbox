@@ -1,0 +1,287 @@
+namespace search.target
+
+const SET_OFF_MS: f64 = 15.0
+const LEG_MS: f64 = 60.0
+const TURN_RAD_S: f64 = 2.0
+const GAIN_MS2: f64 = 5.0
+
+fn kmh(body: search.Body) -> f64 {
+    let v = body.local_velocity()
+    let s2 = v[0].to_f64() * v[0].to_f64() + v[1].to_f64() * v[1].to_f64() + v[2].to_f64() * v[2].to_f64()
+    std.f64.sqrt(s2) * 3.6
+}
+
+@derive(Copy, Eq, Show)
+pub enum Judge {
+    Time,
+    Speed,
+    Both(f64),
+}
+
+pub struct Route {
+    pub goals: Vec<search.goal.Goal> = [],
+    pub conditions: Vec<search.goal.Conditions> = [],
+    pub judges: Vec<Judge> = [],
+    pub exit: Option<search.goal.Goal> = .None,
+    pub fields: Option<search.track.TrackFields> = .None,
+}
+
+@derive(Copy, Eq, Show)
+struct Crossing {
+    ms: i32 = 0,
+    kmh: f64 = 0.0,
+}
+
+@derive(Eq)
+pub struct Tracker {
+    crossings: Vec<Crossing> = [],
+    previous: Option<[f32; 3]> = .None,
+}
+
+pub fn Tracker.times_len(t: Tracker) -> u64 {
+    t.crossings.len()
+}
+
+pub fn Tracker.times(t: Tracker) -> Vec<i32> {
+    let out: Vec<i32> = Vec.with_capacity(t.crossings.len())
+    for c in t.crossings {
+        out.push(c.ms)
+    }
+    out
+}
+
+pub fn Tracker.observe(mut t: Tracker, route: Route, n: engine.session.Session, body: search.Body) {
+    let previous = t.previous
+    t.previous = .Some(body.position())
+    while t.crossings.len() < route.goals.len() {
+        let idx = t.crossings.len()
+        let .Some(tm) = route.goals[idx].touched(n, body, previous) else { break }
+        if !t.crossings.is_empty() && tm < t.crossings[t.crossings.len() - 1].ms {
+            break
+        }
+        let crossings_count = n.checkpoint_count()
+        if idx < route.conditions.len() && !route.conditions[idx].met(body, crossings_count) {
+            break
+        }
+        t.crossings.push(Crossing { ms: tm, kmh: kmh(body) })
+    }
+}
+
+pub fn Tracker.done(t: Tracker, route: Route) -> bool {
+    t.crossings.len() == route.goals.len()
+}
+
+pub fn Route.validate(r: Route) fails { search.Error } {
+    if r.goals.is_empty() {
+        fail search.Error.new("add at least one goal")
+    }
+    if r.conditions.len() > r.goals.len() {
+        fail search.Error.new("more conditions than goals")
+    }
+    if r.judges.len() > r.goals.len() {
+        fail search.Error.new("more judges than goals")
+    }
+    for i in 0..r.goals.len() {
+        r.goals[i].validate()?
+        if i < r.conditions.len() {
+            r.conditions[i].validate()?
+        }
+        if r.judge(i) is .Both(ms_per_kmh) {
+            if !std.f64.is_finite(ms_per_kmh) {
+                fail search.Error.new("invalid speed weight for goal ${i + 1}")
+            }
+        }
+    }
+    if r.exit is .Some(exit) {
+        exit.validate()?
+    }
+}
+
+pub fn Route.judge(r: Route, i: u64) -> Judge {
+    if i < r.judges.len() { r.judges[i] } else { Judge.Time }
+}
+
+pub fn Route.goal(r: Route, i: u64) -> Option<search.goal.Goal> {
+    if i < r.goals.len() {
+        .Some(r.goals[i].clone())
+    } else if i == r.goals.len() {
+        match r.exit {
+            .Some(e) => .Some(e.clone()),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+}
+
+fn Route.goal_point(r: Route, i: u64) -> Option<[f32; 3]> {
+    if i < r.goals.len() {
+        .Some(r.goals[i].point())
+    } else if i == r.goals.len() {
+        match r.exit {
+            .Some(e) => .Some(e.point()),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+}
+
+pub fn Route.aim_point(r: Route, i: u64, p: [f32; 3], look: f32) -> Option<[f32; 3]> {
+    let valid = i < r.goals.len() || (i == r.goals.len() && r.exit.is_some())
+    if !valid {
+        return .None
+    }
+    if r.fields is .Some(f) {
+        if i < f.goals.len() {
+            if f.goals[i] is .Some(gf) {
+                if gf.ahead(f.cells, p, look, f.reach) is .Some(pt) {
+                    return .Some(pt)
+                }
+            }
+        }
+    }
+    r.goal_point(i)
+}
+
+fn Route.legs_ms(r: Route, from: u64) -> f64 {
+    let last = r.goals.len() + if r.exit.is_some() { 1 } else { 0 }
+    if last <= 1 || from >= last - 1 {
+        return 0.0
+    }
+    let sum: f64 = 0.0
+    for i in from..(last - 1) {
+        if r.goal_point(i) is .Some(pa) {
+            if r.goal_point(i + 1) is .Some(pb) {
+                sum = sum + search.distance(pa, pb)
+            }
+        }
+    }
+    sum / LEG_MS * 1000.0
+}
+
+fn Route.eta_for_goal(r: Route, i: u64, goal: search.goal.Goal, n: engine.session.Session, body: search.Body) -> f64 {
+    let now = n.race_ms().to_f64()
+    let p = body.position()
+    let v = body.local_velocity()
+    let gap = goal.gap(body)
+    let way = gap
+    let closing_opt: Option<f64> = .None
+    if r.fields is .Some(f) {
+        if i < f.goals.len() {
+            if f.goals[i] is .Some(gf) {
+                if gf.distance_within(f.cells, p, f.reach) is .Some(d) {
+                    way = std.f64.max(d, gap)
+                }
+                closing_opt = gf.closing(f.cells, p, v, f.reach)
+            }
+        }
+    }
+    let closing: f64 = match closing_opt {
+        .Some(c) => c,
+        .None => {
+            let to = goal.point()
+            let d = std.f64.max(search.distance(p, to), 1.0e-6)
+            let s: f64 = 0.0
+            for k in 0..3u64 {
+                s = s + v[k].to_f64() * (to[k].to_f64() - p[k].to_f64()) / d
+            }
+            s
+        },
+    }
+    let secs = way / std.f64.max(closing, SET_OFF_MS)
+    if goal is .Pose(target) {
+        secs = std.f64.max(secs, pose_seconds(target, body))
+    }
+    if i < r.conditions.len() {
+        secs = std.f64.max(secs, r.conditions[i].seconds_off(body))
+    }
+    now + 1000.0 * secs + r.legs_ms(i)
+}
+
+pub fn Route.eta(r: Route, i: u64, n: engine.session.Session, body: search.Body) -> f64 {
+    if i < r.goals.len() {
+        r.eta_for_goal(i, r.goals[i], n, body)
+    } else if i == r.goals.len() {
+        match r.exit {
+            .Some(e) => r.eta_for_goal(i, e, n, body),
+            .None => n.race_ms().to_f64(),
+        }
+    } else {
+        n.race_ms().to_f64()
+    }
+}
+
+pub fn Route.rank(r: Route, t: Tracker, n: engine.session.Session, body: search.Body) -> Score {
+    let total = r.goals.len()
+    if !t.done(r) {
+        return Score.Route {
+            times: t.times(),
+            total,
+            eta_ms: r.eta(t.crossings.len(), n, body),
+            kmh: kmh(body),
+            exit_ms: .None,
+            faster: [],
+            key: 0.0,
+            presses: 0,
+        }
+    }
+    let last = if t.crossings.is_empty() { 0.0 } else { t.crossings[t.crossings.len() - 1].ms.to_f64() }
+    let faster: Vec<f64> = []
+    let worth: f64 = 0.0
+    for i in 0..t.crossings.len() {
+        let crossing = t.crossings[i]
+        match r.judge(i) {
+            .Time => {},
+            .Speed => faster.push(crossing.kmh),
+            .Both(ms_per_kmh) => worth = worth + ms_per_kmh * crossing.kmh,
+        }
+    }
+    let final_kmh = if t.crossings.is_empty() { 0.0 } else { t.crossings[t.crossings.len() - 1].kmh }
+    Score.Route {
+        times: t.times(),
+        total,
+        eta_ms: last,
+        kmh: final_kmh,
+        exit_ms: .None,
+        faster,
+        key: last - worth,
+        presses: 0,
+    }
+}
+
+pub fn Route.lost(r: Route, t: Tracker) -> Score {
+    Score.Route {
+        times: t.times(),
+        total: r.goals.len(),
+        eta_ms: std.f64.INFINITY,
+        kmh: 0.0,
+        exit_ms: .None,
+        faster: [],
+        key: std.f64.INFINITY,
+        presses: 0,
+    }
+}
+
+fn norm3_f64(x: [f32; 3]) -> f64 {
+    let s = x[0].to_f64() * x[0].to_f64() + x[1].to_f64() * x[1].to_f64() + x[2].to_f64() * x[2].to_f64()
+    std.f64.sqrt(s)
+}
+
+fn pose_seconds(target: search.pose.PoseGoal, body: search.Body) -> f64 {
+    let at = search.pose.Pose.from_body(body)
+    let turn = std.f64.max(
+        search.pose.rotation_distance(target.pose.rotation, at.rotation) - target.angle_tolerance.to_f64(),
+        0.0,
+    ) / TURN_RAD_S
+    let speed: f64 = match target.velocity_tolerance {
+        .Some(tol) => {
+            std.f64.max(
+                std.f64.abs(norm3_f64(at.velocity) - norm3_f64(target.pose.velocity)) - norm3_f64(tol),
+                0.0,
+            ) / GAIN_MS2
+        },
+        .None => 0.0,
+    }
+    std.f64.max(turn, speed)
+}

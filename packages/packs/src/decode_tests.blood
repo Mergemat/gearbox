@@ -1,0 +1,106 @@
+namespace packs.decode_tests
+
+const TUNINGS: u32 = 0x090ec000
+const TUNING: u32 = 0x090ed000
+
+fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+    out.push(((v >> 16) & 0xFF).to_u8())
+    out.push(((v >> 24) & 0xFF).to_u8())
+}
+
+fn archive(words: [u32]) -> Vec<u8> {
+    // b"GBX\x06\0BUUR"
+    let file: Vec<u8> = [0x47u8, 0x42, 0x58, 0x06, 0x00, 0x42, 0x55, 0x55, 0x52]
+    let hdr: [u32; 6] = [TUNINGS, 0, 3, 0, TUNINGS, 10]
+    for i in 0..6u64 {
+        push_u32_le(mut file, hdr[i])
+    }
+    for i in 0..words.len() {
+        push_u32_le(mut file, words[i])
+    }
+    file
+}
+
+test "gravity_changes_apply_in_archive_order_to_one_tuning_at_a_time" {
+    let words: [u32; 16] = [
+        2,
+        1,
+        TUNING,
+        0x090ed005,
+        std.f32.to_bits(8.0),
+        0x090ed01d,
+        std.f32.to_bits(4.0),
+        0,
+        gbx.reader.FACADE,
+        2,
+        TUNING,
+        0x090ed005,
+        std.f32.to_bits(6.0),
+        gbx.reader.FACADE,
+        1,
+        gbx.reader.FACADE,
+    ]
+    let file = archive(words)
+    let cars = packs.tuning.decode(file.view_of())?
+    assert cars.active == 1
+    assert cars.tunings[0].ground_gravity == 8.0
+    assert cars.tunings[0].air_gravity == 4.0
+    assert cars.tunings[1].ground_gravity == 6.0
+    assert cars.tunings[1].air_gravity == 6.0
+    assert (try cars.fluid(0)) is .Ok(_)
+    assert (try cars.fluid(2)) is .Err(_)
+}
+
+test "truncated_or_inconsistent_tuning_archives_are_rejected" {
+    let ok_words: [u32; 6] = [1, 1, TUNING, gbx.reader.FACADE, 0, gbx.reader.FACADE]
+    let file = archive(ok_words)
+    for end in 0..file.len() {
+        assert (try packs.tuning.decode(file[0..end])) is .Err(_)
+    }
+    assert (try packs.tuning.decode(file.view_of())) is .Ok(_)
+    let bad1: [u32; 6] = [1, 1, TUNING, gbx.reader.FACADE, 1, gbx.reader.FACADE]
+    assert (try packs.tuning.decode(archive(bad1).view_of())) is .Err(_)
+    let bad2: [u32; 6] = [1, std.u32.MAX, TUNING, gbx.reader.FACADE, 0, gbx.reader.FACADE]
+    assert (try packs.tuning.decode(archive(bad2).view_of())) is .Err(_)
+    let bad3: [u32; 9] = [2, 1, TUNING, gbx.reader.FACADE, 1, TUNING, gbx.reader.FACADE, 0, gbx.reader.FACADE]
+    assert (try packs.tuning.decode(archive(bad3).view_of())) is .Err(_)
+    let bad4: [u32; 8] = [1, 1, TUNING, 0x0915f000, 0, gbx.reader.FACADE, 0, gbx.reader.FACADE]
+    assert (try packs.tuning.decode(archive(bad4).view_of())) is .Err(_)
+}
+
+test "embedded_headers_and_body_lengths_are_checked" {
+    let empty: [u32; 0] = []
+    let file = archive(empty)
+    for end in 0..25u64 {
+        assert (try packs.embedded.plain_gbx(file[0..end])) is .Err(_)
+    }
+    assert packs.embedded.plain_gbx(file.view_of())? == file
+    file[7] = 0x3Fu8 // '?'
+    assert (try packs.embedded.plain_gbx(file.view_of())) is .Err(_)
+    file[7] = 0x43u8 // 'C'
+    assert (try packs.embedded.plain_gbx(file.view_of())) is .Err(_)
+}
+
+test "material_chunk_requires_both_ids" {
+    let chunk: Vec<u8> = []
+    push_u32_le(mut chunk, 0x09079017u32)
+    push_u32_le(mut chunk, 1u32)
+    chunk.push(17u8)
+    chunk.push(42u8)
+    for end in 0..chunk.len() {
+        assert (try packs.material.material_ids(chunk[0..end])) is .Err(_)
+    }
+    assert packs.material.material_ids(chunk.view_of())? == packs.material.MaterialIds {
+        surface: 17,
+        gameplay: 42,
+    }
+}
+
+test "legacy_class_ids_are_recognized_but_chunk_ids_are_not" {
+    assert packs.unpack.is_class(TUNING)
+    assert packs.unpack.is_class(0x0a029000)
+    assert !packs.unpack.is_class(TUNING + 1)
+    assert !packs.unpack.is_class(0xfffff000)
+}

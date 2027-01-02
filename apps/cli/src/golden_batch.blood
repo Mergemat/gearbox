@@ -1,0 +1,394 @@
+namespace gearbox_cli.golden
+
+fn launch(
+    mut workers: Workers,
+    game: Option<str>,
+    jobs: [(str, Vec<str>)],
+) -> (str, Vec<Report>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { gearbox_cli.Error } {
+    let factory = make_factory(workers.packs.clone(), game)?
+    let name = factory.name()
+    workers.packs = .Some(factory.packs.clone())
+    let exe = match try std.sys.Process.self_path() {
+        .Ok(p) => p,
+        .Err(_) => fail gearbox_cli.Error.new("locating gearbox executable"),
+    }
+    let prefix: [str; 1] = ["golden"]
+    let results = fan_out(exe, prefix, jobs, workers)
+    for report in results {
+        gearbox_cli.println("${report.id}\t${report.line}")
+    }
+    (name, results)
+}
+
+fn split_tab(line: str) -> Option<(str, str)> {
+    for i in 0..line.len() {
+        if line.byte(i) == 9 {
+            return .Some((line[0..i].clone(), line[i + 1..line.len()].clone()))
+        }
+    }
+    .None
+}
+
+pub fn batch_record(
+    selection: Selection,
+    dir: str,
+    corpus: str,
+    mut workers: Workers,
+    game: Option<str>,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { gearbox_cli.Error } {
+    let entries = match try trace.read_corpus(corpus) {
+        .Ok(es) => es,
+        .Err(e) => fail gearbox_cli.Error.new(e.message),
+    }
+    let seen: Map<str, bool> = Map.new()
+    let jobs: Vec<(str, Vec<str>)> = []
+    for entry in entries {
+        if !selection.matches(entry.id) {
+            continue
+        }
+        let out_path = trace.trace_path(dir, entry.id)
+        if seen.contains(out_path) {
+            fail gearbox_cli.Error.new("duplicate output for case ${entry.id}")
+        }
+        let _ = seen.insert(out_path, true)
+        let entry_line = entry.line()
+        jobs.push((entry.id.clone(), ["one-record", dir.clone(), "--entry=$entry_line"]))
+    }
+    if jobs.is_empty() {
+        fail gearbox_cli.Error.new("no matching corpus cases")
+    }
+    let began = std.sys.Clock.now()
+    let (_, results) = launch(mut workers, game, jobs.view_of())?
+    match try std.sys.Fs.make_dir_all(dir) {
+        .Ok(_) => {},
+        .Err(_) => fail gearbox_cli.Error.new("creating $dir"),
+    }
+    let log = std.path.join(dir, "record.tsv")
+    let prior_opt: Option<str> = try std.sys.Fs.read_text(log)
+    let prior = prior_opt ?? ""
+    let lines: Map<str, str> = Map.new()
+    for ln in prior.lines() {
+        if split_tab(ln) is .Some(pair) {
+            let _ = lines.insert(pair.0, pair.1)
+        }
+    }
+    for report in results {
+        let _ = lines.insert(report.id.clone(), report.line.clone())
+    }
+    let keys: Vec<str> = []
+    for (k, _) in lines.entries() {
+        keys.push(k.clone())
+    }
+    keys.sort_by(|a, b| {
+        let n = if a.len() < b.len() { a.len() } else { b.len() }
+        for i in 0..n {
+            if a.byte(i) != b.byte(i) {
+                return if a.byte(i) < b.byte(i) { std.Ordering.Less } else { std.Ordering.Greater }
+            }
+        }
+        if a.len() < b.len() { std.Ordering.Less } else if a.len() > b.len() { std.Ordering.Greater } else { std.Ordering.Equal }
+    })
+    let buf = std.bytes.Bytes.new()
+    for k in keys {
+        if lines.lookup(k) is .Some(v) {
+            buf.push_str("$k\t$v\n")
+        }
+    }
+    let out_bytes = std.bytes.Bytes.into_vec(move buf)
+    match try std.sys.Fs.write(log, out_bytes) {
+        .Ok(_) => {},
+        .Err(_) => fail gearbox_cli.Error.new("writing $log"),
+    }
+    let ok: u64 = 0
+    for r in results {
+        if r.success {
+            ok = ok + 1
+        }
+    }
+    let secs = gearbox_cli.fmt_fixed((std.sys.Clock.now() - began).to_f64() / 1_000_000_000.0, 0)
+    gearbox_cli.println("recorded $ok of ${results.len()} in $secs s ($dir)")
+    if ok != results.len() {
+        let failed = results.len() - ok
+        fail gearbox_cli.Error.new("$failed recordings failed")
+    }
+}
+
+struct ReadyCheck {
+    idx: u64 = 0,
+    id: str = "",
+    tr: trace.Trace = trace.Trace {},
+    sess: engine.session.Session = engine.session.Session {},
+}
+
+fn flush_ready_checks(
+    move ready_in: Vec<ReadyCheck>,
+    n_workers: u64,
+    perturb: Option<(u64, u64)>,
+    total: u64,
+    done_counter: std.sync.Atomic<u64>,
+    mut out_reports: Vec<(u64, Report)>,
+) needs { std.tasks.Tasks, std.sys.Stdio } {
+    if ready_in.is_empty() {
+        return
+    }
+    let count = ready_in.len()
+    let workers = if n_workers < 1 { 1 } else if n_workers > count { count } else { n_workers }
+    if workers == 1 {
+        for item in move ready_in {
+            let sess = move item.sess
+            let res = match perturb {
+                .Some(p) => {
+                    let pe = trace.Perturbed<engine.session.Session> { inner: move sess, tick: 0, at: p.0, word: p.1 }
+                    try trace.check<trace.Perturbed<engine.session.Session>>(mut pe, item.tr)
+                },
+                .None => try trace.check<engine.session.Session>(mut sess, item.tr),
+            }
+            let (success, line): (bool, str) = match res {
+                .Ok(.Exact(states)) => (true, "EXACT $states states"),
+                .Ok(.Diff(tick, race_ms, diff)) => (false, "DIFF tick $tick (race $race_ms ms) $diff"),
+                .Err(e) => (false, "ERROR: ${e.message}"),
+            }
+            let done_n = done_counter.fetch_add(1, std.sync.Ordering.Relaxed) + 1
+            gearbox_cli.println("[$done_n/$total] ${item.id}\t$line")
+            out_reports.push((item.idx, Report { id: item.id, success, line }))
+        }
+        return
+    }
+    let slot_items: Vec<Option<ReadyCheck>> = Vec.with_capacity(count)
+    for item in move ready_in {
+        slot_items.push(.Some(move item))
+    }
+    let queue = std.sync.Mutex.new(move slot_items)
+    let next = std.sync.Atomic.new(0u64)
+    let batch_res: Vec<(u64, Report)> = Vec.with_capacity(count)
+    let res_mtx = std.sync.Mutex.new(move batch_res)
+
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..workers {
+            let t = fork {
+                while true {
+                    let k = next.fetch_add(1, std.sync.Ordering.Relaxed)
+                    if k >= count {
+                        break
+                    }
+                    let maybe = queue.with(|mut qs| std.mem.replace(mut qs[k], .None))
+                    let .Some(item) = maybe else { continue }
+                    let sess = move item.sess
+                    let res = match perturb {
+                        .Some(p) => {
+                            let pe = trace.Perturbed<engine.session.Session> { inner: move sess, tick: 0, at: p.0, word: p.1 }
+                            try trace.check<trace.Perturbed<engine.session.Session>>(mut pe, item.tr)
+                        },
+                        .None => try trace.check<engine.session.Session>(mut sess, item.tr),
+                    }
+                    let (success, line): (bool, str) = match res {
+                        .Ok(.Exact(states)) => (true, "EXACT $states states"),
+                        .Ok(.Diff(tick, race_ms, diff)) => (false, "DIFF tick $tick (race $race_ms ms) $diff"),
+                        .Err(e) => (false, "ERROR: ${e.message}"),
+                    }
+                    let done_n = done_counter.fetch_add(1, std.sync.Ordering.Relaxed) + 1
+                    gearbox_cli.println("[$done_n/$total] ${item.id}\t$line")
+                    res_mtx.with(|mut rs| {
+                        rs.push((item.idx, Report { id: item.id, success, line }))
+                    })
+                }
+            }
+            tasks.push(move t)
+        }
+        for t in move tasks {
+            let _ = std.tasks.Task.join(move t)
+        }
+    }
+
+    let _ = std.sync.Atomic.into_inner(move next)
+    let _ = std.sync.Mutex.into_inner(move queue)
+    let done_vec = std.sync.Mutex.into_inner(move res_mtx)
+    for pair in move done_vec {
+        out_reports.push(move pair)
+    }
+}
+
+pub fn batch_check(
+    selection: Selection,
+    dir: str,
+    options: CheckOpts,
+    mut workers: Workers,
+    game: Option<str>,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { gearbox_cli.Error } {
+    let files = selection.files(dir)?
+    if files.is_empty() {
+        fail gearbox_cli.Error.new("no traces under $dir")
+    }
+    let began = std.sys.Clock.now()
+    let factory = make_factory(workers.packs.clone(), game)?
+    let name = factory.name()
+    let packs_dir = factory.packs
+    let total = files.len()
+    let n_workers = if workers.jobs < 1 { 1 } else if workers.jobs > total { total } else { workers.jobs }
+
+    let ps = match try packs.packs.PackSet.open(packs_dir) {
+        .Ok(p) => p,
+        .Err(e) => fail gearbox_cli.Error.new("opening packs: ${e.msg}"),
+    }
+    let base_assets = match try packs.assets.Assets.from_packs(ps, packs.catalog.PAKS) {
+        .Ok(a) => a,
+        .Err(e) => fail gearbox_cli.Error.new("loading catalog: ${e.msg}"),
+    }
+
+    let reports: Vec<(u64, Report)> = Vec.with_capacity(total)
+    let done_counter = std.sync.Atomic.new(0u64)
+
+    // Read traces and group by resolved map path (caching map hash lookup per (file, hash, len))
+    let map_cache: Map<(str, u64, u64), Option<str>> = Map.new()
+    let map_order: Vec<str> = []
+    let group_idx_by_map: Map<str, u64> = Map.new()
+    let grouped_traces: Vec<Vec<(u64, str, trace.Trace)>> = []
+
+    for i in 0..total {
+        let (id, p) = files[i]
+        let tr = match try trace.Trace.read(p) {
+            .Ok(t) => t,
+            .Err(e) => {
+                let line = "ERROR: Error: ${e.message}"
+                let done_n = done_counter.fetch_add(1, std.sync.Ordering.Relaxed) + 1
+                gearbox_cli.println("[$done_n/$total] $id\t$line")
+                reports.push((i, Report { id: id.clone(), success: false, line }))
+                continue
+            },
+        }
+        if options.perturb is .Some(pt) {
+            if pt.0 >= tr.states.len() || pt.1 >= trace.WORDS {
+                let line = "ERROR: Error: perturbation ${pt.0}:${pt.1} outside trace"
+                let done_n = done_counter.fetch_add(1, std.sync.Ordering.Relaxed) + 1
+                gearbox_cli.println("[$done_n/$total] $id\t$line")
+                reports.push((i, Report { id: id.clone(), success: false, line }))
+                continue
+            }
+        }
+        let mkey = (tr.case.map.file.clone(), tr.case.map.hash, tr.case.map.len)
+        let resolved: Option<str> = match map_cache.get_view(mkey) {
+            .Some(v) => v.to_owned(),
+            .None => {
+                let found = trace.find_map(tr, dir, options.maps.view_of())
+                map_cache.insert(move mkey, found.clone())
+                found
+            },
+        }
+        let .Some(map_path) = resolved else {
+            let m = tr.case.map
+            let line = "ERROR: Error: MISSING map ${m.file} ${m.hash}"
+            let done_n = done_counter.fetch_add(1, std.sync.Ordering.Relaxed) + 1
+            gearbox_cli.println("[$done_n/$total] $id\t$line")
+            reports.push((i, Report { id: id.clone(), success: false, line }))
+            continue
+        }
+        match group_idx_by_map.get_view(map_path) {
+            .Some(gi) => {
+                grouped_traces[gi].push((i, id.clone(), move tr))
+            },
+            .None => {
+                let gi = grouped_traces.len()
+                map_order.push(map_path.clone())
+                group_idx_by_map.insert(move map_path, gi)
+                grouped_traces.push([(i, id.clone(), move tr)])
+            },
+        }
+    }
+
+    let batch_cap = if n_workers * 4 > 8 { n_workers * 4 } else { 8 }
+    let ready: Vec<ReadyCheck> = Vec.with_capacity(batch_cap)
+
+    for gi in 0..grouped_traces.len() {
+        let map_path = map_order[gi]
+        let items = std.mem.replace(mut grouped_traces[gi], [])
+        let map_bytes = match try std.sys.Fs.read(map_path) {
+            .Ok(b) => b,
+            .Err(_) => {
+                for (idx, id, _) in move items {
+                    let line = "ERROR: Error: reading $map_path"
+                    let done_n = done_counter.fetch_add(1, std.sync.Ordering.Relaxed) + 1
+                    gearbox_cli.println("[$done_n/$total] $id\t$line")
+                    reports.push((idx, Report { id, success: false, line }))
+                }
+                continue
+            },
+        }
+        let map = match try gbx.map.Map.parse(map_bytes.view_of()) {
+            .Ok(m) => m,
+            .Err(e) => {
+                for (idx, id, _) in move items {
+                    let line = "ERROR: Error: ${e.msg}"
+                    let done_n = done_counter.fetch_add(1, std.sync.Ordering.Relaxed) + 1
+                    gearbox_cli.println("[$done_n/$total] $id\t$line")
+                    reports.push((idx, Report { id, success: false, line }))
+                }
+                continue
+            },
+        }
+        let prepared = match try world.session.Prepared.new_with_base(map, ps, base_assets, engine.ghost.PlaybackTarget.Client) {
+            .Ok(pr) => pr,
+            .Err(e) => {
+                for (idx, id, _) in move items {
+                    let line = "ERROR: Error: ${e.message}"
+                    let done_n = done_counter.fetch_add(1, std.sync.Ordering.Relaxed) + 1
+                    gearbox_cli.println("[$done_n/$total] $id\t$line")
+                    reports.push((idx, Report { id, success: false, line }))
+                }
+                continue
+            },
+        }
+        let n_items = items.len()
+        if n_items == 1 {
+            let (idx, id, tr) = items.pop() ?? (0u64, "", trace.Trace {})
+            let open_opts = world.session.OpenOptions { t0: tr.case.t0, seed: tr.case.seed, car: .None }
+            match try prepared.into_session(open_opts) {
+                .Ok(sess) => ready.push(ReadyCheck { idx, id, tr, sess }),
+                .Err(e) => {
+                    let line = "ERROR: Error: ${e.message}"
+                    let done_n = done_counter.fetch_add(1, std.sync.Ordering.Relaxed) + 1
+                    gearbox_cli.println("[$done_n/$total] $id\t$line")
+                    reports.push((idx, Report { id, success: false, line }))
+                },
+            }
+        } else {
+            for (idx, id, tr) in move items {
+                let open_opts = world.session.OpenOptions { t0: tr.case.t0, seed: tr.case.seed, car: .None }
+                match try prepared.open(open_opts) {
+                    .Ok(sess) => ready.push(ReadyCheck { idx, id, tr, sess }),
+                    .Err(e) => {
+                        let line = "ERROR: Error: ${e.message}"
+                        let done_n = done_counter.fetch_add(1, std.sync.Ordering.Relaxed) + 1
+                        gearbox_cli.println("[$done_n/$total] $id\t$line")
+                        reports.push((idx, Report { id, success: false, line }))
+                    },
+                }
+            }
+        }
+        if ready.len() >= batch_cap {
+            let to_run = std.mem.replace(mut ready, Vec.with_capacity(batch_cap))
+            flush_ready_checks(move to_run, n_workers, options.perturb, total, done_counter, mut reports)
+        }
+    }
+    if !ready.is_empty() {
+        flush_ready_checks(move ready, n_workers, options.perturb, total, done_counter, mut reports)
+    }
+
+    let _ = std.sync.Atomic.into_inner(move done_counter)
+    reports.sort_by(|a, b| {
+        if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else { std.Ordering.Equal }
+    })
+    let exact: u64 = 0
+    for (_, r) in reports {
+        gearbox_cli.println("${r.id}\t${r.line}")
+        if r.success {
+            exact = exact + 1
+        }
+    }
+    let secs = gearbox_cli.fmt_fixed((std.sys.Clock.now() - began).to_f64() / 1_000_000_000.0, 0)
+    gearbox_cli.println("exact $exact of ${reports.len()} in $secs s ($name)")
+    if exact != reports.len() {
+        let failed = reports.len() - exact
+        fail gearbox_cli.Error.new("$failed cases not exact")
+    }
+}

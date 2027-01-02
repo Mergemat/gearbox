@@ -1,0 +1,174 @@
+namespace engine.vehicle
+
+@derive(Copy, Eq, Show)
+pub struct EffectFlags {
+    pub raw: u8 = 0,
+}
+
+pub const EFFECT_FLAGS_MODE: EffectFlags = EffectFlags { raw: 3 }
+pub const EFFECT_FLAGS_BRAKES_DISABLED: EffectFlags = EffectFlags { raw: 4 }
+pub const EFFECT_FLAGS_STEERING_DISABLED: EffectFlags = EffectFlags { raw: 8 }
+pub const EFFECT_FLAGS_FRAGILE: EffectFlags = EffectFlags { raw: 16 }
+
+@inline
+pub fn EffectFlags.new(raw: u8) -> EffectFlags { EffectFlags { raw } }
+
+@inline
+pub fn EffectFlags.contains_in(f: EffectFlags, bits: u8) -> bool {
+    (bits & f.raw) == f.raw
+}
+
+@inline
+pub fn EffectFlags.set_in(f: EffectFlags, mut bits: u8, enabled: bool) {
+    if enabled {
+        bits = bits | f.raw
+    } else {
+        bits = bits & (f.raw ^ std.u8.MAX)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct BodyFlags {
+    pub raw: u8 = 0,
+}
+
+const BODY_FLAGS_ENABLED: BodyFlags = BodyFlags { raw: 1 }
+
+@inline
+pub fn BodyFlags.new(raw: u8) -> BodyFlags { BodyFlags { raw } }
+
+@inline
+pub fn BodyFlags.enabled(f: BodyFlags) -> bool {
+    (f.raw & BODY_FLAGS_ENABLED.raw) != 0
+}
+
+@inline
+pub fn BodyFlags.with_enabled(f: BodyFlags, enabled: bool) -> BodyFlags {
+    BodyFlags {
+        raw: (f.raw & (BODY_FLAGS_ENABLED.raw ^ std.u8.MAX)) | (if enabled { BODY_FLAGS_ENABLED.raw } else { 0u8 }),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct WheelFlags {
+    pub raw: u32 = 0,
+}
+
+pub const WHEEL_FLAGS_WET: WheelFlags = WheelFlags { raw: 2 }
+pub const WHEEL_FLAGS_CONTACT: WheelFlags = WheelFlags { raw: 4 }
+pub const WHEEL_FLAGS_BOOST: WheelFlags = WheelFlags { raw: 8 }
+
+@inline
+pub fn WheelFlags.new(raw: u32) -> WheelFlags { WheelFlags { raw } }
+
+@inline
+pub fn WheelFlags.contains(f: WheelFlags, flag: WheelFlags) -> bool {
+    (f.raw & flag.raw) == flag.raw
+}
+
+@inline
+pub fn WheelFlags.set(mut f: WheelFlags, flag: WheelFlags, enabled: bool) {
+    if enabled {
+        f.raw = f.raw | flag.raw
+    } else {
+        f.raw = f.raw & (flag.raw ^ std.u32.MAX)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ForcedEffects {
+    pub raw: u32 = 0,
+}
+
+const FORCED_EFFECTS_WHEEL_METER: ForcedEffects = ForcedEffects { raw: 512 }
+
+@inline
+pub fn ForcedEffects.new(raw: u32) -> ForcedEffects { ForcedEffects { raw } }
+
+@inline
+pub fn ForcedEffects.wheel_meter(f: ForcedEffects) -> bool {
+    (f.raw & FORCED_EFFECTS_WHEEL_METER.raw) != 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct SlowStartFlags {
+    pub raw: u8 = 0,
+}
+
+pub const SLOW_START_FLAGS_FRONT: SlowStartFlags = SlowStartFlags { raw: 1 }
+pub const SLOW_START_FLAGS_REAR: SlowStartFlags = SlowStartFlags { raw: 2 }
+
+@inline
+pub fn SlowStartFlags.new(raw: u8) -> SlowStartFlags { SlowStartFlags { raw } }
+
+@inline
+pub fn SlowStartFlags.insert(mut f: SlowStartFlags, flag: SlowStartFlags) {
+    f.raw = f.raw | flag.raw
+}
+
+@derive(Copy, Eq, Show)
+pub struct ToggleFlags {
+    pub raw: u32 = 0,
+}
+
+pub const TOGGLE_FLAGS_ENABLED: ToggleFlags = ToggleFlags { raw: 1 }
+
+@inline
+pub fn ToggleFlags.new(raw: u32) -> ToggleFlags { ToggleFlags { raw } }
+
+@inline
+pub fn ToggleFlags.enabled(f: ToggleFlags) -> bool {
+    (f.raw & TOGGLE_FLAGS_ENABLED.raw) != 0
+}
+
+@inline
+pub fn ToggleFlags.enable(mut f: ToggleFlags) {
+    f.raw = f.raw | TOGGLE_FLAGS_ENABLED.raw
+}
+
+@derive(Copy, Eq, Show)
+pub struct ActionFlags {
+    pub raw: u32 = 0,
+}
+
+pub const ACTION_FLAGS_SECONDARY: ActionFlags = ActionFlags { raw: 2 }
+pub const ACTION_FLAGS_TRANSIENT: ActionFlags = ActionFlags { raw: 1024 }
+
+@inline
+pub fn ActionFlags.new(raw: u32) -> ActionFlags { ActionFlags { raw } }
+
+@inline
+pub fn ActionFlags.contains(f: ActionFlags, flag: ActionFlags) -> bool {
+    (f.raw & flag.raw) == flag.raw
+}
+
+@derive(Copy, Eq, Show)
+pub struct SurfaceFlags {
+    pub raw: u8 = 0,
+}
+
+pub const SURFACE_FLAGS_CONTACT: SurfaceFlags = SurfaceFlags { raw: 4 }
+pub const SURFACE_FLAGS_VISUAL_CONTACTS: SurfaceFlags = SurfaceFlags { raw: 12 }
+
+@inline
+pub fn SurfaceFlags.new(raw: u8) -> SurfaceFlags { SurfaceFlags { raw } }
+
+@inline
+pub fn SurfaceFlags.intersects(f: SurfaceFlags, flags: SurfaceFlags) -> bool {
+    (f.raw & flags.raw) != 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct ImpactFlags {
+    pub raw: u32 = 0,
+}
+
+pub const IMPACT_FLAGS_DEPTH: ImpactFlags = ImpactFlags { raw: 1 }
+
+@inline
+pub fn ImpactFlags.new(raw: u32) -> ImpactFlags { ImpactFlags { raw } }
+
+@inline
+pub fn ImpactFlags.insert(mut f: ImpactFlags, flag: ImpactFlags) {
+    f.raw = f.raw | flag.raw
+}

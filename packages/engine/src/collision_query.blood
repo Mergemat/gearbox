@@ -1,0 +1,590 @@
+namespace engine.collision
+
+pub const QUERY_CAPACITY: u64 = 1000
+const CLOSE_MERGE_LIMIT: u64 = 40
+const CLOSE_MERGE_MIN_DOT: f32 = 0.9396926
+const CLOSE_MERGE_DISTANCE: f32 = 0.1
+
+@derive(Copy, Eq, Show)
+pub struct QueryFilter {
+    pub skip_material: SkipMaterial = SKIP_MATERIAL_NONE,
+    pub two_sided: bool = false,
+    pub lists: Lists = LISTS_ALL,
+    pub layers: u32 = std.u32.MAX,
+    pub excluded_flags: ItemFlags = ITEM_FLAGS_NONE,
+    pub ignored: [Option<engine.ids.ItemId>; 2] = [.None, .None],
+}
+
+pub fn QueryFilter.default() -> QueryFilter {
+    QueryFilter {
+        skip_material: SKIP_MATERIAL_NONE,
+        two_sided: false,
+        lists: LISTS_ALL,
+        layers: std.u32.MAX,
+        excluded_flags: ITEM_FLAGS_NONE,
+        ignored: [.None, .None],
+    }
+}
+
+@inline
+pub fn QueryFilter.accepts(
+    f: QueryFilter,
+    world: engine.world.World,
+    state: engine.world.State,
+    item_opt: Option<engine.ids.ItemId>,
+) -> bool {
+    let .Some(id) = item_opt else {
+        return false
+    }
+    let layer: u8 = 0
+    let flags = ITEM_FLAGS_NONE
+    match id {
+        .Static(sid) => {
+            let idx = sid.index()
+            layer = world.statics.items[idx].layer
+            flags = world.statics.items[idx].query_flags
+        },
+        .Dynamic(did) => {
+            let idx = did.index()
+            layer = state.dynamic_item[idx].layer
+            flags = state.dynamic_item[idx].flags
+        },
+    }
+    let bit: u32 = if layer == 0 { 0 } else { 1u32 << ((layer - 1).to_u32() & 31) }
+    let is_ignored = f.ignored[0] == item_opt || f.ignored[1] == item_opt
+    (f.layers & bit) != 0 && !f.excluded_flags.intersects(flags) && !is_ignored
+}
+
+@derive(Eq, Show)
+pub struct QueryResults {
+    pub surfaces: Vec<engine.ids.EntryId> = [],
+    pub continuous: Vec<engine.ids.EntryId> = [],
+    pub discrete: Vec<engine.ids.EntryId> = [],
+}
+
+pub fn QueryResults.default() -> QueryResults {
+    QueryResults {
+        surfaces: [],
+        continuous: [],
+        discrete: [],
+    }
+}
+
+pub fn QueryResults.clear(mut r: QueryResults) {
+    r.surfaces.clear()
+    r.continuous.clear()
+    r.discrete.clear()
+}
+
+@inline
+pub fn QueryResults.is_empty(r: QueryResults) -> bool {
+    r.surfaces.is_empty() && r.continuous.is_empty() && r.discrete.is_empty()
+}
+
+@inline
+pub fn QueryResults.len(r: QueryResults) -> u64 {
+    r.surfaces.len() + r.continuous.len() + r.discrete.len()
+}
+
+pub fn QueryResults.for_each(r: QueryResults, f: |engine.ids.EntryId| -> ()) {
+    let i: u64 = 0
+    while i < r.surfaces.len() {
+        f(r.surfaces[i])
+        i = i + 1
+    }
+    let j: u64 = 0
+    while j < r.continuous.len() {
+        f(r.continuous[j])
+        j = j + 1
+    }
+    let k: u64 = 0
+    while k < r.discrete.len() {
+        f(r.discrete[k])
+        k = k + 1
+    }
+}
+
+fn prepare_meshes(
+    r: QueryResults,
+    world: engine.world.World,
+    state: engine.world.State,
+    mut buffer: [Option<engine.collision.narrow.ellipsoid.PlacedMesh>; 4],
+) -> u64 {
+    let count = r.len()
+    if count == 0 || count > 4 {
+        return 0
+    }
+    let idx: u64 = 0
+    let i: u64 = 0
+    while i < r.surfaces.len() {
+        let other = r.surfaces[i]
+        let surface = entry(world, state, other)
+        if !engine.shape.is_mesh(world, state, surface.shape) {
+            return 0
+        }
+        buffer[idx] = .Some(engine.collision.narrow.ellipsoid.PlacedMesh.new(surface.shape, other, surface))
+        idx = idx + 1
+        i = i + 1
+    }
+    let j: u64 = 0
+    while j < r.continuous.len() {
+        let other = r.continuous[j]
+        let surface = entry(world, state, other)
+        if !engine.shape.is_mesh(world, state, surface.shape) {
+            return 0
+        }
+        buffer[idx] = .Some(engine.collision.narrow.ellipsoid.PlacedMesh.new(surface.shape, other, surface))
+        idx = idx + 1
+        j = j + 1
+    }
+    let k: u64 = 0
+    while k < r.discrete.len() {
+        let other = r.discrete[k]
+        let surface = entry(world, state, other)
+        if !engine.shape.is_mesh(world, state, surface.shape) {
+            return 0
+        }
+        buffer[idx] = .Some(engine.collision.narrow.ellipsoid.PlacedMesh.new(surface.shape, other, surface))
+        idx = idx + 1
+        k = k + 1
+    }
+    count
+}
+
+@derive(Copy, Eq, Show)
+pub struct ContactShape {
+    pub shape: engine.ids.ShapeId = engine.ids.ShapeId.Shared(engine.ids.SharedShapeId { raw: 0 }),
+    pub first_entry: engine.ids.ShapeEntryId = engine.ids.ShapeEntryId { raw: 0 },
+    pub capacity: u64 = 0,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ItemView {
+    pub layer: u8 = 0,
+    pub flags: ItemFlags = ITEM_FLAGS_NONE,
+    pub id: u32 = 0,
+    pub iso: engine.math.Iso = engine.math.ISO_IDENTITY,
+    pub body: u32 = 0,
+    pub dynamic: bool = false,
+}
+
+@inline
+pub fn item(world: engine.world.World, state: engine.world.State, id: engine.ids.ItemId) -> ItemView {
+    match id {
+        .Static(sid) => {
+            let it = world.statics.items[sid.index()]
+            ItemView {
+                layer: it.layer,
+                flags: it.query_flags,
+                id: it.id,
+                iso: it.iso,
+                body: std.u32.MAX,
+                dynamic: false,
+            }
+        },
+        .Dynamic(did) => {
+            let it = state.dynamic_item[did.index()]
+            ItemView {
+                layer: it.layer,
+                flags: it.flags,
+                id: it.id,
+                iso: it.iso,
+                body: it.body,
+                dynamic: it.kind != 0,
+            }
+        },
+    }
+}
+
+@inline
+pub fn entry(world: engine.world.World, state: engine.world.State, id: engine.ids.EntryId) -> Surface {
+    match id {
+        .Surface(sid) => {
+            let s = world.statics.surfaces[sid.index()]
+            Surface {
+                shape: engine.ids.ShapeId.Shared(engine.ids.SharedShapeId.new(s.shape)),
+                iso: s.iso,
+                item: .Some(engine.ids.ItemId.Static(engine.ids.StaticItemId.new(s.item))),
+                tag: s.tag,
+            }
+        },
+        .Discrete(did) => {
+            let e = state.shape_entry[did.index()]
+            Surface { shape: e.shape, iso: e.iso, item: e.item, tag: e.tag }
+        },
+        .Continuous(cid) => {
+            let e = state.continuous_entry[cid.index()]
+            Surface { shape: e.shape, iso: e.iso, item: e.item, tag: e.tag }
+        },
+    }
+}
+
+@inline
+pub fn entry_item(world: engine.world.World, state: engine.world.State, id: engine.ids.EntryId) -> ItemView {
+    match entry(world, state, id).item {
+        .Some(item_id) => item(world, state, item_id),
+        .None => {
+            assert false
+            ItemView {}
+        },
+    }
+}
+
+fn collect_tree_surfaces(
+    world: engine.world.World,
+    state: engine.world.State,
+    range: RangeU32,
+    nodes: [engine.arrays.TreeNode],
+    bounds: engine.math.Aabb,
+    filter: QueryFilter,
+    mut out: Vec<engine.ids.EntryId>,
+) {
+    let start = range.start
+    let count = range.end - range.start
+    let q = engine.tree.AabbQuery.new(bounds)
+    while true {
+        let .Some(id) = q.next(nodes) else { break }
+        assert id < count
+        let r = engine.ids.EntryId.Surface(engine.ids.SurfaceId.new(start + id))
+        if filter.accepts(world, state, entry(world, state, r).item) {
+            if out.len() >= QUERY_CAPACITY {
+                break
+            }
+            out.push(r)
+        }
+    }
+}
+
+pub fn CollisionWorld.query_all(
+    cw: CollisionWorld,
+    world: engine.world.World,
+    state: engine.world.State,
+    bounds: engine.math.Aabb,
+    filter: QueryFilter,
+) -> Vec<engine.ids.EntryId> {
+    let out: Vec<engine.ids.EntryId> = []
+    cw.collect_surfaces(world, state, bounds, filter, mut out)
+    out
+}
+
+pub fn CollisionWorld.collect_surfaces(
+    cw: CollisionWorld,
+    world: engine.world.World,
+    state: engine.world.State,
+    bounds: engine.math.Aabb,
+    filter: QueryFilter,
+    mut out: Vec<engine.ids.EntryId>,
+) {
+    cw.collect_warp(world, state, bounds, filter, mut out)
+    collect_tree_surfaces(
+        world,
+        state,
+        RangeU32.new(0, world.statics.surfaces.len().to_u32()),
+        world.statics.tree.nodes,
+        bounds,
+        filter,
+        mut out,
+    )
+    if !cw.dynamic_tree_nodes.is_empty() {
+        collect_tree_surfaces(world, state, cw.dynamic_surfaces, cw.dynamic_tree_nodes, bounds, filter, mut out)
+    }
+    if !cw.updated_tree_nodes.is_empty() {
+        collect_tree_surfaces(world, state, cw.updated_surfaces, cw.updated_tree_nodes, bounds, filter, mut out)
+    }
+}
+
+pub fn CollisionWorld.query_box(
+    cw: CollisionWorld,
+    world: engine.world.World,
+    state: engine.world.State,
+    bounds: engine.math.Aabb,
+    filter: QueryFilter,
+) -> QueryResults {
+    let results = QueryResults.default()
+    cw.query_box_into(world, state, bounds, filter, mut results)
+    results
+}
+
+pub fn CollisionWorld.query_box_into(
+    cw: CollisionWorld,
+    world: engine.world.World,
+    state: engine.world.State,
+    bounds: engine.math.Aabb,
+    filter: QueryFilter,
+    mut results: QueryResults,
+) {
+    results.clear()
+    if filter.lists.contains(LISTS_SURFACES) {
+        cw.collect_surfaces(world, state, bounds, filter, mut results.surfaces)
+    }
+    if filter.lists.contains(LISTS_CONTINUOUS) && !cw.continuous_entries.is_empty() {
+        let i = cw.continuous_entries.start
+        while i < cw.continuous_entries.end {
+            let e = state.continuous_entry[i.to_u64()]
+            if engine.tree.overlap(e.bounds, bounds) && filter.accepts(world, state, e.item) {
+                if results.continuous.len() >= QUERY_CAPACITY {
+                    break
+                }
+                results.continuous.push(engine.ids.EntryId.Continuous(engine.ids.ContinuousEntryId.new(i)))
+            }
+            i = i + 1
+        }
+    }
+    if filter.lists.contains(LISTS_DISCRETE) {
+        let i = cw.shape_entries.start
+        while i < cw.shape_entries.end {
+            let e = state.shape_entry[i.to_u64()]
+            if engine.tree.overlap(e.bounds, bounds) && filter.accepts(world, state, e.item) {
+                if results.discrete.len() >= QUERY_CAPACITY {
+                    break
+                }
+                results.discrete.push(engine.ids.EntryId.Discrete(engine.ids.ShapeEntryId.new(i)))
+            }
+            i = i + 1
+        }
+    }
+}
+
+@inline(never)
+pub fn CollisionWorld.shape_contacts(
+    cw: CollisionWorld,
+    world: engine.world.World,
+    state: engine.world.State,
+    source: engine.ids.EntryId,
+    shape: Surface,
+    candidates: QueryResults,
+    mut pool: ContactList,
+    mut out: ContactList,
+) {
+    if cw.post_filter != 0 {
+        assert false
+    }
+    pool.clear()
+    pool.overflow = out.overflow
+    let i: u64 = 0
+    while i < candidates.surfaces.len() {
+        let other = candidates.surfaces[i]
+        let b = entry(world, state, other)
+        engine.collision.narrow.contacts(world, state, source, shape, other, b, mut pool)
+        i = i + 1
+    }
+    let j: u64 = 0
+    while j < candidates.continuous.len() {
+        let other = candidates.continuous[j]
+        let b = entry(world, state, other)
+        engine.collision.narrow.contacts(world, state, source, shape, other, b, mut pool)
+        j = j + 1
+    }
+    let k: u64 = 0
+    while k < candidates.discrete.len() {
+        let other = candidates.discrete[k]
+        let b = entry(world, state, other)
+        engine.collision.narrow.contacts(world, state, source, shape, other, b, mut pool)
+        k = k + 1
+    }
+    out.overflow = pool.overflow
+    out.merge_list(mut pool, cw.merge_pass)
+}
+
+@inline
+@overflow(wrap)
+fn union_shape_entries(entries: [ShapeEntry], start: u64, count: u64) -> engine.math.Aabb {
+    let neg_max = -std.f32.MAX
+    let lo_x = std.f32.MAX
+    let lo_y = std.f32.MAX
+    let lo_z = std.f32.MAX
+    let hi_x = neg_max
+    let hi_y = neg_max
+    let hi_z = neg_max
+    let i: u64 = 0
+    while i < count {
+        let b = entries[start + i].bounds
+        lo_x = engine.math.minss(b.center.x - b.half.x, lo_x)
+        hi_x = engine.math.maxss(b.center.x + b.half.x, hi_x)
+        lo_y = engine.math.minss(b.center.y - b.half.y, lo_y)
+        hi_y = engine.math.maxss(b.center.y + b.half.y, hi_y)
+        lo_z = engine.math.minss(b.center.z - b.half.z, lo_z)
+        hi_z = engine.math.maxss(b.center.z + b.half.z, hi_z)
+        i = i + 1
+    }
+    let lo = engine.math.Vec3.new(lo_x, lo_y, lo_z)
+    let hi = engine.math.Vec3.new(hi_x, hi_y, hi_z)
+    engine.math.Aabb.new(hi.add(lo).scale(0.5), hi.sub(lo).scale(0.5))
+}
+
+pub fn CollisionWorld.contacts(
+    cw: CollisionWorld,
+    world: engine.world.World,
+    state: engine.world.State,
+    shape: ContactShape,
+    iso: engine.math.Iso,
+    filter: QueryFilter,
+) -> ContactList {
+    let entries = engine.shape.entries(world, state, shape.shape, iso, .None, std.u32.MAX.to_u64())
+    if entries.is_empty() {
+        return ContactList.new(shape.capacity)
+    }
+    let out = ContactList.new(shape.capacity)
+    let pool = ContactList.default()
+    let bounds = union_shape_entries(entries.view_of(), 0, entries.len())
+    let candidates = cw.query_box(world, state, bounds, filter)
+    cw.append_contacts_from_slice(
+        world,
+        state,
+        entries,
+        shape.first_entry.raw,
+        0,
+        entries.len(),
+        mut candidates,
+        mut pool,
+        mut out,
+    )
+    out
+}
+
+pub fn CollisionWorld.contacts_for_item(
+    cw: CollisionWorld,
+    world: engine.world.World,
+    state: engine.world.State,
+    item_id: engine.ids.DynamicItemId,
+    filter: QueryFilter,
+    capacity: u64,
+) -> ContactList {
+    let out = ContactList.new(capacity)
+    let pool = ContactList.default()
+    cw.append_contacts_for_item(world, state, item_id, filter, mut pool, mut out)
+    out
+}
+
+pub fn CollisionWorld.append_contacts_for_item(
+    cw: CollisionWorld,
+    world: engine.world.World,
+    state: engine.world.State,
+    item_id: engine.ids.DynamicItemId,
+    filter: QueryFilter,
+    mut pool: ContactList,
+    mut out: ContactList,
+) {
+    let candidates = QueryResults.default()
+    let filters: [QueryFilter; 1] = [filter]
+    cw.append_item_queries(world, state, item_id, filters, mut pool, mut out, mut candidates)
+}
+
+pub fn CollisionWorld.append_item_queries(
+    cw: CollisionWorld,
+    world: engine.world.World,
+    state: engine.world.State,
+    item_id: engine.ids.DynamicItemId,
+    filters: [QueryFilter],
+    mut pool: ContactList,
+    mut out: ContactList,
+    mut candidates: QueryResults,
+) {
+    let it = state.dynamic_item[item_id.index()]
+    if it.entry_count == 0 {
+        return
+    }
+    let first = cw.shape_entries.start + it.entry_start.to_u32()
+    let count = it.entry_count.to_u64()
+    let bounds = union_shape_entries(state.shape_entry.view_of(), first.to_u64(), count)
+    let fi: u64 = 0
+    while fi < filters.len() {
+        cw.query_box_into(world, state, bounds, filters[fi], mut candidates)
+        cw.append_contacts_from_slice(
+            world,
+            state,
+            state.shape_entry,
+            first,
+            first.to_u64(),
+            count,
+            mut candidates,
+            mut pool,
+            mut out,
+        )
+        fi = fi + 1
+    }
+    candidates.clear()
+}
+
+fn CollisionWorld.append_contacts_from_slice(
+    cw: CollisionWorld,
+    world: engine.world.World,
+    state: engine.world.State,
+    entries: [ShapeEntry],
+    first_entry: u32,
+    start_idx: u64,
+    count: u64,
+    mut candidates: QueryResults,
+    mut pool: ContactList,
+    mut out: ContactList,
+) {
+    let before = out.len()
+    if candidates.is_empty() && cw.post_filter == 0 {
+        pool.clear()
+        return
+    }
+    if candidates.surfaces.len() >= 2 {
+        engine.numeric.quicksort(mut candidates.surfaces, |a: engine.ids.EntryId, b: engine.ids.EntryId| -> i32 {
+            item_compare(world, state, entry(world, state, a), entry(world, state, b))
+        })
+    }
+    let buffer: [Option<engine.collision.narrow.ellipsoid.PlacedMesh>; 4] = [.None, .None, .None, .None]
+    let mesh_count: u64 = if cw.post_filter == 0 && count > 1 {
+        prepare_meshes(candidates, world, state, mut buffer)
+    } else {
+        0
+    }
+    let k: u64 = 0
+    while k < count {
+        let source = engine.ids.EntryId.Discrete(engine.ids.ShapeEntryId.new(first_entry + k.to_u32()))
+        let e = entries[start_idx + k]
+        if mesh_count > 0 && e.shape is .Ellipsoid(id) {
+            let ellipsoid = state.ellipsoid_shape[id.index()]
+            pool.clear()
+            pool.overflow = out.overflow
+            let mi: u64 = 0
+            while mi < mesh_count {
+                if buffer[mi] is .Some(pm) {
+                    pm.contacts(world, state, ellipsoid, source, e.iso, mut pool)
+                }
+                mi = mi + 1
+            }
+            out.overflow = pool.overflow
+            if !pool.is_empty() {
+                out.merge_list(mut pool, cw.merge_pass)
+            }
+        } else {
+            let surface = Surface { shape: e.shape, iso: e.iso, item: e.item, tag: e.tag }
+            cw.shape_contacts(world, state, source, surface, candidates, mut pool, mut out)
+        }
+        k = k + 1
+    }
+    if out.len() != before && out.len() < CLOSE_MERGE_LIMIT {
+        out.merge_close_world(world, state, CLOSE_MERGE_MIN_DOT, CLOSE_MERGE_DISTANCE)
+    }
+}
+
+pub fn CollisionWorld.collect_warp(
+    cw: CollisionWorld,
+    world: engine.world.World,
+    state: engine.world.State,
+    bounds: engine.math.Aabb,
+    filter: QueryFilter,
+    mut out: Vec<engine.ids.EntryId>,
+) {
+    if !filter.accepts(world, state, cw.warp_item) || engine.tree.inside(bounds, cw.warp_bounds) {
+        return
+    }
+    let first = cw.warp_surfaces.start
+    let count = cw.warp_surfaces.len().to_u64()
+    let i: u64 = 0
+    while i < count {
+        if engine.tree.overlap(cw.warp_boxes[i], bounds) {
+            if out.len() >= QUERY_CAPACITY {
+                break
+            }
+            out.push(engine.ids.EntryId.Surface(engine.ids.SurfaceId.new(first + i.to_u32())))
+        }
+        i = i + 1
+    }
+}

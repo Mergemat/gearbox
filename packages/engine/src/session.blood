@@ -1,0 +1,617 @@
+namespace engine.session
+
+@derive(Copy, Eq, Show)
+pub struct Controls {
+    pub gas: f32 = 0.0,
+    pub brake: f32 = 0.0,
+    pub steer: f32 = 0.0,
+}
+
+pub fn Controls.to_input_state(c: Controls) -> engine.race.InputState {
+    engine.race.InputState {
+        bits: engine.race.INPUT_BITS_REPLAY,
+        axes: [c.steer, c.gas, c.brake, 0.0],
+        ..engine.race.InputState {}
+    }
+}
+
+pub fn Controls.bits(c: Controls) -> [u32; 3] {
+    [std.f32.to_bits(c.gas), std.f32.to_bits(c.brake), std.f32.to_bits(c.steer)]
+}
+
+pub fn Controls.from_bits(b: [u32; 3]) -> Controls {
+    Controls {
+        gas: std.f32.from_bits(b[0]),
+        brake: std.f32.from_bits(b[1]),
+        steer: std.f32.from_bits(b[2]),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Clock {
+    pub start: u32 = 0,
+    pub now: u32 = 0,
+    pub race_ms: i32 = 0,
+}
+
+pub enum ClockError {
+    UnalignedStart,
+    OutOfRange,
+}
+
+pub fn Clock.new(t0: i32) -> Clock fails { ClockError } {
+    if t0 % 10 != 0 {
+        fail ClockError.UnalignedStart
+    }
+    let race_ms = if t0 < -20 { t0 } else { -20 }
+    let start_i64 = engine.race.EPOCH_MS.to_i64() - race_ms.to_i64()
+    if start_i64 < 0 || start_i64 > std.u32.MAX.to_i64() {
+        fail ClockError.OutOfRange
+    }
+    Clock { start: start_i64.to_u32(), now: engine.race.EPOCH_MS, race_ms }
+}
+
+@derive(Eq, Show)
+pub struct VehicleAssets {
+    pub tuning: engine.vehicle.Tuning = engine.vehicle.Tuning {},
+    pub geometry: engine.vehicle.ForceGeometry = engine.vehicle.ForceGeometry {},
+    pub impacts: engine.vehicle.ImpactModel = engine.vehicle.ImpactModel {},
+    pub fluid: engine.water.drag.FluidTuning = engine.water.drag.FluidTuning {},
+    pub post: engine.vehicle.post.Model = engine.vehicle.post.Model {},
+}
+
+pub struct VehicleModel {
+    pub car: engine.vehicle.Car = engine.vehicle.Car.Sport,
+    pub assets: VehicleAssets = VehicleAssets {},
+    pub spawn: engine.vehicle.spawn.Assets = engine.vehicle.spawn.Assets {},
+    pub body: engine.dyna.DynaModel = engine.dyna.DYNA_MODEL_DEFAULT,
+    pub collision: engine.collision.CompoundInstance = engine.collision.CompoundInstance {},
+}
+
+pub struct SessionConfig {
+    pub models: [Option<VehicleModel>; 4] = [.None, .None, .None, .None],
+    pub manager: u64 = 0,
+    pub scene: u64 = 0,
+    pub recent_event_duration: u32 = 0,
+    pub rules_start: u32 = 0,
+    pub options: engine.arena.ArenaOptions = engine.arena.ArenaOptions {},
+    pub grid: engine.collision.ByteGrid = engine.collision.ByteGrid {},
+    pub initial_pose: engine.math.Iso = engine.math.ISO_IDENTITY,
+    pub ghosts: engine.ghost.Playback = engine.ghost.Playback {},
+}
+
+pub fn SessionConfig.model(c: SessionConfig, choice: engine.vehicle.ModelChoice) -> view VehicleModel from { c } {
+    match c.models[choice.to_u8().to_u64()] {
+        .Some(m) => m,
+        .None => {
+            assert false
+            c.models[0] ?? VehicleModel {}
+        },
+    }
+}
+
+pub struct Session {
+    pub world: engine.world.World = engine.world.World {},
+    pub config: SessionConfig = SessionConfig {},
+    pub state: engine.world.State = engine.world.State {},
+    pub vehicle: engine.vehicle.Vehicle = engine.vehicle.Vehicle {},
+    pub dyna: engine.dyna.Dyna = engine.dyna.Dyna {},
+    pub race: engine.race.Race = engine.race.Race {},
+    pub effects: engine.vehicle.spawn.EffectRing = engine.vehicle.spawn.EffectRing {},
+    pub rng: u32 = 0,
+    pub clock: Clock = Clock {},
+    pub seed: Option<u32> = .None,
+    pub input: engine.race.InputState = engine.race.InputState {},
+    pub applied: Controls = Controls {},
+    pub respawns: Option<engine.respawn.Respawns> = .None,
+}
+
+// Savestate stores only the mutable per-run dynamic state (not the large immutable World/SessionConfig),
+// so save/restore/fork are fast and zero-World-clone.
+pub struct Savestate {
+    pub id: u64 = 0,
+    pub state: engine.world.State = engine.world.State {},
+    pub vehicle: engine.vehicle.Vehicle = engine.vehicle.Vehicle {},
+    pub dyna: engine.dyna.Dyna = engine.dyna.Dyna {},
+    pub race: engine.race.Race = engine.race.Race {},
+    pub effects: engine.vehicle.spawn.EffectRing = engine.vehicle.spawn.EffectRing {},
+    pub rng: u32 = 0,
+    pub clock: Clock = Clock {},
+    pub seed: Option<u32> = .None,
+    pub input: engine.race.InputState = engine.race.InputState {},
+    pub applied: Controls = Controls {},
+    pub respawns: Option<engine.respawn.Respawns> = .None,
+}
+
+const STEER_LIMIT_KEYS: [(u32, f32); 4] = [(10, 0.2), (12, 0.4), (14, 0.6), (16, 0.8)]
+const FULL_STEER_KEY: u32 = 18
+const STEER_LIMIT_EPSILON: f32 = 0.00001
+
+fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn Session.step(mut s: Session, controls: Controls) {
+    s.step_with_input(controls, controls.to_input_state())
+}
+
+pub fn Session.step_applied(mut s: Session, controls: Controls) {
+    s.advance(controls, controls.to_input_state())
+}
+
+pub fn Session.step_applied_observed(
+    mut s: Session,
+    controls: Controls,
+    observe: |engine.world.World, engine.world.State, engine.dyna.Dyna, engine.vehicle.Vehicle, f32, engine.vehicle.step.ForcePhase| -> (),
+) {
+    s.advance_observed(controls, controls.to_input_state(), observe)
+}
+
+pub fn Session.step_with_input(mut s: Session, controls_in: Controls, input: engine.race.InputState) {
+    let controls = controls_in
+    let previous = s.input
+    let model_idx = s.vehicle.model_choice.to_u8().to_u64()
+    let action_limits: u32 = match s.config.models[model_idx] {
+        .Some(m) => m.assets.tuning.action_key_steer_limits,
+        .None => {
+            assert false
+            0u32
+        },
+    }
+    let clamps: u32 = match s.config.models[model_idx] {
+        .Some(m) => m.assets.tuning.steer_limit_clamps,
+        .None => 0u32,
+    }
+    if action_limits != 0 {
+        let limit = s.vehicle.steer_limit
+        let driving_in = (input.bits.raw & 0xf) == engine.race.INPUT_BITS_REPLAY.raw
+        let driving_prev = (previous.bits.raw & 0xf) == engine.race.INPUT_BITS_REPLAY.raw
+        if s.clock.race_ms >= 0 && driving_in && driving_prev {
+            let pressed = input.buttons & (previous.buttons ^ std.u32.MAX)
+            for i in 0..4u64 {
+                let bit = STEER_LIMIT_KEYS[i].0
+                let cap = STEER_LIMIT_KEYS[i].1
+                if ((pressed >> bit) & 1) != 0 {
+                    let scale = engine.math.maxss(1.0, engine.math.maxss(std.f32.abs(limit), cap))
+                    limit = if std.f32.abs(limit - cap) <= scale * STEER_LIMIT_EPSILON { 1.0 } else { cap }
+                }
+            }
+            if ((input.buttons >> FULL_STEER_KEY) & 1) != 0 {
+                limit = 1.0
+            }
+            s.vehicle.steer_limit = limit
+        }
+        if clamps == 0 {
+            controls.steer = controls.steer * limit
+        } else {
+            controls.steer = clamp_f32(controls.steer, -limit, limit)
+        }
+    }
+    s.advance(controls, input)
+}
+
+fn Session.advance(mut s: Session, controls: Controls, input: engine.race.InputState) {
+    s.advance_observed(
+        controls,
+        input,
+        |_w: engine.world.World, _st: engine.world.State, _d: engine.dyna.Dyna, _v: engine.vehicle.Vehicle, _dt: f32, _p: engine.vehicle.step.ForcePhase| -> () {},
+    )
+}
+
+fn Session.advance_observed(
+    mut s: Session,
+    controls: Controls,
+    input: engine.race.InputState,
+    observe: |engine.world.World, engine.world.State, engine.dyna.Dyna, engine.vehicle.Vehicle, f32, engine.vehicle.step.ForcePhase| -> (),
+) {
+    s.input = input
+    s.applied = controls
+    let now = s.clock.now
+    let seed = s.seed
+    s.tick(now, controls, seed, input, observe)
+    s.clock.now = s.clock.now + 10
+    s.clock.race_ms = s.clock.race_ms + 10
+}
+
+pub fn Session.save(s: Session) -> Savestate {
+    Savestate {
+        id: std.sync.next_unique_id(),
+        state: s.state.clone(),
+        vehicle: s.vehicle.clone(),
+        dyna: s.dyna.clone_for_save(),
+        race: s.race.clone(),
+        effects: s.effects.clone(),
+        rng: s.rng,
+        clock: s.clock,
+        seed: s.seed,
+        input: s.input,
+        applied: s.applied,
+        respawns: s.respawns.clone(),
+    }
+}
+
+pub fn Session.restore(mut s: Session, saved: Savestate) {
+    let work = std.mem.replace(mut s.dyna.work, engine.dyna.solver.SolverWork {})
+    work.restore_from(saved.dyna.work)
+    s.state = saved.state.clone()
+    s.vehicle = saved.vehicle.clone()
+    s.dyna = saved.dyna.clone_with_work(move work)
+    s.race = saved.race.clone()
+    s.effects = saved.effects.clone()
+    s.rng = saved.rng
+    s.clock = saved.clock
+    s.seed = saved.seed
+    s.input = saved.input
+    s.applied = saved.applied
+    s.respawns = saved.respawns.clone()
+}
+
+pub fn Session.restore_owned(mut s: Session, move saved: Savestate) {
+    let work = std.mem.replace(mut s.dyna.work, engine.dyna.solver.SolverWork {})
+    s.state = move saved.state
+    s.vehicle = move saved.vehicle
+    s.dyna = move saved.dyna
+    let saved_work = std.mem.replace(mut s.dyna.work, move work)
+    s.dyna.work.restore_owned(move saved_work)
+    s.race = move saved.race
+    s.effects = move saved.effects
+    s.rng = saved.rng
+    s.clock = saved.clock
+    s.seed = saved.seed
+    s.input = saved.input
+    s.applied = saved.applied
+    s.respawns = move saved.respawns
+}
+
+pub fn Session.race_ms(s: Session) -> i32 {
+    s.clock.race_ms
+}
+
+pub fn Session.body(s: Session) -> engine.dyna.BodyState {
+    s.dyna.state(engine.dyna.BodyHandle.new(s.vehicle.body))
+}
+
+pub fn Session.try_body(s: Session) -> Option<engine.dyna.BodyState> {
+    if s.vehicle.body != std.u32.MAX {
+        .Some(s.body())
+    } else {
+        .None
+    }
+}
+
+pub fn Session.effects_active(s: Session) -> engine.vehicle.effects.ActiveEffects {
+    engine.vehicle.effects.vehicle_active_effects(s.vehicle)
+}
+
+pub fn Session.race_state(s: Session) -> Option<engine.race.RaceState> {
+    s.race.state(0)
+}
+
+pub fn Session.is_finished(s: Session) -> bool {
+    if s.race.players.is_empty() {
+        return false
+    }
+    match s.race.store.run(s.race.players[0].player.race_run) {
+        .Some(run) => run.finish != engine.race.NO_RUN,
+        .None => false,
+    }
+}
+
+pub fn Session.finish_ms(s: Session) -> Option<u32> {
+    if s.race.players.is_empty() {
+        return .None
+    }
+    let .Some(run) = s.race.store.run(s.race.players[0].player.race_run) else {
+        return .None
+    }
+    if run.finish != engine.race.NO_RUN {
+        .Some(engine.numeric.wrap_sub_u32(run.finish, run.start))
+    } else {
+        .None
+    }
+}
+
+pub fn Session.checkpoint_count(s: Session) -> u32 {
+    if s.race.players.is_empty() {
+        return 0
+    }
+    s.race.store.entry_count(s.race.players[0].player.race_run)
+}
+
+@overflow(wrap)
+pub fn Session.checkpoint_at(s: Session, ordinal: u64) -> Option<(u32, u32)> {
+    if s.race.players.is_empty() {
+        return .None
+    }
+    let run_id = s.race.players[0].player.race_run
+    let .Some(run) = s.race.store.run(run_id) else {
+        return .None
+    }
+    let chunks_len = s.race.store.chunks.len()
+    let matched: u64 = 0
+    let first_idx: u64 = 0
+    let i: u64 = 0
+    while i < chunks_len {
+        if s.race.store.chunks[i].run == run_id {
+            if matched == 0 {
+                first_idx = i
+            }
+            matched = matched + 1
+        }
+        i = i + 1
+    }
+    if matched == 0 {
+        return .None
+    }
+    if matched == 1 {
+        if ordinal >= engine.race.ENTRIES_PER_CHUNK {
+            return .None
+        }
+        let j: u64 = 0
+        while j <= ordinal {
+            let entry = s.race.store.chunks[first_idx].entries[j]
+            if entry.time == engine.race.NO_RUN {
+                return .None
+            }
+            if j == ordinal {
+                return .Some((engine.numeric.wrap_sub_u32(entry.time, run.start), entry.waypoint.to_u32()))
+            }
+            j = j + 1
+        }
+        return .None
+    }
+    let has_prev = false
+    let prev_seq: u32 = 0
+    let prev_idx: u64 = 0
+    let seen: u64 = 0
+    let visited: u64 = 0
+    while visited < matched {
+        let has_best = false
+        let best_seq: u32 = 0
+        let best_idx: u64 = 0
+        let k: u64 = 0
+        while k < chunks_len {
+            if s.race.store.chunks[k].run == run_id {
+                let seq = s.race.store.chunks[k].sequence
+                let after_prev = !has_prev || seq > prev_seq || (seq == prev_seq && k > prev_idx)
+                if after_prev {
+                    let better = !has_best || seq < best_seq || (seq == best_seq && k < best_idx)
+                    if better {
+                        has_best = true
+                        best_seq = seq
+                        best_idx = k
+                    }
+                }
+            }
+            k = k + 1
+        }
+        if !has_best {
+            return .None
+        }
+        let j: u64 = 0
+        while j < engine.race.ENTRIES_PER_CHUNK {
+            let entry = s.race.store.chunks[best_idx].entries[j]
+            if entry.time == engine.race.NO_RUN {
+                break
+            }
+            if seen == ordinal {
+                return .Some((engine.numeric.wrap_sub_u32(entry.time, run.start), entry.waypoint.to_u32()))
+            }
+            seen = seen + 1
+            j = j + 1
+        }
+        has_prev = true
+        prev_seq = best_seq
+        prev_idx = best_idx
+        visited = visited + 1
+    }
+    .None
+}
+
+@overflow(wrap)
+pub fn Session.lap_count(s: Session) -> u32 {
+    if s.race.players.is_empty() {
+        return 0
+    }
+    let run_id = s.race.players[0].player.race_run
+    if s.race.store.run(run_id) is .None {
+        return 0
+    }
+    let laps: u32 = 0
+    let i: u64 = 0
+    while i < s.race.store.chunks.len() {
+        if s.race.store.chunks[i].run == run_id {
+            let j: u64 = 0
+            while j < engine.race.ENTRIES_PER_CHUNK {
+                let entry = s.race.store.chunks[i].entries[j]
+                if entry.time == engine.race.NO_RUN {
+                    break
+                }
+                if s.race.rules.waypoints[entry.waypoint.to_u64()].flags.contains(engine.race.WAYPOINT_FLAGS_GOAL) {
+                    laps = laps + 1u32
+                }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    laps
+}
+
+pub fn Session.crossing_waypoints(s: Session) -> Vec<u32> {
+    if s.race.players.is_empty() {
+        return []
+    }
+    let entries = s.race.store.entries(s.race.players[0].player.race_run)
+    let out = Vec.with_capacity<u32>(entries.len())
+    for e in entries {
+        out.push(e.waypoint.to_u32())
+    }
+    out
+}
+
+pub fn Session.track_respawns(mut s: Session) {
+    if s.respawns is .None {
+        s.respawns = .Some(engine.respawn.Respawns {})
+    }
+}
+
+pub fn Session.respawn_count(s: Session) -> u32 {
+    match s.respawns {
+        .Some(r) => r.count,
+        .None => 0,
+    }
+}
+
+fn Session.start_landmark(s: Session) -> Option<u32> {
+    let key = s.vehicle.key
+    for racer in s.race.players {
+        if racer.has_entity(key) {
+            let lm = racer.player.landmark
+            if lm != std.u32.MAX {
+                return .Some(lm)
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+pub fn Session.respawn(mut s: Session, standing: bool) -> bool {
+    let .Some(respawns) = s.respawns else { return false }
+    let .Some(passed) = respawns.passed else { return s.respawn_at_start() }
+    let respawn_point_opt: Option<u32> = match respawns.respawn_point {
+        .Some(p) => .Some(p),
+        .None => s.start_landmark(),
+    }
+    let .Some(respawn_point) = respawn_point_opt else { return false }
+    let now = s.clock.now
+    let pending = respawns.pending(now)
+    let target = if standing || pending.is_some() { respawn_point } else { passed }
+    let saved: Option<engine.respawn.Checkpoint> = .None
+    for cp in respawns.saved {
+        if cp.waypoint == target {
+            saved = .Some(cp.clone())
+            break
+        }
+    }
+    if saved.is_none() && !s.race.rules.waypoints[target.to_u64()].respawn {
+        target = respawn_point
+    }
+    match move saved {
+        .Some(checkpoint) => {
+            if !standing && pending.is_none() {
+                s.respawn_at_checkpoint(checkpoint)
+            } else {
+                s.respawn_standing(target, .Some(move checkpoint), pending)
+            }
+        },
+        .None => s.respawn_standing(target, .None, pending),
+    }
+}
+
+fn Session.respawn_at_start(mut s: Session) -> bool {
+    let now = s.clock.now
+    let .Some(landmark) = s.start_landmark() else { return false }
+    s.respawn_standing(landmark, .None, .Some(now))
+}
+
+fn Session.respawn_standing(
+    mut s: Session,
+    landmark: u32,
+    saved: Option<engine.respawn.Checkpoint>,
+    pending: Option<u32>,
+) -> bool {
+    let now = s.clock.now
+    if saved is .Some(cp) {
+        s.select_car(cp.state.model_choice)
+    }
+    let key = s.vehicle.key
+    for i in 0..s.race.players.len() {
+        if s.race.players[i].has_entity(key) {
+            if s.race.players[i].controller is .Some(ctrl) {
+                let count = ctrl.start_adjustments
+                if (count & 3) != 0 {
+                    let c = ctrl
+                    c.start_adjustments = (count & (3u8 ^ std.u8.MAX)) | ((count - 1u8) & 3u8)
+                    s.race.players[i].controller = .Some(c)
+                }
+            }
+            break
+        }
+    }
+    s.vehicle.control_flags = (s.vehicle.control_flags & (0xdu32 ^ std.u32.MAX)) | 2u32
+    let pose = s.race.rules.waypoints[landmark.to_u64()].respawn_pose
+    let reset = engine.vehicle.spawn.Reset { keep_effects: true, ..engine.vehicle.spawn.RESET_FULL }
+    s.respawn_at_pose(now, pose, reset)
+    if saved is .Some(cp) {
+        s.vehicle.wheel_meter_enabled = cp.state.wheel_meter_enabled
+        s.vehicle.wheel_meter = cp.state.wheel_meter
+        s.vehicle.wheel_meter_sum = cp.state.wheel_meter_sum
+        s.vehicle.wheel_meter_count = cp.state.wheel_meter_count
+        s.vehicle.water_reentry_until = cp.state.water_reentry_until
+        s.vehicle.water_exit_until = cp.state.water_exit_until
+        s.vehicle.immersion = cp.state.immersion
+    }
+    let at = pending ?? (now + engine.respawn.DELAY_MS)
+    s.vehicle.control_flags = s.vehicle.control_flags & (0xfu32 ^ std.u32.MAX)
+    s.vehicle.frozen_until = at
+    let resp = std.mem.replace(mut s.respawns, .None)
+    if resp is .Some(r) {
+        r.schedule(at)
+        s.respawns = .Some(move r)
+    }
+    true
+}
+
+fn Session.respawn_at_checkpoint(mut s: Session, checkpoint: engine.respawn.Checkpoint) -> bool {
+    let at = s.clock.now + engine.respawn.DELAY_MS
+    s.select_car(checkpoint.state.model_choice)
+    let sequence = s.vehicle.respawn_sequence
+    engine.respawn.restore_vehicle(mut s.vehicle, checkpoint.state)
+    s.vehicle.respawn_sequence = engine.numeric.wrap_add_u32(sequence.to_u32(), 1).to_u8()
+    let delta = engine.numeric.wrap_sub_u32(at, checkpoint.taken_at).to_i32()
+    engine.respawn.shift_timers(mut s.vehicle, delta)
+    s.vehicle.frozen_until = at
+    s.vehicle.control_flags = s.vehicle.control_flags & (0xfu32 ^ std.u32.MAX)
+    s.vehicle.slow_motion_wheel_contact = .None
+    s.vehicle.slow_motion_body_contact = .None
+    s.vehicle.boost_contact = .None
+    s.vehicle.last_effect_contact = .None
+    s.vehicle.slow_motion_gate = std.u32.MAX
+    let resp = std.mem.replace(mut s.respawns, .None)
+    if resp is .Some(r) {
+        r.schedule(at)
+        s.respawns = .Some(move r)
+    }
+    true
+}
+
+pub fn Session.remember_for_respawn(mut s: Session, now: u32, crossed_before: u64) {
+    let crossings = s.crossing_waypoints()
+    let finished = match s.race_state() {
+        .Some(r) => r.finish.is_some(),
+        .None => false,
+    }
+    if crossings.is_empty() || crossings.len() == crossed_before || finished {
+        return
+    }
+    let waypoint = crossings[crossings.len() - 1]
+    let is_respawn_point = s.race.rules.waypoints[waypoint.to_u64()].respawn
+    let resp = std.mem.replace(mut s.respawns, .None)
+    let .Some(r) = resp else { return }
+    r.passed = .Some(waypoint)
+    if is_respawn_point {
+        r.respawn_point = .Some(waypoint)
+    }
+    let vstate = s.vehicle.clone()
+    let kept: Vec<engine.respawn.Checkpoint> = []
+    for cp in move r.saved {
+        if cp.waypoint != waypoint {
+            kept.push(move cp)
+        }
+    }
+    kept.push(engine.respawn.Checkpoint { waypoint, taken_at: now, state: move vstate })
+    r.saved = move kept
+    s.respawns = .Some(move r)
+}

@@ -1,0 +1,2143 @@
+namespace packs.crystal_deformation
+
+@derive(Copy, Eq, Show)
+struct Frame {
+    rotation: [f32; 9],
+    position: [f32; 3],
+    parameter: f32,
+}
+
+const EPS: f32 = 0.00001
+const TINY: f32 = 1.0e-10
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn length(p: [f32; 3]) -> f32 {
+    std.f32.sqrt(p[1] * p[1] + p[0] * p[0] + p[2] * p[2])
+}
+
+fn difference(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn near(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b)
+        <= packs.reader_math.maxss(
+            1.0,
+            packs.reader_math.maxss(std.f32.abs(a), std.f32.abs(b)),
+        ) * EPS
+}
+
+fn f32_is_sign_negative(x: f32) -> bool {
+    (std.f32.to_bits(x) & 0x8000_0000u32) != 0
+}
+
+fn f32_signum(x: f32) -> f32 {
+    if std.f32.is_nan(x) {
+        std.f32.NAN
+    } else if f32_is_sign_negative(x) {
+        -1.0
+    } else {
+        1.0
+    }
+}
+
+fn normalize(p: [f32; 3], y_first: bool) -> [f32; 3] {
+    let n = if y_first {
+        p[1] * p[1] + p[0] * p[0] + p[2] * p[2]
+    } else {
+        p[0] * p[0] + p[1] * p[1] + p[2] * p[2]
+    }
+    if n > TINY && n < std.f32.MAX {
+        let inv = 1.0 / std.f32.sqrt(n)
+        [p[0] * inv, p[1] * inv, p[2] * inv]
+    } else {
+        p
+    }
+}
+
+fn basis(forward: [f32; 3], up: [f32; 3]) -> [f32; 9] fails { packs.Error } {
+    let right = cross(up, forward)
+    let n = right[1] * right[1] + right[0] * right[0] + right[2] * right[2]
+    if !(n > TINY && n < std.f32.MAX) {
+        fail packs.err("degenerate crystal deformation frame")
+    }
+    let right = normalize(right, true)
+    let forward = normalize(forward, false)
+    let up = cross(forward, right)
+    [
+        right[0], up[0], forward[0],
+        right[1], up[1], forward[1],
+        right[2], up[2], forward[2],
+    ]
+}
+
+fn column(r: [f32; 9], i: u64) -> [f32; 3] {
+    [r[i], r[3 + i], r[6 + i]]
+}
+
+fn point(r: [f32; 9], p: [f32; 3]) -> [f32; 3] {
+    [
+        (r[1] * p[1] + r[0] * p[0]) + r[2] * p[2],
+        (r[4] * p[1] + r[3] * p[0]) + r[5] * p[2],
+        (r[7] * p[1] + r[6] * p[0]) + r[8] * p[2],
+    ]
+}
+
+fn tangent(angle: f32) -> f32 {
+    let x = std.f32.abs(angle)
+    let n = std.f32.floor(x * 1.2732395).to_i32()
+    if (n & 1) != 0 {
+        n = n + 1
+    }
+    let nf = n.to_f32()
+    x = ((x - nf * 0.7853981) - nf * 3.7748947e-8) - nf * 2.6951515e-15
+    let z = x * x
+    if z > 1.0e-14 {
+        let numerator = ((1153516.6 - z * 13093.694) * z - 17956526.0) * z
+        let denominator = (((z + 13681.296) * z - 1320892.4) * z + 25008380.0) * z - 53869576.0
+        x = (numerator / denominator) * x + x
+    }
+    if (n & 2) != 0 {
+        x = -1.0 / x
+    }
+    if angle < 0.0 { -x } else { x }
+}
+
+fn handles(a: Frame, b: Frame, limit: f32) -> ([f32; 3], [f32; 3]) fails { packs.Error } {
+    let f0 = column(a.rotation, 2)
+    let f1 = column(b.rotation, 2)
+    let axis = cross(f1, f0)
+    let axis_n = axis[1] * axis[1] + axis[0] * axis[0] + axis[2] * axis[2]
+    let (h0, h1): (f32, f32) = if axis_n <= TINY {
+        let h = length(difference(b.position, a.position)) * 0.3
+        (h, h)
+    } else {
+        let u = cross(f0, axis)
+        let v = cross(f1, axis)
+        let d = difference(b.position, a.position)
+        let diff_uv = difference(u, v)
+        let delta: [f32; 3] = [
+            std.f32.abs(diff_uv[0]),
+            std.f32.abs(diff_uv[1]),
+            std.f32.abs(diff_uv[2]),
+        ]
+        let (det, n0, n1): (f32, f32, f32) = if delta[0] >= delta[2] && delta[1] >= delta[2] {
+            (v[1] * u[0] - v[0] * u[1], d[0] * v[1] - d[1] * v[0], d[1] * u[0] - d[0] * u[1])
+        } else if delta[0] >= delta[1] && delta[2] >= delta[1] {
+            (v[2] * u[0] - v[0] * u[2], d[0] * v[2] - d[2] * v[0], d[2] * u[0] - d[0] * u[2])
+        } else {
+            (v[2] * u[1] - v[1] * u[2], d[1] * v[2] - d[2] * v[1], d[2] * u[1] - d[1] * u[2])
+        }
+        if !(std.f32.abs(det) * 100000.0 > std.f32.abs(n0) && std.f32.abs(det) * 100000.0 > std.f32.abs(n1)) {
+            fail packs.err("singular crystal deformation handles")
+        }
+        let inv = 1.0 / det
+        let hh0 = packs.reader_math.minss(std.f32.abs(inv * n0), limit)
+        let hh1 = packs.reader_math.minss(std.f32.abs(inv * n1), limit)
+        let c = cross(f1, f0)
+        let dot = (f0[0] * f1[0] + f0[1] * f1[1]) + f0[2] * f1[2]
+        let c_len = std.f32.sqrt(c[1] * c[1] + c[0] * c[0] + c[2] * c[2])
+        let factor = tangent(packs.reader_math.angle_approx(c_len, dot) * 0.25) * 1.3333334
+        (std.f32.abs(factor * hh1), std.f32.abs(factor * hh0))
+    }
+    (
+        [a.position[0] + f0[0] * h0, a.position[1] + f0[1] * h0, a.position[2] + f0[2] * h0],
+        [b.position[0] - f1[0] * h1, b.position[1] - f1[1] * h1, b.position[2] - f1[2] * h1],
+    )
+}
+
+fn transform_frames(mut frames: Vec<Frame>, guides: [Frame], limit: f32) fails { packs.Error } {
+    let first = frames[0]
+    let path: Vec<Frame> = [Frame {
+        rotation: packs.reader_math.quat_matrix(packs.reader_math.matrix_to_quat_values(first.rotation)),
+        position: first.position,
+        parameter: first.parameter,
+    }]
+    for i in 0..guides.len() {
+        path.push(guides[i])
+    }
+    let distances: Vec<f32> = [0.0f32]
+    for i in 0..(path.len() - 1) {
+        let prev = distances[distances.len() - 1]
+        distances.push(prev + length(difference(path[i + 1].position, path[i].position)))
+    }
+    let total = distances[distances.len() - 1]
+    if !(std.f32.is_finite(total) && total > 0.0) {
+        fail packs.err("invalid crystal deformation guide length $total")
+    }
+    for i in 0..distances.len() {
+        distances[i] = distances[i] / total
+    }
+    for i in 0..(distances.len() - 1) {
+        if !(distances[i] < distances[i + 1]) {
+            fail packs.err("invalid crystal deformation guide segment")
+        }
+    }
+    for fi in 0..frames.len() {
+        let param = frames[fi].parameter
+        let (segment, t): (u64, f32) = if param <= 0.0 {
+            (1u64, 0.0f32)
+        } else if param >= 1.0 {
+            (path.len() - 1, 1.0f32)
+        } else {
+            let lo: u64 = 0
+            let hi = distances.len()
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                if distances[mid] <= param {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            let idx = if lo < path.len() - 1 { lo } else { path.len() - 1 }
+            (idx, (param - distances[idx - 1]) / (distances[idx] - distances[idx - 1]))
+        }
+        let a = path[segment - 1]
+        let b = path[segment]
+        let (h0, h1) = handles(a, b, limit)?
+        let s = 1.0 - t
+        let new_pos: [f32; 3] = if std.f32.abs(t) < EPS {
+            a.position
+        } else if std.f32.abs(s) < EPS {
+            b.position
+        } else {
+            let ratio = t / s
+            let s3 = (s * s) * s
+            let a1 = (s3 * ratio) * 3.0
+            let a2 = ((s3 * ratio) * ratio) * 3.0
+            let a3 = ratio * ((s3 * ratio) * ratio)
+            [
+                (((a.position[0] * s3 + 0.0) + a1 * h0[0]) + a2 * h1[0]) + b.position[0] * a3,
+                (((a.position[1] * s3 + 0.0) + a1 * h0[1]) + a2 * h1[1]) + b.position[1] * a3,
+                (((a.position[2] * s3 + 0.0) + a1 * h0[2]) + a2 * h1[2]) + b.position[2] * a3,
+            ]
+        }
+        frames[fi].position = new_pos
+        let a0 = (s * s) * -3.0
+        let mix = (s * 6.0) * t
+        let a1 = (s * s) * 3.0 - mix
+        let a3 = (t * t) * 3.0
+        let a2 = mix - a3
+        let tan_raw: [f32; 3] = [
+            (((a.position[0] * a0 + 0.0) + h0[0] * a1) + h1[0] * a2) + b.position[0] * a3,
+            (((a.position[1] * a0 + 0.0) + h0[1] * a1) + h1[1] * a2) + b.position[1] * a3,
+            (((a.position[2] * a0 + 0.0) + h0[2] * a1) + h1[2] * a2) + b.position[2] * a3,
+        ]
+        let tan = normalize(tan_raw, false)
+        let up0 = column(a.rotation, 1)
+        let up1 = column(b.rotation, 1)
+        let up = normalize(
+            [
+                (up1[0] - up0[0]) * t + up0[0],
+                (up1[1] - up0[1]) * t + up0[1],
+                (up1[2] - up0[2]) * t + up0[2],
+            ],
+            true,
+        )
+        frames[fi].rotation = basis(tan, up)?
+    }
+}
+
+fn bounds(positions: [[f32; 3]]) -> ([f32; 3], [f32; 3], [f32; 3]) {
+    let lo: [f32; 3] = [std.f32.MAX, std.f32.MAX, std.f32.MAX]
+    let hi: [f32; 3] = [-std.f32.MAX, -std.f32.MAX, -std.f32.MAX]
+    for pi in 0..positions.len() {
+        let p = positions[pi]
+        for i in 0..3u64 {
+            lo[i] = packs.reader_math.minss(p[i], lo[i])
+            hi[i] = packs.reader_math.maxss(p[i], hi[i])
+        }
+    }
+    let half: [f32; 3] = [
+        (hi[0] - lo[0]) * 0.5,
+        (hi[1] - lo[1]) * 0.5,
+        (hi[2] - lo[2]) * 0.5,
+    ]
+    let center: [f32; 3] = [
+        (lo[0] + hi[0]) * 0.5,
+        (lo[1] + hi[1]) * 0.5,
+        (lo[2] + hi[2]) * 0.5,
+    ]
+    // The exporter rounds the half extent before adding it to the lower bound.
+    let export_center: [f32; 3] = [lo[0] + half[0], lo[1] + half[1], lo[2] + half[2]]
+    (center, half, export_center)
+}
+
+@derive(Copy, Eq, Show)
+struct LocalPoint {
+    position: [f32; 3],
+    frame: u64,
+}
+
+fn stable_sort_frame_order(mut order: Vec<u64>, frames: [Frame]) {
+    let n = order.len()
+    if n <= 1 {
+        return
+    }
+    let aux = Vec.with_capacity<u64>(n)
+    for _ in 0..n {
+        aux.push(0)
+    }
+    let width: u64 = 1
+    while width < n {
+        let left: u64 = 0
+        while left < n {
+            let mid = if left + width < n { left + width } else { n }
+            let right = if left + width * 2 < n { left + width * 2 } else { n }
+            let i = left
+            let j = mid
+            let k = left
+            while i < mid && j < right {
+                if frames[order[i]].parameter <= frames[order[j]].parameter {
+                    aux[k] = order[i]
+                    i = i + 1
+                } else {
+                    aux[k] = order[j]
+                    j = j + 1
+                }
+                k = k + 1
+            }
+            while i < mid {
+                aux[k] = order[i]
+                i = i + 1
+                k = k + 1
+            }
+            while j < right {
+                aux[k] = order[j]
+                j = j + 1
+                k = k + 1
+            }
+            for p in left..right {
+                order[p] = aux[p]
+            }
+            left = left + width * 2
+        }
+        width = width * 2
+    }
+}
+
+fn source_frames(
+    positions: [[f32; 3]],
+    anchor: [f32; 3],
+    direction: [f32; 3],
+    width: f32,
+) -> (Vec<Frame>, Vec<LocalPoint>, f32) fails { packs.Error } {
+    let (center, half, _) = bounds(positions)
+    for i in 0..3u64 {
+        if half[i] == 0.0 && direction[i] != 0.0 {
+            half[i] = 0.5
+            center[i] = center[i] + direction[i] * 0.5
+        }
+    }
+    let start: [f32; 3] = [center[0] - half[0], center[1] - half[1], center[2] - half[2]]
+    let end: [f32; 3] = [center[0] + half[0], center[1] + half[1], center[2] + half[2]]
+    let axis: u64 = if direction[0] == 0.0 { 2 } else { 0 }
+    if direction[axis] < 0.0 {
+        let tmp = start[axis]
+        start[axis] = end[axis]
+        end[axis] = tmp
+    }
+    let delta: [f32; 3] = [
+        if axis == 0 { end[0] - start[0] } else { 0.0 },
+        if axis == 1 { end[1] - start[1] } else { 0.0 },
+        if axis == 2 { end[2] - start[2] } else { 0.0 },
+    ]
+    let origin: [f32; 3] = [
+        if axis == 0 { start[0] } else { anchor[0] },
+        if axis == 1 { start[1] } else { anchor[1] },
+        if axis == 2 { start[2] } else { anchor[2] },
+    ]
+    let len = std.f32.sqrt(delta[2] * delta[2] + delta[0] * delta[0])
+    if !(std.f32.is_finite(len) && len > 0.0) {
+        fail packs.err("invalid crystal deformation source length $len")
+    }
+    let inv = 1.0 / (len * len)
+    let coefficients: [f32; 2] = [inv * delta[0], inv * delta[2]]
+    let rotation = basis(direction, [0.0, 1.0, 0.0])?
+    let transpose: [f32; 9] = [
+        rotation[0], rotation[3], rotation[6],
+        rotation[1], rotation[4], rotation[7],
+        rotation[2], rotation[5], rotation[8],
+    ]
+    let frames: Vec<Frame> = []
+    let points = Vec.with_capacity<LocalPoint>(positions.len())
+    for pi in 0..positions.len() {
+        let p = positions[pi]
+        let t = (p[2] - start[2]) * coefficients[1] + (p[0] - start[0]) * coefficients[0]
+        if !std.f32.is_finite(t) {
+            fail packs.err("non-finite crystal deformation parameter")
+        }
+        let plane: [f32; 3] = [
+            delta[0] * t + origin[0],
+            t * 0.0 + origin[1],
+            t * delta[2] + origin[2],
+        ]
+        let found: Option<u64> = .None
+        for fi in 0..frames.len() {
+            let fp = frames[fi].position
+            if near(fp[0], plane[0]) && near(fp[1], plane[1]) && near(fp[2], plane[2]) {
+                found = .Some(fi)
+                break
+            }
+        }
+        let idx: u64 = match found {
+            .Some(i) => i,
+            .None => {
+                let i = frames.len()
+                frames.push(Frame { rotation, position: plane, parameter: t })
+                i
+            },
+        }
+        points.push(LocalPoint { position: point(transpose, difference(p, plane)), frame: idx })
+    }
+    let order = Vec.with_capacity<u64>(frames.len())
+    for i in 0..frames.len() {
+        order.push(i)
+    }
+    stable_sort_frame_order(mut order, frames.view_of())
+    let remap = Vec.with_capacity<u64>(frames.len())
+    for _ in 0..frames.len() {
+        remap.push(0)
+    }
+    let sorted_frames = Vec.with_capacity<Frame>(frames.len())
+    for new_i in 0..order.len() {
+        let old_i = order[new_i]
+        remap[old_i] = new_i
+        sorted_frames.push(frames[old_i])
+    }
+    for pi in 0..points.len() {
+        points[pi].frame = remap[points[pi].frame]
+    }
+    let first = sorted_frames[0].position
+    let total_len = std.f32.sqrt(delta[0] * delta[0] + 0.0 + delta[2] * delta[2])
+    for fi in 0..sorted_frames.len() {
+        let scale = width / total_len
+        let par = sorted_frames[fi].parameter
+        sorted_frames[fi].position = [
+            (scale * delta[0]) * par + first[0],
+            (scale * 0.0) * par + first[1],
+            (scale * delta[2]) * par + first[2],
+        ]
+    }
+    (sorted_frames, points, len)
+}
+
+fn arc_length(frames: [Frame]) -> f32 {
+    let sum: f32 = 0.0
+    if frames.len() >= 2 {
+        for i in 0..(frames.len() - 1) {
+            sum = sum + length(difference(frames[i].position, frames[i + 1].position))
+        }
+    }
+    sum
+}
+
+fn apply_frames(frames: [Frame], points: [LocalPoint]) -> Vec<[f32; 3]> {
+    let out = Vec.with_capacity<[f32; 3]>(points.len())
+    for pi in 0..points.len() {
+        let pt = points[pi]
+        let f = frames[pt.frame]
+        let v = point(f.rotation, pt.position)
+        out.push([v[0] + f.position[0], v[1] + f.position[1], v[2] + f.position[2]])
+    }
+    out
+}
+
+@derive(Eq)
+pub struct Deformation {
+    mode: packs.crystal.ReadMode,
+    center: [f32; 3],
+    half: [f32; 3],
+    transform: [f32; 12],
+    guides: Vec<[f32; 12]>,
+}
+
+pub fn read(mut r: gbx.reader.Reader, mode: packs.crystal.ReadMode) -> Deformation fails { packs.Error } {
+    try {
+        if r.u32()? != 0 {
+            fail packs.err("crystal deformation version")
+        }
+        let center = r.vec3()?
+        let half = r.vec3()?
+        let transform: [f32; 12] = [0.0; 12]
+        for i in 0..12u64 {
+            transform[i] = r.f32()?
+        }
+        let n = r.len()?
+        let guides = Vec.with_capacity<[f32; 12]>(n)
+        for _ in 0..n {
+            let g: [f32; 12] = [0.0; 12]
+            for i in 0..12u64 {
+                g[i] = r.f32()?
+            }
+            guides.push(g)
+        }
+        Deformation { mode, center, half, transform, guides }
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+struct GroupKey {
+    index: u64,
+    group: u64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+struct IdKey {
+    index: u64,
+    vertex: u32,
+}
+
+@derive(Copy, Eq, Hash, Show)
+struct DirEdge {
+    a: u32,
+    b: u32,
+}
+
+@derive(Copy, Eq, Hash, Show)
+struct FaceKey {
+    index: u64,
+    face: u64,
+}
+
+pub fn apply_layers(
+    mut geometry: Vec<packs.crystal.Geometry>,
+    layers: [packs.crystal_modifiers.Layer],
+    refs: [(u32, Option<str>)],
+    modifier: Deformation,
+    trigger: bool,
+) fails { packs.Error } {
+    let selected: Vec<(u64, u64)> = []
+    for ri in 0..refs.len() {
+        let group = refs[ri].0
+        let id = refs[ri].1
+        for li in 0..layers.len() {
+            if layers[li].id == id && layers[li].trigger == trigger {
+                let found: Option<u64> = .None
+                for gi in 0..layers[li].groups.len() {
+                    if layers[li].groups[gi] == group {
+                        found = .Some(gi)
+                        break
+                    }
+                }
+                if found is .Some(pos) {
+                    selected.push((layers[li].index, pos))
+                }
+                break
+            }
+        }
+    }
+    if modifier.mode == packs.crystal.ReadMode.Collision {
+        apply(mut geometry, selected.view_of(), modifier)?
+        return
+    }
+    apply_compiled(mut geometry, move selected, modifier)?
+}
+
+fn apply_compiled(
+    mut geometry: Vec<packs.crystal.Geometry>,
+    move selected_in: Vec<(u64, u64)>,
+    modifier: Deformation,
+) fails { packs.Error } {
+    let seen = Set.new<GroupKey>()
+    let selected: Vec<(u64, u64)> = []
+    for i in 0..selected_in.len() {
+        let (idx, grp) = selected_in[i]
+        if seen.insert(GroupKey { index: idx, group: grp }) {
+            selected.push((idx, grp))
+        }
+    }
+    let cursor: u64 = 0
+    while cursor < selected.len() {
+        let (index, parent) = selected[cursor]
+        let parents = geometry[index].group_parents
+        for group in 0..parents.len() {
+            if parents[group].to_u64() == parent && seen.insert(GroupKey { index, group }) {
+                selected.push((index, group))
+            }
+        }
+        cursor = cursor + 1
+    }
+    apply(mut geometry, selected.view_of(), modifier)?
+}
+
+fn id_lt(a: IdKey, b: IdKey) -> bool {
+    a.index < b.index || (a.index == b.index && a.vertex < b.vertex)
+}
+
+fn sort_ids_asc(mut v: Vec<IdKey>) {
+    let n = v.len()
+    if n <= 1 {
+        return
+    }
+    let start = n / 2
+    while start > 0 {
+        start = start - 1
+        let root = start
+        while root * 2 + 1 < n {
+            let child = root * 2 + 1
+            let swap_idx = root
+            if id_lt(v[swap_idx], v[child]) {
+                swap_idx = child
+            }
+            if child + 1 < n && id_lt(v[swap_idx], v[child + 1]) {
+                swap_idx = child + 1
+            }
+            if swap_idx == root {
+                break
+            }
+            v.swap(root, swap_idx)
+            root = swap_idx
+        }
+    }
+    let end = n
+    while end > 1 {
+        end = end - 1
+        v.swap(0, end)
+        let root: u64 = 0
+        while root * 2 + 1 < end {
+            let child = root * 2 + 1
+            let swap_idx = root
+            if id_lt(v[swap_idx], v[child]) {
+                swap_idx = child
+            }
+            if child + 1 < end && id_lt(v[swap_idx], v[child + 1]) {
+                swap_idx = child + 1
+            }
+            if swap_idx == root {
+                break
+            }
+            v.swap(root, swap_idx)
+            root = swap_idx
+        }
+    }
+}
+
+fn reverse_slice_range<T>(mut v: Vec<T>, start: u64, end: u64) {
+    let i = start
+    let j = end
+    while i + 1 < j {
+        j = j - 1
+        v.swap(i, j)
+        i = i + 1
+    }
+}
+
+fn swap_remove_u64(mut v: Vec<u64>, idx: u64) {
+    let last = v.len() - 1
+    if idx != last {
+        v.swap(idx, last)
+    }
+    let _ = try v.pop()
+}
+
+fn swap_remove_edge(mut v: Vec<DirEdge>, idx: u64) {
+    let last = v.len() - 1
+    if idx != last {
+        v.swap(idx, last)
+    }
+    let _ = try v.pop()
+}
+
+fn apply(
+    mut geometry: Vec<packs.crystal.Geometry>,
+    selected: [(u64, u64)],
+    modifier: Deformation,
+) fails { packs.Error } {
+    let ids: Vec<IdKey> = []
+    let seen = Set.new<IdKey>()
+    let source_faces: Vec<(u64, u64)> = []
+    for part in 0..selected.len() {
+        let (index, group) = selected[part]
+        let g = geometry[index]
+        let first = source_faces.len()
+        // Short guides break ties by the first corner in reverse face order.
+        let f = g.face_groups.len()
+        while f > 0 {
+            f = f - 1
+            let fg = g.face_groups[f]
+            if fg == group
+                || (modifier.mode == packs.crystal.ReadMode.Collision
+                    && packs.crystal_modifiers.in_group(g.group_parents.view_of(), fg, group))
+            {
+                source_faces.push((part, f))
+                let face = g.faces[f].0
+                for vi in 0..face.len() {
+                    let key = IdKey { index, vertex: face[vi] }
+                    if seen.insert(key) {
+                        ids.push(key)
+                    }
+                }
+            }
+        }
+        if modifier.mode != packs.crystal.ReadMode.Collision {
+            reverse_slice_range(mut source_faces, first, source_faces.len())
+        }
+    }
+    if ids.is_empty() {
+        return
+    }
+    if modifier.guides.len() != 1 && modifier.guides.len() != 2 {
+        fail packs.err("crystal deformation needs one or two explicit guides, found ${modifier.guides.len()}")
+    }
+    let positions = Vec.with_capacity<[f32; 3]>(ids.len())
+    for i in 0..ids.len() {
+        positions.push(geometry[ids[i].index].positions[ids[i].vertex.to_u64()])
+    }
+    let (center, half, export_center) = bounds(positions.view_of())
+    let tr9: [f32; 9] = [
+        modifier.transform[0], modifier.transform[1], modifier.transform[2],
+        modifier.transform[3], modifier.transform[4], modifier.transform[5],
+        modifier.transform[6], modifier.transform[7], modifier.transform[8],
+    ]
+    let forward = column(tr9, 2)
+    for i in 0..3u64 {
+        if half[i] == 0.0 && forward[i] != 0.0 {
+            half[i] = 0.05
+            center[i] = center[i] + forward[i] * 0.05
+        }
+    }
+    let raw_guides = modifier.guides.clone()
+    let center_same = near(modifier.center[0], center[0])
+        && near(modifier.center[1], center[1])
+        && near(modifier.center[2], center[2])
+    let half_same = near(modifier.half[0], half[0])
+        && near(modifier.half[1], half[1])
+        && near(modifier.half[2], half[2])
+    if modifier.half[0] >= 0.0 && !center_same && !half_same {
+        let scale: [f32; 3] = [
+            half[0] / modifier.half[0],
+            half[1] / modifier.half[1],
+            half[2] / modifier.half[2],
+        ]
+        for gi in 0..raw_guides.len() {
+            for i in 0..3u64 {
+                raw_guides[gi][9 + i] = (raw_guides[gi][9 + i] - modifier.center[i]) * scale[i] + center[i]
+            }
+        }
+    }
+    let axis: u64 = if std.f32.abs(forward[2]) > std.f32.abs(forward[0]) { 2 } else { 0 }
+    let direction: [f32; 3] = [0.0, 0.0, 0.0]
+    direction[axis] = if f32_is_sign_negative(forward[axis]) { -1.0 } else { 1.0 }
+    let anchor: [f32; 3] = [
+        center[0] - half[0] * direction[0],
+        center[1] - half[1] * direction[1],
+        center[2] - half[2] * direction[2],
+    ]
+    let width = std.f32.abs(
+        (half[1] + half[1]) * direction[1]
+            + (half[0] + half[0]) * direction[0]
+            + (half[2] + half[2]) * direction[2],
+    )
+    let guides = Vec.with_capacity<Frame>(raw_guides.len())
+    for gi in 0..raw_guides.len() {
+        let g = raw_guides[gi]
+        let r9: [f32; 9] = [g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7], g[8]]
+        guides.push(Frame {
+            rotation: packs.reader_math.quat_matrix(packs.reader_math.matrix_to_quat_values(r9)),
+            position: [g[9], g[10], g[11]],
+            parameter: 0.0,
+        })
+    }
+    let (frames, points, limit) = source_frames(positions.view_of(), anchor, direction, width)?
+    transform_frames(mut frames, guides.view_of(), limit)?
+    let arc = arc_length(frames.view_of())
+    if !(std.f32.is_finite(arc) && arc > 0.0) {
+        fail packs.err("invalid crystal deformation arc length $arc")
+    }
+    // A guide shorter than half a tile moves the source instead of replacing it with copies.
+    let repeats: u64 = if width == 0.0 { 1 } else { std.f32.round(arc / width).to_u64() }
+    let copies: u64 = if repeats > 1 { repeats } else { 1 }
+    if copies > std.u32.MAX.to_u64() / ids.len() {
+        fail packs.err("crystal deformation vertex count exceeds u32 indices")
+    }
+    let out_positions: Vec<[f32; 3]> = if repeats == 0 {
+        apply_frames(frames.view_of(), points.view_of())
+    } else {
+        sort_ids_asc(mut ids)
+        if modifier.mode == packs.crystal.ReadMode.Collision {
+            reverse_slice_range(mut ids, 0, ids.len())
+        }
+        let source = Vec.with_capacity<[f32; 3]>(ids.len())
+        for i in 0..ids.len() {
+            source.push(geometry[ids[i].index].positions[ids[i].vertex.to_u64()])
+        }
+        let repeated = Vec.with_capacity<[f32; 3]>(source.len() * repeats)
+        let step: [f32; 3] = [width * direction[0], width * direction[1], width * direction[2]]
+        for copy in 0..repeats {
+            let cf = copy.to_f32()
+            let origin: [f32; 3] = [
+                export_center[0] + step[0] * cf,
+                export_center[1] + step[1] * cf,
+                export_center[2] + step[2] * cf,
+            ]
+            for si in 0..source.len() {
+                let p = source[si]
+                repeated.push([
+                    (p[0] - export_center[0]) + origin[0],
+                    (p[1] - export_center[1]) + origin[1],
+                    (p[2] - export_center[2]) + origin[2],
+                ])
+            }
+        }
+        let (rframes, rpoints, rlimit) = source_frames(repeated.view_of(), anchor, direction, width)?
+        transform_frames(mut rframes, guides.view_of(), rlimit)?
+        apply_frames(rframes.view_of(), rpoints.view_of())
+    }
+    let source_map = Map.new<IdKey, u32>()
+    for i in 0..ids.len() {
+        source_map.insert(ids[i], i.to_u32())
+    }
+    let faces: Vec<(Vec<u32>, i32)> = []
+    let originals: Vec<(u64, u64)> = []
+    let face_groups: Vec<u64> = []
+    for copy in 0..copies {
+        let base_off = (copy * ids.len()).to_u32()
+        for sfi in 0..source_faces.len() {
+            let (part, f) = source_faces[sfi]
+            let index = selected[part].0
+            let g = geometry[index]
+            let face = g.faces[f].0
+            let material = g.faces[f].1
+            let mapped = Vec.with_capacity<u32>(face.len())
+            for vi in 0..face.len() {
+                let sid = match source_map.lookup(IdKey { index, vertex: face[vi] }) {
+                    .Some(x) => x,
+                    .None => { assert false; 0u32 },
+                }
+                mapped.push(sid + base_off)
+            }
+            faces.push((move mapped, material))
+            originals.push((index, f))
+            face_groups.push(part)
+        }
+    }
+    let weld_ends = Vec.with_capacity<bool>(selected.len())
+    let groups = Vec.with_capacity<u64>(selected.len())
+    for group in 0..selected.len() {
+        groups.push(group)
+        weld_ends.push(
+            modifier.mode == packs.crystal.ReadMode.Collision
+                && below_insertion_limit(faces.view_of(), face_groups.view_of(), group),
+        )
+    }
+    let (internal, paired) = internal_faces(
+        out_positions.view_of(),
+        faces.view_of(),
+        face_groups.view_of(),
+        groups.view_of(),
+        modifier.mode,
+    )
+    packs.crystal.discard_marked(mut faces, internal.view_of())
+    packs.crystal.discard_marked(mut originals, internal.view_of())
+    packs.crystal.discard_marked(mut face_groups, internal.view_of())
+    packs.crystal.discard_marked(mut paired, internal.view_of())
+    let remap = Vec.with_capacity<u64>(out_positions.len())
+    for i in 0..out_positions.len() {
+        remap.push(i)
+    }
+    for gi in 0..groups.len() {
+        let group = groups[gi]
+        // Keep first occurrence order because it determines which vertex survives welding.
+        let seen_v = Set.new<u32>()
+        let pts: Vec<u64> = []
+        let fi = faces.len()
+        while fi > 0 && pts.len() < 3000 {
+            fi = fi - 1
+            if face_groups[fi] != group {
+                continue
+            }
+            let face = faces[fi].0
+            for vi in 0..face.len() {
+                let v = face[vi]
+                if seen_v.insert(v) {
+                    pts.push(v.to_u64())
+                    if pts.len() >= 3000 {
+                        break
+                    }
+                }
+            }
+        }
+        if pts.len() >= 3000 {
+            continue
+        }
+        if weld_ends[group] {
+            weld_edge_ends(out_positions.view_of(), mut pts, mut remap)
+        }
+        let i: u64 = 0
+        while i < pts.len() {
+            let j = i + 1
+            while j < pts.len() {
+                let d = difference(out_positions[pts[i]], out_positions[pts[j]])
+                if (d[1] * d[1] + d[0] * d[0]) + d[2] * d[2] < EPS {
+                    remap[pts[j]] = pts[i]
+                    swap_remove_u64(mut pts, j)
+                } else {
+                    j = j + 1
+                }
+            }
+            i = i + 1
+        }
+    }
+    let is_collision = modifier.mode == packs.crystal.ReadMode.Collision
+    for fi in 0..faces.len() {
+        for vi in 0..faces[fi].0.len() {
+            let first = remap[faces[fi].0[vi].to_u64()]
+            let w = if is_collision { remap[first] } else { first }
+            faces[fi].0[vi] = w.to_u32()
+        }
+    }
+    let internal2 = tiled_caps(
+        out_positions.view_of(),
+        faces.view_of(),
+        face_groups.view_of(),
+        groups.view_of(),
+        paired.view_of(),
+    )
+    packs.crystal.discard_marked(mut faces, internal2.view_of())
+    packs.crystal.discard_marked(mut originals, internal2.view_of())
+    packs.crystal.discard_marked(mut face_groups, internal2.view_of())
+    packs.crystal.discard_marked(mut paired, internal2.view_of())
+    let cleanup: Result<(), packs.Error> = try check_cleanup(
+        out_positions.view_of(),
+        faces.view_of(),
+        face_groups.view_of(),
+        groups.view_of(),
+        paired.view_of(),
+    )
+    if cleanup is .Err(e) {
+        if modifier.mode != packs.crystal.ReadMode.Collision {
+            fail e
+        }
+        let compiled = Deformation {
+            mode: packs.crystal.ReadMode.Compile,
+            center: modifier.center,
+            half: modifier.half,
+            transform: modifier.transform,
+            guides: modifier.guides.clone(),
+        }
+        let sel_vec: Vec<(u64, u64)> = []
+        for i in 0..selected.len() {
+            sel_vec.push(selected[i])
+        }
+        apply_compiled(mut geometry, move sel_vec, compiled)?
+        return
+    }
+    if repeats > 0 {
+        let uvs = Vec.with_capacity<Vec<[f32; 2]>>(originals.len())
+        for i in 0..originals.len() {
+            let (oi, of) = originals[i]
+            uvs.push(geometry[oi].face_uvs[of].clone())
+        }
+        replace_faces(
+            mut geometry,
+            selected,
+            ids.view_of(),
+            move out_positions,
+            move faces,
+            move uvs,
+            move face_groups,
+        )
+    } else {
+        for i in 0..ids.len() {
+            let key = ids[i]
+            geometry[key.index].positions[key.vertex.to_u64()] = out_positions[i]
+        }
+        let removed = Set.new<FaceKey>()
+        for i in 0..source_faces.len() {
+            let (part, f) = source_faces[i]
+            let _ = removed.insert(FaceKey { index: selected[part].0, face: f })
+        }
+        for i in 0..originals.len() {
+            let (oi, of) = originals[i]
+            let _ = removed.remove(FaceKey { index: oi, face: of })
+        }
+        for index in 0..geometry.len() {
+            let touched = false
+            for si in 0..selected.len() {
+                if selected[si].0 == index {
+                    touched = true
+                    break
+                }
+            }
+            if !touched {
+                continue
+            }
+            let gone: Vec<u64> = []
+            for f in 0..geometry[index].faces.len() {
+                if removed.contains(FaceKey { index, face: f }) {
+                    gone.push(f)
+                }
+            }
+            geometry[index].remove_faces(gone.view_of())
+            for fi in 0..geometry[index].faces.len() {
+                let changed = false
+                for vi in 0..geometry[index].faces[fi].0.len() {
+                    let v = geometry[index].faces[fi].0[vi]
+                    if source_map.lookup(IdKey { index, vertex: v }) is .Some(sid) {
+                        let first = remap[sid.to_u64()]
+                        let w = if is_collision { remap[first] } else { first }
+                        geometry[index].faces[fi].0[vi] = ids[w].vertex
+                        changed = true
+                    }
+                }
+                if changed {
+                    geometry[index].normals[fi] = face_normal(
+                        geometry[index].positions.view_of(),
+                        geometry[index].faces[fi].0.view_of(),
+                    )
+                }
+            }
+        }
+    }
+}
+
+fn below_insertion_limit(faces: [(Vec<u32>, i32)], face_groups: [u64], group: u64) -> bool {
+    let points = Set.new<u32>()
+    let edges = Set.new<DirEdge>()
+    for fi in 0..faces.len() {
+        if face_groups[fi] != group {
+            continue
+        }
+        let face = faces[fi].0
+        let n = face.len()
+        for i in 0..n {
+            let a = face[i]
+            let b = face[(i + 1) % n]
+            let _ = points.insert(a)
+            let ek = if a < b { DirEdge { a, b } } else { DirEdge { a: b, b: a } }
+            let _ = edges.insert(ek)
+        }
+        if points.len() >= 1000 || edges.len() >= 1000 {
+            return false
+        }
+    }
+    true
+}
+
+fn weld_edge_ends(positions: [[f32; 3]], mut points: Vec<u64>, mut remap: Vec<u64>) {
+    let i: u64 = 0
+    while i < points.len() {
+        let keep = points[i]
+        let pk = positions[keep]
+        let w: u64 = 0
+        for r in 0..points.len() {
+            let v = points[r]
+            let pv = positions[v]
+            let should_keep = r <= i || !(near(pk[0], pv[0]) && near(pk[1], pv[1]) && near(pk[2], pv[2]))
+            if should_keep {
+                if w != r {
+                    points.swap(w, r)
+                }
+                w = w + 1
+            } else {
+                if remap[keep] != v {
+                    remap[v] = keep
+                }
+            }
+        }
+        while points.len() > w {
+            let _ = try points.pop()
+        }
+        i = i + 1
+    }
+}
+
+fn replace_faces(
+    mut geometry: Vec<packs.crystal.Geometry>,
+    selected: [(u64, u64)],
+    ids: [IdKey],
+    move positions: Vec<[f32; 3]>,
+    move faces: Vec<(Vec<u32>, i32)>,
+    move face_uvs: Vec<Vec<[f32; 2]>>,
+    move face_groups: Vec<u64>,
+) {
+    let age = packs.crystal.next_age(geometry.view_of())
+    let involved: Vec<u64> = []
+    for si in 0..selected.len() {
+        let idx = selected[si].0
+        let has = false
+        for ii in 0..involved.len() {
+            if involved[ii] == idx {
+                has = true
+                break
+            }
+        }
+        if !has {
+            involved.push(idx)
+        }
+    }
+    for ii in 0..involved.len() {
+        let i = involved[ii]
+        let removed: Vec<u64> = []
+        for f in 0..geometry[i].face_groups.len() {
+            let grp = geometry[i].face_groups[f]
+            let matched = false
+            for si in 0..selected.len() {
+                if selected[si].0 == i
+                    && packs.crystal_modifiers.in_group(
+                        geometry[i].group_parents.view_of(),
+                        grp,
+                        selected[si].1,
+                    )
+                {
+                    matched = true
+                    break
+                }
+            }
+            if matched {
+                removed.push(f)
+            }
+        }
+        geometry[i].remove_faces(removed.view_of())
+        if geometry[i].faces.is_empty() {
+            geometry[i].positions = []
+            geometry[i].edges = []
+        } else {
+            let remaining = Set.new<DirEdge>()
+            for fi in 0..geometry[i].faces.len() {
+                let face = geometry[i].faces[fi].0
+                let n = face.len()
+                for k in 0..n {
+                    let _ = remaining.insert(DirEdge { a: face[k], b: face[(k + 1) % n] })
+                }
+            }
+            let kept_edges: Vec<[u32; 2]> = []
+            for ei in 0..geometry[i].edges.len() {
+                let e = geometry[i].edges[ei]
+                if remaining.contains(DirEdge { a: e[0], b: e[1] })
+                    || remaining.contains(DirEdge { a: e[1], b: e[0] })
+                {
+                    kept_edges.push(e)
+                }
+            }
+            geometry[i].edges = move kept_edges
+        }
+    }
+    let local = Vec.with_capacity<u32>(positions.len())
+    let ids_len = ids.len()
+    for pi in 0..positions.len() {
+        let index = ids[pi % ids_len].index
+        local.push(geometry[index].positions.len().to_u32())
+        geometry[index].positions.push(positions[pi])
+    }
+    for f in 0..faces.len() {
+        let part = face_groups[f]
+        let (index, group) = selected[part]
+        let face = faces[f].0.clone()
+        let material = faces[f].1
+        let uv = face_uvs[f].clone()
+        for vi in 0..face.len() {
+            face[vi] = local[face[vi].to_u64()]
+        }
+        geometry[index].normals.push(face_normal(geometry[index].positions.view_of(), face.view_of()))
+        geometry[index].faces.push((move face, material))
+        geometry[index].face_groups.push(group)
+        geometry[index].face_uvs.push(move uv)
+        geometry[index].ages.push((age, f.to_u32()))
+    }
+}
+
+pub fn face_normal(positions: [[f32; 3]], face: [u32]) -> [f32; 3] {
+    let normal: [f32; 3] = [0.0, 0.0, 0.0]
+    if face.is_empty() {
+        return normal
+    }
+    let origin = positions[face[0].to_u64()]
+    if face.len() >= 3 {
+        for i in 1..(face.len() - 1) {
+            let a = difference(positions[face[i].to_u64()], origin)
+            let b = difference(positions[face[i + 1].to_u64()], origin)
+            let n = cross(a, b)
+            normal[0] = normal[0] + n[0]
+            normal[1] = normal[1] + n[1]
+            normal[2] = normal[2] + n[2]
+        }
+    }
+    normalize(normal, false)
+}
+
+fn on_edge(p: [f32; 3], a: [f32; 3], b: [f32; 3]) -> bool {
+    let d = difference(b, a)
+    let len = length(d)
+    let inv = 1.0 / len
+    let v = difference(p, a)
+    let projection = ((inv * d[1]) * v[1] + (inv * d[0]) * v[0]) + (inv * d[2]) * v[2]
+    projection >= -EPS && projection <= len + EPS && std.f32.abs(length(v) - projection) <= EPS
+}
+
+fn same_direction(a: [f32; 3], b: [f32; 3]) -> bool {
+    let c = cross(a, b)
+    (a[1] * b[1] + a[0] * b[0]) + a[2] * b[2] > 0.0
+        && (c[1] * c[1] + c[0] * c[0]) + c[2] * c[2] < 0.001
+}
+
+fn face_shares_vertex(a: [u32], b: [u32]) -> bool {
+    for i in 0..a.len() {
+        let va = a[i]
+        for j in 0..b.len() {
+            if va == b[j] {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn cap_seeds(faces: [(Vec<u32>, i32)], part: [u64], normals: [[f32; 3]]) -> Vec<bool> {
+    let visited = Vec.with_capacity<bool>(part.len())
+    let seeds = Vec.with_capacity<bool>(part.len())
+    for _ in 0..part.len() {
+        visited.push(false)
+        seeds.push(false)
+    }
+    let pending: Vec<u64> = []
+    for start in 0..part.len() {
+        if visited[start] {
+            continue
+        }
+        seeds[start] = true
+        visited[start] = true
+        pending.push(start)
+        while !pending.is_empty() {
+            let .Ok(i) = try pending.pop() else { break }
+            for j in 0..part.len() {
+                if !visited[j]
+                    && same_direction(normals[i], normals[j])
+                    && face_shares_vertex(faces[part[i]].0.view_of(), faces[part[j]].0.view_of())
+                {
+                    visited[j] = true
+                    pending.push(j)
+                }
+            }
+        }
+    }
+    seeds
+}
+
+fn opposite_corners(a: [u32], b: [u32], positions: [[f32; 3]]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let n = b.len()
+    for start in 0..n {
+        let all_match = true
+        for corner in 0..n {
+            let v = a[corner]
+            let other = b[(start + n - corner) % n]
+            let pv = positions[v.to_u64()]
+            let po = positions[other.to_u64()]
+            if !(near(pv[0], po[0]) && near(pv[1], po[1]) && near(pv[2], po[2])) {
+                all_match = false
+                break
+            }
+        }
+        if all_match {
+            return true
+        }
+    }
+    false
+}
+
+fn internal_faces(
+    positions: [[f32; 3]],
+    faces: [(Vec<u32>, i32)],
+    face_groups: [u64],
+    groups: [u64],
+    mode: packs.crystal.ReadMode,
+) -> (Vec<bool>, Vec<bool>) {
+    let internal = Vec.with_capacity<bool>(faces.len())
+    let retained = Vec.with_capacity<bool>(faces.len())
+    for _ in 0..faces.len() {
+        internal.push(false)
+        retained.push(false)
+    }
+    for gi in 0..groups.len() {
+        let group = groups[gi]
+        let part: Vec<u64> = []
+        for i in 0..faces.len() {
+            if face_groups[i] == group {
+                part.push(i)
+            }
+        }
+        if part.len() >= 500 {
+            continue
+        }
+        let normals = Vec.with_capacity<[f32; 3]>(part.len())
+        for pi in 0..part.len() {
+            normals.push(face_normal(positions, faces[part[pi]].0.view_of()))
+        }
+        let pairs: Vec<(u64, u64)> = []
+        for index in 0..part.len() {
+            let i = part[index]
+            let a = faces[i].0
+            if internal[i] || a.len() < 3 {
+                continue
+            }
+            for other in 0..index {
+                let j = part[other]
+                let b = faces[j].0
+                if internal[j] || a.len() != b.len() {
+                    continue
+                }
+                let ni = normals[index]
+                let no = normals[other]
+                if !(near(ni[0], -no[0]) && near(ni[1], -no[1]) && near(ni[2], -no[2])) {
+                    continue
+                }
+                if opposite_corners(a.view_of(), b.view_of(), positions) {
+                    pairs.push((index, other))
+                    internal[i] = true
+                    internal[j] = true
+                    break
+                }
+            }
+        }
+        if mode == packs.crystal.ReadMode.Collision && !pairs.is_empty() {
+            let seeds = cap_seeds(faces, part.view_of(), normals.view_of())
+            for pi in 0..pairs.len() {
+                let (a, b) = pairs[pi]
+                if !seeds[a] && !seeds[b] {
+                    internal[part[a]] = false
+                    retained[part[a]] = true
+                    internal[part[b]] = false
+                    retained[part[b]] = true
+                }
+            }
+        }
+    }
+    (internal, retained)
+}
+
+fn tiled_caps(
+    positions: [[f32; 3]],
+    faces: [(Vec<u32>, i32)],
+    face_groups: [u64],
+    groups: [u64],
+    paired: [bool],
+) -> Vec<bool> {
+    let internal = Vec.with_capacity<bool>(faces.len())
+    for _ in 0..faces.len() {
+        internal.push(false)
+    }
+    for gi in 0..groups.len() {
+        let group = groups[gi]
+        let part: Vec<u64> = []
+        for i in 0..faces.len() {
+            if face_groups[i] == group {
+                part.push(i)
+            }
+        }
+        if part.len() >= 500 {
+            continue
+        }
+        let neighbors = Map.new<DirEdge, Vec<u64>>()
+        let normals = Vec.with_capacity<[f32; 3]>(part.len())
+        for index in 0..part.len() {
+            let i = part[index]
+            let face = faces[i].0
+            let n = face.len()
+            for k in 0..n {
+                let edge = DirEdge { a: face[k], b: face[(k + 1) % n] }
+                let list: Vec<u64> = match neighbors.lookup(edge) {
+                    .Some(existing) => existing.clone(),
+                    .None => [],
+                }
+                list.push(index)
+                neighbors.insert(edge, move list)
+            }
+            normals.push(face_normal(positions, face.view_of()))
+        }
+        for pi in 0..part.len() {
+            let i = part[pi]
+            let n = normals[pi]
+            if internal[i] || paired[i] || length(n) <= TINY {
+                continue
+            }
+            let origin = positions[faces[i].0[0].to_u64()]
+            let boundary: Vec<DirEdge> = []
+            let fi_face = faces[i].0
+            let fi_len = fi_face.len()
+            for k in 0..fi_len {
+                boundary.push(DirEdge { a: fi_face[k], b: fi_face[(k + 1) % fi_len] })
+            }
+            let matched: Vec<u64> = [i]
+            while !boundary.is_empty() {
+                let last_edge = boundary[boundary.len() - 1]
+                let .Some(adjacent) = neighbors.lookup(DirEdge { a: last_edge.b, b: last_edge.a }) else {
+                    break
+                }
+                let found_j: Option<u64> = .None
+                for ai in 0..adjacent.len() {
+                    let index = adjacent[ai]
+                    let j = part[index]
+                    if internal[j] || paired[j] {
+                        continue
+                    }
+                    let already = false
+                    for mi in 0..matched.len() {
+                        if matched[mi] == j {
+                            already = true
+                            break
+                        }
+                    }
+                    if already {
+                        continue
+                    }
+                    let nj = normals[index]
+                    if !(near(n[0], -nj[0]) && near(n[1], -nj[1]) && near(n[2], -nj[2])) {
+                        continue
+                    }
+                    let coplanar = true
+                    let fj_face = faces[j].0
+                    for vi in 0..fj_face.len() {
+                        let d = difference(positions[fj_face[vi].to_u64()], origin)
+                        if std.f32.abs(n[1] * d[1] + n[0] * d[0] + n[2] * d[2]) > EPS {
+                            coplanar = false
+                            break
+                        }
+                    }
+                    if coplanar {
+                        found_j = .Some(j)
+                        break
+                    }
+                }
+                let .Some(j) = found_j else {
+                    break
+                }
+                matched.push(j)
+                let fj_face = faces[j].0
+                let fj_len = fj_face.len()
+                for k in 0..fj_len {
+                    let v = fj_face[k]
+                    let w = fj_face[(k + 1) % fj_len]
+                    let rev = DirEdge { a: w, b: v }
+                    let pos_opt: Option<u64> = .None
+                    for bi in 0..boundary.len() {
+                        if boundary[bi] == rev {
+                            pos_opt = .Some(bi)
+                            break
+                        }
+                    }
+                    match pos_opt {
+                        .Some(at) => swap_remove_edge(mut boundary, at),
+                        .None => boundary.push(DirEdge { a: v, b: w }),
+                    }
+                }
+            }
+            if boundary.is_empty() {
+                for mi in 0..matched.len() {
+                    internal[matched[mi]] = true
+                }
+            }
+        }
+    }
+    internal
+}
+
+fn overlaps(positions: [[f32; 3]], a: [u32], b: [u32], normal: [f32; 3]) -> bool fails { packs.Error } {
+    let left = packs.crystal.face_triangles(a.len())?
+    let right = packs.crystal.face_triangles(b.len())?
+    for li in 0..left.len() {
+        let ta: [[f32; 3]; 3] = [
+            positions[a[left[li][0]].to_u64()],
+            positions[a[left[li][1]].to_u64()],
+            positions[a[left[li][2]].to_u64()],
+        ]
+        for ri in 0..right.len() {
+            let tb: [[f32; 3]; 3] = [
+                positions[b[right[ri][0]].to_u64()],
+                positions[b[right[ri][1]].to_u64()],
+                positions[b[right[ri][2]].to_u64()],
+            ]
+            if !separated(ta, tb, normal) && !separated(tb, ta, normal) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn separated(a: [[f32; 3]; 3], b: [[f32; 3]; 3], normal: [f32; 3]) -> bool {
+    for i in 0..3u64 {
+        let origin = a[i]
+        let axis = cross(normal, difference(a[(i + 1) % 3], origin))
+        let d_in = difference(a[(i + 2) % 3], origin)
+        let inside = f32_signum(axis[0] * d_in[0] + axis[1] * d_in[1] + axis[2] * d_in[2])
+        let tolerance = EPS * length(axis)
+        let all_outside = true
+        for j in 0..3u64 {
+            let d = difference(b[j], origin)
+            let proj = axis[0] * d[0] + axis[1] * d[1] + axis[2] * d[2]
+            if !(inside * proj <= tolerance) {
+                all_outside = false
+                break
+            }
+        }
+        if all_outside {
+            return true
+        }
+    }
+    false
+}
+
+fn edge_lt(x: DirEdge, y: DirEdge) -> bool {
+    x.a < y.a || (x.a == y.a && x.b < y.b)
+}
+
+fn sort_edges_asc(mut v: Vec<DirEdge>) {
+    let n = v.len()
+    if n <= 1 {
+        return
+    }
+    let start = n / 2
+    while start > 0 {
+        start = start - 1
+        let root = start
+        while root * 2 + 1 < n {
+            let child = root * 2 + 1
+            let swap_idx = root
+            if edge_lt(v[swap_idx], v[child]) {
+                swap_idx = child
+            }
+            if child + 1 < n && edge_lt(v[swap_idx], v[child + 1]) {
+                swap_idx = child + 1
+            }
+            if swap_idx == root {
+                break
+            }
+            v.swap(root, swap_idx)
+            root = swap_idx
+        }
+    }
+    let end = n
+    while end > 1 {
+        end = end - 1
+        v.swap(0, end)
+        let root: u64 = 0
+        while root * 2 + 1 < end {
+            let child = root * 2 + 1
+            let swap_idx = root
+            if edge_lt(v[swap_idx], v[child]) {
+                swap_idx = child
+            }
+            if child + 1 < end && edge_lt(v[swap_idx], v[child + 1]) {
+                swap_idx = child + 1
+            }
+            if swap_idx == root {
+                break
+            }
+            v.swap(root, swap_idx)
+            root = swap_idx
+        }
+    }
+}
+
+fn check_cleanup(
+    positions: [[f32; 3]],
+    faces: [(Vec<u32>, i32)],
+    face_groups: [u64],
+    groups: [u64],
+    paired: [bool],
+) fails { packs.Error } {
+    for gi in 0..groups.len() {
+        let group = groups[gi]
+        let part: Vec<(u64, bool)> = []
+        for i in 0..faces.len() {
+            if face_groups[i] == group {
+                part.push((i, paired[i]))
+            }
+        }
+        if part.len() < 500 {
+            let normals = Vec.with_capacity<[f32; 3]>(part.len())
+            for pi in 0..part.len() {
+                normals.push(face_normal(positions, faces[part[pi].0].0.view_of()))
+            }
+            for i in 0..part.len() {
+                let (fa_idx, keep_a) = part[i]
+                let a = faces[fa_idx].0
+                let n = normals[i]
+                if n[0] * n[0] + n[1] * n[1] + n[2] * n[2] <= TINY {
+                    continue
+                }
+                let pa = positions[a[0].to_u64()]
+                let plane = (n[1] * pa[1] + n[0] * pa[0]) + n[2] * pa[2]
+                for j in 0..i {
+                    let (fb_idx, keep_b) = part[j]
+                    let b = faces[fb_idx].0
+                    let nj = normals[j]
+                    if !(near(n[0], -nj[0]) && near(n[1], -nj[1]) && near(n[2], -nj[2])) {
+                        continue
+                    }
+                    let pb = positions[b[0].to_u64()]
+                    if !(keep_a && keep_b && opposite_corners(a.view_of(), b.view_of(), positions))
+                        && std.f32.abs(((n[1] * pb[1] + n[0] * pb[0]) + n[2] * pb[2]) - plane) <= EPS
+                        && overlaps(positions, a.view_of(), b.view_of(), n)?
+                    {
+                        fail packs.err("unsupported coplanar crystal deformation faces $i and $j in group $group")
+                    }
+                }
+            }
+        }
+        let point_set = Set.new<u32>()
+        let edge_set = Set.new<DirEdge>()
+        let points_list: Vec<u32> = []
+        let edges_list: Vec<DirEdge> = []
+        let exceeded = false
+        for pi in 0..part.len() {
+            let face = faces[part[pi].0].0
+            let flen = face.len()
+            for k in 0..flen {
+                let a = face[k]
+                let b = face[(k + 1) % flen]
+                if point_set.insert(a) {
+                    points_list.push(a)
+                }
+                let ek = if a < b { DirEdge { a, b } } else { DirEdge { a: b, b: a } }
+                if edge_set.insert(ek) {
+                    edges_list.push(ek)
+                }
+            }
+            if points_list.len() >= 1000 {
+                exceeded = true
+                break
+            }
+        }
+        if exceeded {
+            continue
+        }
+        points_list.sort()
+        sort_edges_asc(mut edges_list)
+        for vi in 0..points_list.len() {
+            let v = points_list[vi]
+            let p = positions[v.to_u64()]
+            for ei in 0..edges_list.len() {
+                let e = edges_list[ei]
+                if v == e.a || v == e.b {
+                    continue
+                }
+                let start = positions[e.a.to_u64()]
+                let end = positions[e.b.to_u64()]
+                if (near(p[0], start[0]) && near(p[1], start[1]) && near(p[2], start[2]))
+                    || (near(p[0], end[0]) && near(p[1], end[1]) && near(p[2], end[2]))
+                {
+                    continue
+                }
+                if on_edge(p, start, end) {
+                    fail packs.err("unsupported crystal deformation vertex $v on edge ${e.a}-${e.b} in group $group")
+                }
+            }
+        }
+    }
+}
+
+// =========================================================================
+// Unit tests (ported from crystal_deformation.rs)
+// =========================================================================
+
+fn test_strip(x: f32) -> packs.crystal.Geometry {
+    let positions: Vec<[f32; 3]> = [[x, 0.0, 0.0], [x, 0.4, 0.0], [0.0, 0.4, 1.0], [0.0, 0.0, 1.0]]
+    let face: Vec<u32> = [0, 1, 2, 3]
+    let n = face_normal(positions.view_of(), face.view_of())
+    packs.crystal.Geometry {
+        positions,
+        faces: [(move face, 7i32)],
+        face_uvs: [[[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]]],
+        face_groups: [0u64],
+        normals: [n],
+        group_parents: [std.u32.MAX],
+        edges: [],
+        ages: [(0u32, 0u32)],
+    }
+}
+
+fn test_straight(x: f32, len: f32) -> Deformation {
+    let transform: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, x, 0.2, 0.0]
+    let guide = transform
+    guide[11] = len
+    Deformation {
+        mode: packs.crystal.ReadMode.Compile,
+        center: [x, 0.2, 0.5],
+        half: [x, 0.2, 0.5],
+        transform,
+        guides: [guide],
+    }
+}
+
+fn test_add_face(mut g: packs.crystal.Geometry, group: u64, move face: Vec<u32>, material: i32) {
+    let n = face_normal(g.positions.view_of(), face.view_of())
+    g.normals.push(n)
+    let uvs: Vec<[f32; 2]> = []
+    for _ in 0..face.len() {
+        uvs.push([0.0, 0.0])
+    }
+    g.face_uvs.push(move uvs)
+    g.ages.push((0u32, g.faces.len().to_u32()))
+    g.faces.push((move face, material))
+    g.face_groups.push(group)
+}
+
+test "compiler_keeps_one_remap_for_vertices_shared_between_groups" {
+    let g = test_strip(0.0)
+    g.positions.push([0.0, 2e-6, 0.0])
+    g.group_parents.push(std.u32.MAX)
+    let adds: [(u32, u64); 3] = [(4, 0), (4, 1), (0, 1)]
+    for i in 0..3u64 {
+        test_add_face(mut g, adds[i].1, [adds[i].0, 1u32, 2, 3], 7)
+    }
+    let gs: Vec<packs.crystal.Geometry> = [move g]
+    apply(mut gs, [(0u64, 0u64), (0u64, 1u64)], test_straight(0.0, 1.0))?
+    let firsts: Vec<u32> = []
+    for i in 0..gs[0].faces.len() {
+        firsts.push(gs[0].faces[i].0[0])
+    }
+    assert firsts == [4u32, 0, 0, 4]
+}
+
+test "repeated_seams_are_welded_before_edge_checks" {
+    let g = test_strip(0.0015)
+    let uvs = g.face_uvs[0].clone()
+    let gs: Vec<packs.crystal.Geometry> = [move g]
+    apply(mut gs, [(0u64, 0u64)], test_straight(0.00075, 2.0))?
+    assert gs[0].faces.len() == 2
+    assert gs[0].faces[0].0[2] == gs[0].faces[1].0[1]
+    assert gs[0].faces[0].0[3] == gs[0].faces[1].0[0]
+    assert gs[0].face_uvs == [uvs.clone(), uvs]
+    assert gs[0].positions[gs[0].faces[0].0[0].to_u64()][2] == 0.0f32
+    assert gs[0].positions[gs[0].faces[1].0[2].to_u64()][2] == 2.0f32
+}
+
+test "tied_planes_follow_compiler_and_collision_vertex_order" {
+    let pairs: [(f32, f32); 2] = [(1.0 - 8e-6, 1.0), (1.0, 1.0 - 8e-6)]
+    for pi in 0..2u64 {
+        let (lower, higher) = pairs[pi]
+        let modes: [(packs.crystal.ReadMode, f32); 2] = [
+            (packs.crystal.ReadMode.Compile, lower),
+            (packs.crystal.ReadMode.Collision, higher),
+        ]
+        for mi in 0..2u64 {
+            let (mode, expected) = modes[mi]
+            let g = test_strip(0.0)
+            g.positions[2][2] = lower
+            g.positions[3][2] = higher
+            let base = test_straight(0.0, 2.0)
+            let modifier = Deformation { mode, ..base }
+            let gs: Vec<packs.crystal.Geometry> = [move g]
+            apply(mut gs, [(0u64, 0u64)], modifier)?
+            let seam: Vec<f32> = []
+            for k in 0..gs[0].positions.len() {
+                let z = gs[0].positions[k][2]
+                if std.f32.abs(z - 1.0) < 0.1 {
+                    seam.push(z)
+                }
+            }
+            assert seam.len() == 4
+            for k in 0..seam.len() {
+                assert std.f32.abs(seam[k] - expected) < 2e-6
+            }
+        }
+    }
+}
+
+test "runtime_deformation_visits_nested_faces_newest_first_per_reference" {
+    let g = test_strip(0.0)
+    g.group_parents = [std.u32.MAX, 0, 1]
+    g.face_groups[0] = 1
+    let face = g.faces[0].0.clone()
+    test_add_face(mut g, 2, move face, 9)
+    let layers: Vec<packs.crystal_modifiers.Layer> = [packs.crystal_modifiers.Layer {
+        id: .Some("road"),
+        groups: [1u32, 2, 3],
+        trigger: false,
+        index: 0,
+    }]
+    let refs: Vec<(u32, Option<str>)> = [(1u32, .Some("road")), (3u32, .Some("road"))]
+    let base = test_straight(0.0, 1.0)
+    let modifier = Deformation { mode: packs.crystal.ReadMode.Collision, ..base }
+    let gs: Vec<packs.crystal.Geometry> = [move g]
+    apply_layers(mut gs, layers.view_of(), refs.view_of(), modifier, false)?
+    let mats: Vec<i32> = []
+    for i in 0..gs[0].faces.len() {
+        mats.push(gs[0].faces[i].1)
+    }
+    assert mats == [9i32, 7, 9]
+}
+
+test "runtime_removes_opposites_of_connected_cap_seeds" {
+    let positions: [[f32; 3]; 4] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]]
+    let faces: Vec<(Vec<u32>, i32)> = [
+        ([0u32, 1, 2], 0i32),
+        ([0u32, 2, 3], 0i32),
+        ([0u32, 2, 1], 0i32),
+        ([0u32, 3, 2], 0i32),
+    ]
+    let (removed, kept) = internal_faces(positions, faces.view_of(), [0u64, 0, 0, 0], [0u64], packs.crystal.ReadMode.Collision)
+    assert removed == [true, false, true, false]
+    assert kept == [false, true, false, true]
+    let (r_comp, _) = internal_faces(positions, faces.view_of(), [0u64, 0, 0, 0], [0u64], packs.crystal.ReadMode.Compile)
+    assert r_comp == [true, true, true, true]
+    faces.swap(2, 3)
+    let (r_swap, _) = internal_faces(positions, faces.view_of(), [0u64, 0, 0, 0], [0u64], packs.crystal.ReadMode.Collision)
+    assert r_swap == [true, true, true, true]
+}
+
+test "unmatched_faces_can_precede_a_coincident_pair" {
+    let positions: [[f32; 3]; 5] = [
+        [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0],
+    ]
+    let faces: Vec<(Vec<u32>, i32)> = [
+        ([0u32, 2, 3], 0i32),
+        ([0u32, 1, 2], 0i32),
+        ([0u32, 4, 3], 0i32),
+        ([0u32, 2, 1], 0i32),
+    ]
+    let (removed, kept) = internal_faces(positions, faces.view_of(), [0u64, 0, 0, 0], [0u64], packs.crystal.ReadMode.Collision)
+    assert removed == [false, false, false, false]
+    assert kept == [false, true, false, true]
+    let pair: Vec<(Vec<u32>, i32)> = [faces[1].clone(), faces[3].clone()]
+    assert tiled_caps(positions, pair.view_of(), [0u64, 0], [0u64], [true, true]) == [false, false]
+    check_cleanup(positions, pair.view_of(), [0u64, 0], [0u64], [true, true])?
+}
+
+test "cap_normals_are_connected_through_shared_vertices" {
+    let faces: Vec<(Vec<u32>, i32)> = [
+        ([0u32, 1, 2], 0i32),
+        ([4u32, 5, 6], 0i32),
+        ([2u32, 3, 4], 0i32),
+        ([7u32, 8, 9], 0i32),
+    ]
+    let normals: [[f32; 3]; 4] = [[0.0, 0.0, 1.0]; 4]
+    assert cap_seeds(faces.view_of(), [0u64, 1, 2, 3], normals) == [true, false, false, true]
+    normals[0] = [-0.02, 0.0, 0.9998]
+    normals[1] = [0.02, 0.0, 0.9998]
+    assert !same_direction(normals[0], normals[1])
+    assert cap_seeds(faces.view_of(), [0u64, 1, 2, 3], normals) == [true, false, false, true]
+    normals[2] = [0.0, 1.0, 0.0]
+    assert cap_seeds(faces.view_of(), [0u64, 1, 2, 3], normals) == [true, true, true, true]
+    assert !same_direction([0.0, 0.0, 1.0], [0.0, 0.0, -1.0])
+    assert same_direction([0.0, 0.0, 1.0], [0.03162f32, 0.0, std.f32.sqrt(1.0 - 0.03162f32 * 0.03162f32)])
+    assert !same_direction([0.0, 0.0, 1.0], [0.03163f32, 0.0, std.f32.sqrt(1.0 - 0.03163f32 * 0.03163f32)])
+}
+
+test "only_complete_opposite_tilings_cancel" {
+    let positions: [[f32; 3]; 5] = [
+        [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.5, 0.5, 0.0],
+    ]
+    let faces: Vec<(Vec<u32>, i32)> = [
+        ([0u32, 1, 2, 3], 3i32),
+        ([1u32, 0, 4], 1i32),
+        ([2u32, 1, 4], 1i32),
+        ([3u32, 2, 4], 1i32),
+        ([0u32, 3, 4], 1i32),
+    ]
+    assert tiled_caps(positions, faces.view_of(), [0u64, 0, 0, 0, 0], [0u64], [false, false, false, false, false])
+        == [true, true, true, true, true]
+    assert tiled_caps(positions, faces.view_of()[0..4], [0u64, 0, 0, 0], [0u64], [false, false, false, false])
+        == [false, false, false, false]
+    assert tiled_caps(positions, faces.view_of(), [0u64, 0, 1, 0, 0], [0u64, 1], [false, false, false, false, false])
+        == [false, false, false, false, false]
+    reverse_slice_range(mut faces[0].0, 0, faces[0].0.len())
+    assert tiled_caps(positions, faces.view_of(), [0u64, 0, 0, 0, 0], [0u64], [false, false, false, false, false])
+        == [false, false, false, false, false]
+    reverse_slice_range(mut faces[0].0, 0, faces[0].0.len())
+    positions[4][2] = 0.1
+    assert tiled_caps(positions, faces.view_of(), [0u64, 0, 0, 0, 0], [0u64], [false, false, false, false, false])
+        == [false, false, false, false, false]
+}
+
+test "layers_share_the_guide_and_keep_local_indices" {
+    let gs: Vec<packs.crystal.Geometry> = [test_strip(0.0), test_strip(0.0)]
+    for i in 0..2u64 {
+        for pi in 0..gs[i].positions.len() {
+            gs[i].positions[pi][2] = (gs[i].positions[pi][2] + i.to_f32()) * 0.5
+        }
+        gs[i].faces[0].1 = i.to_i32()
+        gs[i].ages[0] = (i.to_u32(), 0u32)
+    }
+    let layers: Vec<packs.crystal_modifiers.Layer> = [
+        packs.crystal_modifiers.Layer { id: .Some("a"), groups: [5u32], trigger: false, index: 0 },
+        packs.crystal_modifiers.Layer { id: .Some("b"), groups: [5u32], trigger: false, index: 1 },
+    ]
+    let refs: Vec<(u32, Option<str>)> = [(5u32, .Some("b")), (5u32, .Some("a"))]
+    apply_layers(mut gs, layers.view_of(), refs.view_of(), test_straight(0.0, 2.0), false)?
+    for i in 0..2u64 {
+        assert gs[i].faces.len() == 2
+        assert gs[i].positions.len() == 8
+        assert gs[i].faces[1].1 == i.to_i32()
+        assert gs[i].face_groups == [0u64, 0]
+    }
+    assert gs[0].positions[0][2] == 0.0f32
+    assert gs[0].positions[2] == gs[1].positions[1]
+    assert gs[0].positions[4] == gs[1].positions[3]
+    assert gs[1].positions[6][2] == 2.0f32
+    assert gs[0].ages == [(2u32, 1u32), (2u32, 3u32)]
+    assert gs[1].ages == [(2u32, 0u32), (2u32, 2u32)]
+}
+
+test "replacing_a_whole_layer_orders_its_faces_after_later_layers" {
+    let gs: Vec<packs.crystal.Geometry> = [test_strip(0.0), test_strip(0.0)]
+    gs[1].ages[0] = (1u32, 0u32)
+    apply(mut gs, [(0u64, 0u64)], test_straight(0.0, 2.0))?
+    assert gs[0].ages == [(2u32, 0u32), (2u32, 1u32)]
+    assert gs[1].ages == [(1u32, 0u32)]
+}
+
+test "edge_ends_are_welded_in_list_order_before_the_final_weld" {
+    let g = test_strip(0.0)
+    g.positions = [
+        [0.0, 0.0, 0.0],
+        [-1.0, 0.0, 1.0],
+        [-1.0, 1.0, 1.0],
+        [0.0, 2e-6, 0.0],
+        [2.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [3.0, 0.0, 1.0],
+        [3.0, 1.0, 1.0],
+        [2.0, 2e-6, 0.0],
+    ]
+    g.faces = [([0u32, 1, 2], 0i32), ([3u32, 4, 5], 0i32), ([6u32, 7, 8], 0i32)]
+    g.face_uvs = [[[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]], [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]], [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]]]
+    g.face_groups = [0u64, 0, 0]
+    g.normals = [
+        face_normal(g.positions.view_of(), g.faces[0].0.view_of()),
+        face_normal(g.positions.view_of(), g.faces[1].0.view_of()),
+        face_normal(g.positions.view_of(), g.faces[2].0.view_of()),
+    ]
+    g.ages = [(0u32, 0u32), (0u32, 1u32), (0u32, 2u32)]
+    let base = test_straight(1.0, 1.0)
+    let modifier = Deformation {
+        mode: packs.crystal.ReadMode.Collision,
+        center: [1.0, 0.5, 0.5],
+        half: [2.0, 0.5, 0.5],
+        ..base
+    }
+    let gs: Vec<packs.crystal.Geometry> = [move g]
+    apply(mut gs, [(0u64, 0u64)], modifier)?
+    assert gs[0].faces.len() == 3
+    assert gs[0].faces[0].0 == [2u32, 1, 4]
+    assert gs[0].faces[1].0 == [8u32, 4, 3]
+    assert gs[0].faces[2].0 == [8u32, 7, 6]
+}
+
+test "nested_groups_keep_the_first_edge_end_weld" {
+    let g = test_strip(0.0)
+    g.positions.push([0.0, 2e-6, 0.0])
+    g.group_parents = [std.u32.MAX, 0]
+    test_add_face(mut g, 1, [4u32, 1, 2, 3], 7)
+    test_add_face(mut g, 1, [0u32, 1, 2, 3], 7)
+    let base = test_straight(0.0, 1.0)
+    let modifier = Deformation { mode: packs.crystal.ReadMode.Collision, ..base }
+    let gs: Vec<packs.crystal.Geometry> = [move g]
+    apply(mut gs, [(0u64, 0u64), (0u64, 1u64)], modifier)?
+    let firsts: Vec<u32> = []
+    for i in 0..gs[0].faces.len() {
+        firsts.push(gs[0].faces[i].0[0])
+    }
+    assert firsts == [4u32, 4, 4, 4, 4]
+}
+
+test "nested_selection_preserves_unselected_faces_sharing_an_edge" {
+    let g = test_strip(0.0)
+    g.group_parents = [std.u32.MAX, 0, 1, std.u32.MAX]
+    g.face_groups = [2u64, 3]
+    g.positions.push([1.0, 0.0, 1.0])
+    g.faces.push(([2u32, 3, 4], 5i32))
+    g.face_uvs.push([[0.5, 0.5], [0.5, 0.5], [0.5, 0.5]])
+    g.normals.push(face_normal(g.positions.view_of(), g.faces[1].0.view_of()))
+    g.ages.push((0u32, 1u32))
+    g.edges = [[0u32, 1], [2, 3], [3, 4]]
+    let original = g.clone()
+    let layers: Vec<packs.crystal_modifiers.Layer> = [packs.crystal_modifiers.Layer {
+        id: .Some("road"),
+        groups: [5u32, 6, 7, 8],
+        trigger: false,
+        index: 0,
+    }]
+    let refs: Vec<(u32, Option<str>)> = [(5u32, .Some("road")), (6u32, .Some("road"))]
+    let gs: Vec<packs.crystal.Geometry> = [move g]
+    apply_layers(mut gs, layers.view_of(), refs.view_of(), test_straight(0.0, 2.0), false)?
+    assert gs[0].group_parents == original.group_parents
+    assert gs[0].face_groups == [3u64, 2, 2]
+    assert gs[0].faces[0] == original.faces[1]
+    assert gs[0].face_uvs[0] == original.face_uvs[1]
+    assert gs[0].ages == [(0u32, 1u32), (1u32, 0u32), (1u32, 1u32)]
+    assert gs[0].normals[0] == original.normals[1]
+    assert gs[0].positions[2] == original.positions[2]
+    assert gs[0].positions[3] == original.positions[3]
+    assert gs[0].positions[4] == original.positions[4]
+    assert gs[0].edges == [[2u32, 3], [3, 4]]
+    assert gs[0].positions[gs[0].faces[2].0[2].to_u64()][2] == 2.0f32
+}
+
+test "short_guides_move_faces_without_creating_them_again" {
+    let g = test_strip(0.0)
+    g.positions.push([0.0, 0.3995, 1.0])
+    g.positions.push([1.0, 0.4, 2.0])
+    g.positions.push([1.0, 0.0, 2.0])
+    test_add_face(mut g, 0, [1u32, 4, 3], 8)
+    test_add_face(mut g, 1, [3u32, 4, 5, 6], 8)
+    g.group_parents.push(std.u32.MAX)
+    let ages = g.ages.clone()
+    let gs: Vec<packs.crystal.Geometry> = [move g]
+    apply(mut gs, [(0u64, 0u64)], test_straight(0.0, 0.49))?
+    assert gs[0].ages == ages
+    assert gs[0].face_groups == [0u64, 0, 1]
+    assert gs[0].faces[0].1 == 7
+    let z0: Vec<f32> = []
+    for i in 0..gs[0].faces[0].0.len() {
+        z0.push(gs[0].positions[gs[0].faces[0].0[i].to_u64()][2])
+    }
+    let z2: Vec<f32> = []
+    for i in 0..gs[0].faces[2].0.len() {
+        z2.push(gs[0].positions[gs[0].faces[2].0[i].to_u64()][2])
+    }
+    assert z0 == [0.0f32, 0.0, 0.49, 0.49]
+    assert z2 == [0.49f32, 0.49, 2.0, 2.0]
+    assert gs[0].faces[0].0[2] == gs[0].faces[2].0[1]
+    assert gs[0].normals[2] == face_normal(gs[0].positions.view_of(), gs[0].faces[2].0.view_of())
+}
+
+test "short_guides_use_the_first_corner_on_tied_planes" {
+    let f1: Vec<u32> = [2, 4, 5, 3]
+    let f2: Vec<u32> = [3, 2, 4, 5]
+    let faces_to_try: Vec<(Vec<u32>, f32)> = [(move f1, 0.49 - 4e-6), (move f2, 0.49)]
+    for ti in 0..2u64 {
+        let g = test_strip(0.0)
+        g.positions[2][2] = g.positions[2][2] - 8e-6
+        g.positions.push([0.0, 0.4, 2.0])
+        g.positions.push([0.0, 0.0, 2.0])
+        test_add_face(mut g, 0, faces_to_try[ti].0.clone(), 7)
+        let expected = faces_to_try[ti].1
+        let base = test_straight(0.0, 0.98)
+        let modifier = Deformation {
+            mode: packs.crystal.ReadMode.Collision,
+            center: [0.0, 0.2, 1.0],
+            half: [0.0, 0.2, 1.0],
+            ..base
+        }
+        let gs: Vec<packs.crystal.Geometry> = [move g]
+        apply(mut gs, [(0u64, 0u64)], modifier)?
+        let middle: Vec<f32> = []
+        for k in 0..gs[0].positions.len() {
+            let z = gs[0].positions[k][2]
+            if std.f32.abs(z - 0.49) < 0.1 {
+                middle.push(z)
+            }
+        }
+        assert middle.len() == 2
+        for k in 0..middle.len() {
+            assert std.f32.abs(middle[k] - expected) < 1e-6
+        }
+    }
+}
+
+test "unequal_guide_segments_sample_both_curves_by_distance" {
+    let start = Frame {
+        rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+        position: [0.0, 0.0, 0.0],
+        parameter: 0.0,
+    }
+    let guides: [Frame; 2] = [
+        Frame { position: [3.0, 0.0, 4.0], ..start },
+        Frame { position: [-6.0, 0.0, 16.0], ..start },
+    ]
+    let frames: Vec<Frame> = [
+        Frame { parameter: 0.0, ..start },
+        Frame { parameter: 0.125, ..start },
+        Frame { parameter: 0.25, ..start },
+        Frame { parameter: 0.625, ..start },
+        Frame { parameter: 1.0, ..start },
+    ]
+    transform_frames(mut frames, guides, 20.0)?
+    assert frames[1].position == [1.5f32, 0.0, 2.0]
+    assert frames[2].position == guides[0].position
+    assert frames[3].position == [-1.5f32, 0.0, 10.0]
+    assert frames[4].position == guides[1].position
+}
+
+test "two_guides_bend_the_shared_seam_and_keep_both_faces" {
+    let g = test_strip(0.0)
+    let modifier = test_straight(0.0, 2.0)
+    let middle = modifier.transform
+    middle[9] = 0.5
+    middle[11] = 1.0
+    let first_guide = modifier.guides[0]
+    modifier.guides = [middle, first_guide]
+    let gs: Vec<packs.crystal.Geometry> = [move g]
+    apply(mut gs, [(0u64, 0u64)], modifier)?
+    assert gs[0].faces.len() == 2
+    let first = gs[0].faces[0].0
+    let second = gs[0].faces[1].0
+    assert first[2] == second[1]
+    assert first[3] == second[0]
+    assert gs[0].positions[first[0].to_u64()] == [0.0f32, 0.0, 0.0]
+    assert gs[0].positions[first[3].to_u64()] == [0.5f32, 0.0, 1.0]
+    assert gs[0].positions[second[3].to_u64()] == [0.0f32, 0.0, 2.0]
+}
+
+test "invalid_guides_fail_before_replacing_faces" {
+    let g = test_strip(0.0)
+    let original = g.clone()
+    let gs: Vec<packs.crystal.Geometry> = [move g]
+    let r1: Result<(), packs.Error> = try apply(mut gs, [(0u64, 0u64)], test_straight(0.0, 0.0))
+    let .Err(e1) = r1 else { assert false; return }
+    assert e1.msg.contains("guide length")
+    let modifier = test_straight(0.0, 1.0)
+    modifier.guides.push(modifier.guides[0])
+    let r2: Result<(), packs.Error> = try apply(mut gs, [(0u64, 0u64)], modifier.clone())
+    let .Err(e2) = r2 else { assert false; return }
+    assert e2.msg.contains("guide segment")
+    modifier.guides.push(modifier.guides[0])
+    let r3: Result<(), packs.Error> = try apply(mut gs, [(0u64, 0u64)], modifier)
+    let .Err(e3) = r3 else { assert false; return }
+    assert e3.msg.contains("found 3")
+    assert gs[0].positions == original.positions
+    assert gs[0].faces == original.faces
+    assert gs[0].ages == original.ages
+}
+
+test "coplanar_faces_need_positive_overlap" {
+    let positions: [[f32; 3]; 7] = [
+        [0.0, 0.0, 0.0],
+        [2.0, 0.0, 0.0],
+        [0.0, 2.0, 0.0],
+        [2.0, 2.0, 0.0],
+        [2.0, 0.5, 0.0],
+        [0.5, 2.0, 0.0],
+        [0.5, 0.5, 0.0],
+    ]
+    let f1: Vec<(Vec<u32>, i32)> = [([0u32, 1, 2], 0i32), ([1u32, 2, 3], 0i32)]
+    check_cleanup(positions, f1.view_of(), [0u64, 0], [0u64], [false, false])?
+    let f2: Vec<(Vec<u32>, i32)> = [([0u32, 1, 2], 0i32), ([4u32, 5, 3], 0i32)]
+    check_cleanup(positions, f2.view_of(), [0u64, 0], [0u64], [false, false])?
+    let f3: Vec<(Vec<u32>, i32)> = [([0u32, 1, 2], 0i32), ([1u32, 6, 3], 0i32)]
+    let r3: Result<(), packs.Error> = try check_cleanup(positions, f3.view_of(), [0u64, 0], [0u64], [false, false])
+    assert r3.is_err()
+    let r4: Result<(), packs.Error> = try check_cleanup(positions, f3.view_of(), [0u64, 0], [0u64], [true, true])
+    assert r4.is_err()
+}
+
+test "unsupported_intersections_report_the_group_and_elements" {
+    let positions: [[f32; 3]; 5] = [
+        [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.5, 0.0, 0.0], [0.0, 0.0, 1.0],
+    ]
+    let faces: Vec<(Vec<u32>, i32)> = [([0u32, 1, 2], 0i32), ([3u32, 2, 4], 0i32)]
+    let r1: Result<(), packs.Error> = try check_cleanup(positions, faces.view_of(), [1u64, 1], [1u64], [false, false])
+    let .Err(e1) = r1 else { assert false; return }
+    assert e1.msg.contains("vertex 3 on edge 0-1 in group 1")
+    faces[1].0 = [2u32, 3, 0]
+    let r2: Result<(), packs.Error> = try check_cleanup(positions, faces.view_of(), [1u64, 1], [1u64], [false, false])
+    let .Err(e2) = r2 else { assert false; return }
+    assert e2.msg.contains("faces 1 and 0 in group 1")
+}

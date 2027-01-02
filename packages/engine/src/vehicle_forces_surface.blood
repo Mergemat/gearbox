@@ -1,0 +1,245 @@
+namespace engine.vehicle.forces
+
+const THRUST_FLOOR: f32 = 1.5
+const THRUST_EASE_START: f32 = 90.0
+const THRUST_EASE_END: f32 = 120.0
+const THRUST_EASE_SPAN: f32 = 30.0
+
+@derive(Copy, Eq, Show)
+pub struct SurfaceResponse {
+    pub speed_limit: f32 = 0.0,
+    pub thrust: f32 = 0.0,
+    pub brake: f32 = 0.0,
+    pub grip: f32 = 0.0,
+    pub rolling: f32 = 0.0,
+    pub sliding: f32 = 0.0,
+    pub contact: f32 = 0.0,
+    pub lateral_thrust: f32 = 0.0,
+    pub lateral_drag: f32 = 0.0,
+    pub yaw_drag: f32 = 0.0,
+    pub gripping: u32 = 0,
+    pub immersion_brake_drain: f32 = 0.0,
+    pub steering_rate: f32 = 0.0,
+    pub visual_steering_rate: f32 = 0.0,
+    pub pivot_enabled: u32 = 0,
+}
+
+@derive(Copy, Eq, Show)
+pub struct SurfaceFactors {
+    pub steering: f32 = 0.0,
+    pub thrust: f32 = 0.0,
+    pub grip: f32 = 0.0,
+    pub alignment: f32 = 0.0,
+}
+
+pub fn surface_factors(
+    vehicle: engine.vehicle.Vehicle,
+    step: ForceStep,
+    geometry: engine.vehicle.ForceGeometry,
+) -> SurfaceFactors {
+    let speed = step.local_velocity.z * KMH
+    let forward = vehicle.quat.rotate(engine.math.Vec3.new(0.0, 0.0, 1.0))
+    let vx = vehicle.vel.x
+    let vy = vehicle.vel.y
+    let vz = vehicle.vel.z
+    let squared = vy * vy + vx * vx + vz * vz
+    if squared > TINY && std.f32.MAX > squared {
+        let inverse = 1.0 / std.f32.sqrt(squared)
+        vx = vx * inverse
+        vy = vy * inverse
+        vz = vz * inverse
+    }
+    let alignment = 1.0 - (vx * forward.x + vy * forward.y + vz * forward.z)
+    let result = SurfaceFactors {}
+    let count: u32 = 0
+    for i in 0..4u64 {
+        let wheel = vehicle.wheels[i]
+        if wheel.contact == 0 {
+            continue
+        }
+        let material = geometry.material(wheel.material)
+        result.steering = result.steering + material.steering_by_speed.eval(speed)
+        result.thrust = result.thrust + material.thrust_by_speed.eval(speed)
+        result.grip = result.grip + material.grip_by_immersion.eval(vehicle.immersion)
+        result.alignment = result.alignment + material.thrust_by_alignment.eval(alignment)
+        count = count + 1
+    }
+    if count == 0 {
+        return SurfaceFactors { steering: 1.0, thrust: 1.0, grip: 1.0, alignment: 0.0 }
+    }
+    let cf = count.to_f32()
+    result.steering = result.steering / cf
+    result.thrust = result.thrust / cf
+    result.grip = result.grip / cf
+    result.alignment = result.alignment / cf
+    result
+}
+
+pub fn scale_surface(mut response: SurfaceResponse, scale: f32) {
+    response.speed_limit = response.speed_limit * scale
+    response.brake = response.brake * scale
+    response.grip = response.grip * scale
+    response.rolling = response.rolling * scale
+    response.thrust = response.thrust * scale
+    response.sliding = response.sliding * scale
+    response.contact = response.contact * scale
+    response.gripping = engine.numeric.lroundf(response.gripping.to_f32() * scale).to_u32()
+    response.visual_steering_rate = response.visual_steering_rate * scale
+    response.immersion_brake_drain = response.immersion_brake_drain * scale
+    response.steering_rate = response.steering_rate * scale
+    response.yaw_drag = response.yaw_drag * scale
+    if response.lateral_thrust > 0.0 {
+        response.lateral_thrust = response.lateral_thrust * scale
+    }
+    if response.lateral_drag > 0.0 {
+        response.lateral_drag = response.lateral_drag * scale
+    }
+}
+
+fn sum_optional(mut sum: f32, value: f32) {
+    if !(0.0 >= value) {
+        sum = if 0.0 > sum { value } else { sum + value }
+    }
+}
+
+fn world_contact_normal(normal: engine.math.Vec3, rotation: [f32; 9]) -> engine.math.Vec3 {
+    let nx = normal.x
+    let ny = normal.y
+    let nz = normal.z
+    let squared = (nx * nx + ny * ny) + nz * nz
+    if squared > TINY && std.f32.MAX > squared {
+        let inverse = 1.0 / std.f32.sqrt(squared)
+        nx = nx * inverse
+        ny = ny * inverse
+        nz = nz * inverse
+    } else {
+        nx = 0.0
+        ny = 1.0
+        nz = 0.0
+    }
+    engine.math.Vec3.new(
+        (ny * rotation[1] + nx * rotation[0]) + nz * rotation[2],
+        (nx * rotation[3] + ny * rotation[4]) + nz * rotation[5],
+        (nx * rotation[6] + ny * rotation[7]) + nz * rotation[8],
+    )
+}
+
+@overflow(wrap)
+pub fn material_class(material: u8) -> u32 {
+    let shifted = material - 0x37u8
+    if !(shifted > 9 || ((0x227u32 >> (shifted & 0x1fu8).to_u32()) & 1u32) == 0) {
+        return 1
+    }
+    if material == 0x3e {
+        return 2
+    }
+    if material > 0x3f || ((0x8001939000000000u64 >> (material.to_u64() & 0x3fu64)) & 1u64) == 0 {
+        return 0
+    }
+    1
+}
+
+fn ease_surface_thrust(mut response: SurfaceResponse, velocity: engine.math.Vec3) {
+    if response.thrust > THRUST_FLOOR {
+        let speed = std.f32.sqrt((velocity.x * velocity.x + velocity.y * velocity.y) + velocity.z * velocity.z) * KMH
+        let fraction: f32 = if THRUST_EASE_START > speed {
+            0.0
+        } else if speed > THRUST_EASE_END {
+            1.0
+        } else {
+            (speed - THRUST_EASE_START) / THRUST_EASE_SPAN
+        }
+        response.thrust = (response.thrust - THRUST_FLOOR) * fraction + THRUST_FLOOR
+    }
+}
+
+pub fn average_surfaces(
+    vehicle: engine.vehicle.Vehicle,
+    dyna: engine.dyna.Dyna,
+    step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+) -> (SurfaceResponse, SurfaceFactors, engine.math.Vec3, u32, bool) {
+    let response = SurfaceResponse {
+        lateral_thrust: -1.0,
+        lateral_drag: -1.0,
+        pivot_enabled: 1,
+        ..SurfaceResponse {}
+    }
+    let normal = engine.math.VEC3_ZERO
+    let cls: u32 = 0
+    let count: u32 = 0
+    let gripping: u32 = 0
+    for i in 0..4u64 {
+        let wheel = vehicle.wheels[i]
+        if wheel.contact == 0 {
+            continue
+        }
+        let material = geometry.material(wheel.material)
+        if material.gripping != 0 {
+            gripping = gripping + 1
+        }
+        response.speed_limit = response.speed_limit + material.speed_limit_scale
+        response.thrust = response.thrust + material.thrust_scale
+        response.brake = response.brake + material.brake_scale
+        response.grip = response.grip + material.grip_scale
+        response.rolling = response.rolling + material.rolling_response
+        response.sliding = response.sliding + material.sliding_response
+        response.contact = response.contact + material.contact_response
+        response.gripping = engine.numeric.wrap_add_u32(response.gripping, material.gripping)
+        response.visual_steering_rate = response.visual_steering_rate + material.steering_visual_rate
+        response.immersion_brake_drain = response.immersion_brake_drain + material.immersion_brake_drain
+        response.steering_rate = response.steering_rate + material.steering_rate
+        sum_optional(mut response.lateral_thrust, material.lateral_thrust)
+        sum_optional(mut response.lateral_drag, material.lateral_drag)
+        count = count + 1
+        response.yaw_drag = response.yaw_drag + material.yaw_drag
+        response.pivot_enabled = response.pivot_enabled & material.pivot_enabled
+        normal.x = normal.x + wheel.contact_normal_x
+        normal.y = normal.y + wheel.contact_normal_y
+        normal.z = normal.z + wheel.contact_normal_z
+        if tuning.adhesion_enabled != 0 {
+            cls = material_class(wheel.material)
+        }
+    }
+    if count != 0 {
+        scale_surface(mut response, 1.0 / count.to_f32())
+        if gripping < 3 {
+            response.gripping = 0
+        }
+        normal = world_contact_normal(normal, body_state(dyna, step).rot.to_array())
+    }
+    ease_surface_thrust(mut response, vehicle.vel)
+    (response, surface_factors(vehicle, step, geometry), normal, cls, count != 0)
+}
+
+pub fn drain_meter(
+    mut vehicle: engine.vehicle.Vehicle,
+    step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+    response: SurfaceResponse,
+) {
+    if !vehicle_any_wheel_contact(vehicle) || vehicle.in_water != 0 {
+        return
+    }
+    let rate: f32 = if response.gripping == 0 {
+        0.0
+    } else {
+        1.0 / (response.gripping.to_f32() / (step.dt * MS_PER_SECOND))
+    }
+    let forward = step.local_velocity.z
+    let input: Option<f32> = if vehicle.controls.brake > PEDAL_THRESHOLD && forward > EPS {
+        .Some(vehicle.controls.brake)
+    } else if vehicle.controls.gas > PEDAL_THRESHOLD && -EPS > forward {
+        .Some(if forward > EPS { vehicle.controls.brake } else { vehicle.controls.gas })
+    } else {
+        .None
+    }
+    if input is .Some(pedal) {
+        rate = rate + response.immersion_brake_drain * step.dt * pedal
+    }
+    let v = step.local_velocity
+    let speed = std.f32.sqrt(v.x * v.x + v.y * v.y + v.z * v.z) * KMH
+    let scale = tuning.immersion_drain_by_speed.eval(speed)
+    vehicle.immersion = clamp01(vehicle.immersion - scale * rate)
+}

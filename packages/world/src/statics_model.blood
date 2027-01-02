@@ -1,0 +1,115 @@
+namespace world.statics.model
+
+@derive(Eq, Hash)
+pub struct BlockKey {
+    pub name: str = "",
+    pub variant: u8 = 0,
+    pub sub_variant: u8 = 0,
+    pub flags: u32 = 0,
+    pub has_waypoint: bool = false,
+}
+
+@derive(Eq, Hash)
+pub struct CatalogKey {
+    pub name: str = "",
+    pub ground: bool = false,
+    pub index: u8 = 0,
+}
+
+pub fn BlockKey.ground(k: BlockKey) -> bool {
+    (k.flags & 0x1000) != 0
+}
+
+pub fn BlockKey.index(k: BlockKey) -> u8 {
+    gbx.map.block_variant(k.flags)
+}
+
+pub fn BlockKey.catalog_key(k: BlockKey) -> CatalogKey {
+    CatalogKey {
+        name: std.text.ascii_lower_str(k.name),
+        ground: k.ground(),
+        index: k.index(),
+    }
+}
+
+pub fn BlockKey.resolve(
+    k: BlockKey,
+    block: packs.catalog.Block,
+) -> (packs.catalog.Variant, Option<str>) fails { world.Error } {
+    let want_ground = k.ground()
+    let want_index = k.index().to_u64()
+    for v in block.variants {
+        if v.ground == want_ground && v.index == want_index {
+            let prefab: Option<str> = .None
+            let gi = k.variant.to_u64()
+            if gi < v.mobils.len() {
+                let grp = v.mobils[gi]
+                let si = k.sub_variant.to_u64()
+                if si < grp.len() {
+                    prefab = grp[si].prefab.clone()
+                } else if !grp.is_empty() {
+                    prefab = grp[0].prefab.clone()
+                }
+            }
+            return (v.clone(), prefab)
+        }
+    }
+    fail world.Error.new("missing variant ${k.index()} (ground: ${want_ground})")
+}
+
+pub fn BlockKey.of(block: gbx.map.Block) -> BlockKey {
+    BlockKey {
+        name: block.name.clone(),
+        variant: block.variant,
+        sub_variant: block.sub_variant,
+        flags: block.flags & 0x3fe0_1000,
+        has_waypoint: block.waypoint.is_some(),
+    }
+}
+
+@derive(Copy, Eq)
+pub enum PartLocation {
+    Local(packs.placement.Iso),
+    Block,
+    World(packs.placement.Iso),
+}
+
+@derive(Copy)
+pub struct Part {
+    pub shape: u32 = 0,
+    pub location: PartLocation = PartLocation.Block,
+    pub kind: world.statics.items.Kind = world.statics.items.Kind.Solid,
+}
+
+pub struct BlockModel {
+    pub geometry: Geometry = Geometry {},
+    pub parts: Vec<Part> = [],
+}
+
+pub fn block_location_with(block: gbx.map.Block, geometry: Geometry) -> ([f32; 9], [f32; 3]) {
+    if block.free is .Some(ft) {
+        return packs.placement.free_location_variant(ft.position, ft.rotation, geometry.offset)
+    }
+    packs.placement.grid_location_in(
+        geometry.cell,
+        .None,
+        block.coord,
+        block.dir.to_u32(),
+        geometry.size,
+        geometry.offset,
+    )
+}
+
+pub fn block_iso_with(block: gbx.map.Block, geometry: Geometry) -> packs.placement.Iso {
+    if block.free is .Some(ft) {
+        return packs.placement.free_iso_variant(ft.position, ft.rotation, geometry.offset)
+    }
+    packs.placement.grid_iso_in(
+        geometry.cell,
+        .None,
+        block.coord,
+        block.dir.to_u32(),
+        geometry.size,
+        geometry.offset,
+    )
+}

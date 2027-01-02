@@ -1,0 +1,37 @@
+namespace engine.vehicle.forces
+
+@derive(Copy, Eq, Show)
+pub struct ForceRayHit {
+    pub fraction: f32 = 0.0,
+    pub normal: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub surface: u8 = 0,
+}
+
+pub fn force_raycast(
+    world: engine.world.World,
+    state: engine.world.State,
+    manager: u64,
+    vehicle_item: Option<engine.ids.DynamicItemId>,
+    origin: engine.math.Vec3,
+    direction: engine.math.Vec3,
+) -> Option<ForceRayHit> {
+    let ignored0: Option<engine.ids.ItemId> = match vehicle_item {
+        .Some(id) => .Some(engine.ids.ItemId.Dynamic(id)),
+        .None => .None,
+    }
+    let filter = engine.collision.QueryFilter {
+        layers: 0x128002,
+        excluded_flags: engine.collision.ITEM_FLAGS_NONE,
+        ignored: [ignored0, .None],
+        ..engine.collision.QueryFilter.default()
+    }
+    let ray = engine.collision.Ray { origin, direction }
+    match state.collision_world[manager].raycast(world, state, ray, filter) {
+        .Some(hit) => .Some(ForceRayHit {
+            fraction: hit.fraction,
+            normal: hit.normal,
+            surface: hit.material.to_u8(),
+        }),
+        .None => .None,
+    }
+}

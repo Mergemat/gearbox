@@ -1,0 +1,418 @@
+namespace search.goal
+
+pub const CAR_HALF: [f32; 3] = [1.0, 0.6, 2.15]
+const GAIN_MS2: f64 = 5.0
+const TURN_DEG_S: f64 = 90.0
+const RAD_TO_DEG_64: f64 = 180.0 / std.f64.PI
+
+@derive(Copy, Eq, Show)
+pub struct TriggerBox {
+    pub center: [f32; 3] = [0.0, 0.0, 0.0],
+    pub half: [f32; 3] = [0.0, 0.0, 0.0],
+    pub rotation: [f32; 4] = [0.0, 0.0, 0.0, 1.0],
+}
+
+pub fn TriggerBox.validate(b: TriggerBox) fails { search.Error } {
+    for k in 0..3u64 {
+        if !std.f32.is_finite(b.center[k]) || !std.f32.is_finite(b.half[k]) || !(b.half[k] > 0.0) {
+            fail search.Error.new("invalid box goal")
+        }
+    }
+    let n: f32 = 0.0
+    for k in 0..4u64 {
+        if !std.f32.is_finite(b.rotation[k]) {
+            fail search.Error.new("invalid box goal")
+        }
+        n = n + b.rotation[k] * b.rotation[k]
+    }
+    if std.f32.abs(n - 1.0) >= 1.0e-3 {
+        fail search.Error.new("box goal rotation must be a unit quaternion")
+    }
+}
+
+fn cross64(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn dot64(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn TriggerBox.local_dir(b: TriggerBox, v: [f64; 3]) -> [f64; 3] {
+    let x = b.rotation[0].to_f64()
+    let y = b.rotation[1].to_f64()
+    let z = b.rotation[2].to_f64()
+    let w = b.rotation[3].to_f64()
+    let u: [f64; 3] = [-x, -y, -z]
+    let c = cross64(u, v)
+    let t: [f64; 3] = [2.0 * c[0], 2.0 * c[1], 2.0 * c[2]]
+    let ut = cross64(u, t)
+    [v[0] + w * t[0] + ut[0], v[1] + w * t[1] + ut[1], v[2] + w * t[2] + ut[2]]
+}
+
+fn TriggerBox.local(b: TriggerBox, p: [f32; 3]) -> [f64; 3] {
+    b.local_dir([
+        p[0].to_f64() - b.center[0].to_f64(),
+        p[1].to_f64() - b.center[1].to_f64(),
+        p[2].to_f64() - b.center[2].to_f64(),
+    ])
+}
+
+fn TriggerBox.car_box(b: TriggerBox, body: search.Body) -> ([f64; 3], [[f64; 3]; 3]) {
+    let r = body.rotation()
+    let c = b.local(body.position())
+    let a0 = b.local_dir([r[0].to_f64(), r[3].to_f64(), r[6].to_f64()])
+    let a1 = b.local_dir([r[1].to_f64(), r[4].to_f64(), r[7].to_f64()])
+    let a2 = b.local_dir([r[2].to_f64(), r[5].to_f64(), r[8].to_f64()])
+    let h0 = CAR_HALF[0].to_f64()
+    let h1 = CAR_HALF[1].to_f64()
+    let h2 = CAR_HALF[2].to_f64()
+    (
+        c,
+        [
+            [a0[0] * h0, a0[1] * h0, a0[2] * h0],
+            [a1[0] * h1, a1[1] * h1, a1[2] * h1],
+            [a2[0] * h2, a2[1] * h2, a2[2] * h2],
+        ],
+    )
+}
+
+fn separates_axis(c: [f64; 3], a: [[f64; 3]; 3], h: [f64; 3], n: [f64; 3]) -> bool {
+    if dot64(n, n) < 1.0e-12 {
+        return false
+    }
+    let rb = h[0] * std.f64.abs(n[0]) + h[1] * std.f64.abs(n[1]) + h[2] * std.f64.abs(n[2])
+    let rc = std.f64.abs(dot64(a[0], n)) + std.f64.abs(dot64(a[1], n)) + std.f64.abs(dot64(a[2], n))
+    std.f64.abs(dot64(c, n)) > rb + rc
+}
+
+pub fn TriggerBox.touches_car(b: TriggerBox, body: search.Body) -> bool {
+    let (c, a) = b.car_box(body)
+    let h: [f64; 3] = [b.half[0].to_f64(), b.half[1].to_f64(), b.half[2].to_f64()]
+    let unit: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    for i in 0..3u64 {
+        if separates_axis(c, a, h, unit[i]) {
+            return false
+        }
+        if separates_axis(c, a, h, a[i]) {
+            return false
+        }
+    }
+    for i in 0..3u64 {
+        for j in 0..3u64 {
+            if separates_axis(c, a, h, cross64(unit[i], a[j])) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn box_point_dist(p: [f64; 3], h: [f64; 3]) -> f64 {
+    let d0 = std.f64.max(std.f64.abs(p[0]) - h[0], 0.0)
+    let d1 = std.f64.max(std.f64.abs(p[1]) - h[1], 0.0)
+    let d2 = std.f64.max(std.f64.abs(p[2]) - h[2], 0.0)
+    std.f64.sqrt(d0 * d0 + d1 * d1 + d2 * d2)
+}
+
+pub fn TriggerBox.car_distance(b: TriggerBox, body: search.Body) -> f64 {
+    if b.touches_car(body) {
+        return 0.0
+    }
+    let (c, a) = b.car_box(body)
+    let h: [f64; 3] = [b.half[0].to_f64(), b.half[1].to_f64(), b.half[2].to_f64()]
+    let best = box_point_dist(c, h)
+    for s in 0..8u32 {
+        let s0: f64 = if (s & 1) == 0 { -1.0 } else { 1.0 }
+        let s1: f64 = if ((s >> 1) & 1) == 0 { -1.0 } else { 1.0 }
+        let s2: f64 = if ((s >> 2) & 1) == 0 { -1.0 } else { 1.0 }
+        let p: [f64; 3] = [
+            c[0] + s0 * a[0][0] + s1 * a[1][0] + s2 * a[2][0],
+            c[1] + s0 * a[0][1] + s1 * a[1][1] + s2 * a[2][1],
+            c[2] + s0 * a[0][2] + s1 * a[1][2] + s2 * a[2][2],
+        ]
+        let d = box_point_dist(p, h)
+        if d < best {
+            best = d
+        }
+    }
+    best
+}
+
+pub fn TriggerBox.contains(b: TriggerBox, p: [f32; 3]) -> bool {
+    let l = b.local(p)
+    std.f64.abs(l[0]) <= b.half[0].to_f64()
+        && std.f64.abs(l[1]) <= b.half[1].to_f64()
+        && std.f64.abs(l[2]) <= b.half[2].to_f64()
+}
+
+pub fn TriggerBox.distance(b: TriggerBox, p: [f32; 3]) -> f64 {
+    let l = b.local(p)
+    let h: [f64; 3] = [b.half[0].to_f64(), b.half[1].to_f64(), b.half[2].to_f64()]
+    box_point_dist(l, h)
+}
+
+pub fn TriggerBox.segment_hits(b: TriggerBox, a: [f32; 3], end_pt: [f32; 3]) -> bool {
+    let la = b.local(a)
+    let lb = b.local(end_pt)
+    let t0: f64 = 0.0
+    let t1: f64 = 1.0
+    for k in 0..3u64 {
+        let h = b.half[k].to_f64()
+        let d = lb[k] - la[k]
+        if std.f64.abs(d) < 1.0e-12 {
+            if std.f64.abs(la[k]) > h {
+                return false
+            }
+            continue
+        }
+        let e0 = (-h - la[k]) / d
+        let e1 = (h - la[k]) / d
+        if e0 > e1 {
+            let tmp = e0
+            e0 = e1
+            e1 = tmp
+        }
+        if e0 > t0 { t0 = e0 }
+        if e1 < t1 { t1 = e1 }
+        if t0 > t1 {
+            return false
+        }
+    }
+    true
+}
+
+@derive(Eq)
+pub enum Goal {
+    Point([f32; 3], f32),
+    Box(TriggerBox),
+    Pose(search.pose.PoseGoal),
+    Gate(u64, search.gate.Gate, Vec<u32>),
+}
+
+pub fn Goal.validate(g: Goal) fails { search.Error } {
+    match g {
+        .Point(pt, radius) => {
+            if !std.f32.is_finite(pt[0])
+                || !std.f32.is_finite(pt[1])
+                || !std.f32.is_finite(pt[2])
+                || !std.f32.is_finite(radius)
+                || radius < 0.0
+            {
+                fail search.Error.new("invalid point goal")
+            }
+        },
+        .Pose(target) => target.validate()?,
+        .Box(trigger) => trigger.validate()?,
+        .Gate(ordinal, gate, _) => {
+            if ordinal == 0 {
+                fail search.Error.new("waypoint ordinals start at 1")
+            }
+            gate.validate()?
+        },
+    }
+}
+
+pub fn Goal.point(g: Goal) -> [f32; 3] {
+    match g {
+        .Point(pt, _) => pt,
+        .Box(trigger) => trigger.center,
+        .Pose(target) => target.pose.position,
+        .Gate(_, gate, _) => {
+            if gate.boxes.is_empty() {
+                [0.0, 0.0, 0.0]
+            } else {
+                let b = gate.boxes[0]
+                [(b.min[0] + b.max[0]) * 0.5, (b.min[1] + b.max[1]) * 0.5, (b.min[2] + b.max[2]) * 0.5]
+            }
+        },
+    }
+}
+
+pub fn Goal.gap(g: Goal, body: search.Body) -> f64 {
+    let p = body.position()
+    match g {
+        .Point(pt, radius) => std.f64.max(search.distance(p, pt) - radius.to_f64(), 0.0),
+        .Box(trigger) => trigger.car_distance(body),
+        .Pose(target) => {
+            let sum: f64 = 0.0
+            for k in 0..3u64 {
+                let off = std.f64.max(
+                    (std.f32.abs(p[k] - target.pose.position[k]) - target.position_tolerance[k]).to_f64(),
+                    0.0,
+                )
+                sum = sum + off * off
+            }
+            std.f64.sqrt(sum)
+        },
+        .Gate(_, gate, _) => gate.distance(p),
+    }
+}
+
+pub fn Goal.touched(g: Goal, n: engine.session.Session, body: search.Body, previous: Option<[f32; 3]>) -> Option<i32> {
+    let now = n.race_ms()
+    match g {
+        .Point(pt, radius) => {
+            if search.distance(body.position(), pt) <= radius.to_f64() { .Some(now) } else { .None }
+        },
+        .Pose(target) => {
+            if target.contains(search.pose.Pose.from_body(body)) { .Some(now) } else { .None }
+        },
+        .Box(trigger) => {
+            let hit = trigger.touches_car(body)
+                || match previous {
+                    .Some(a) => trigger.segment_hits(a, body.position()),
+                    .None => false,
+                }
+            if hit { .Some(now) } else { .None }
+        },
+        .Gate(ordinal, gate, also) => {
+            if ordinal == 0 {
+                return .None
+            }
+            let .Some((t_u32, w)) = n.checkpoint_at(ordinal - 1) else { return .None }
+            let t = t_u32.to_i32()
+            if !(t > now - 10) {
+                return .None
+            }
+            let ok = w == gate.waypoint
+            if !ok {
+                for a in also {
+                    if a == w {
+                        ok = true
+                        break
+                    }
+                }
+            }
+            if ok { .Some(t) } else { .None }
+        },
+    }
+}
+
+@derive(Copy, Eq)
+pub struct Conditions {
+    pub min_speed: Option<f32> = .None,
+    pub pitch: Option<[f32; 2]> = .None,
+    pub slide: Option<[f32; 2]> = .None,
+    pub min_crossings: Option<u32> = .None,
+}
+
+pub fn Conditions.validate(c: Conditions) fails { search.Error } {
+    if c.min_speed is .Some(v) {
+        if !std.f32.is_finite(v) || v < 0.0 {
+            fail search.Error.new("invalid minimum speed")
+        }
+    }
+    if c.pitch is .Some(r) {
+        if !std.f32.is_finite(r[0]) || !std.f32.is_finite(r[1]) || r[0] > r[1] {
+            fail search.Error.new("invalid pitch range")
+        }
+    }
+    if c.slide is .Some(r) {
+        if !std.f32.is_finite(r[0]) || !std.f32.is_finite(r[1]) || r[0] > r[1] {
+            fail search.Error.new("invalid slide range")
+        }
+    }
+}
+
+pub fn Conditions.is_empty(c: Conditions) -> bool {
+    c == Conditions {}
+}
+
+pub fn Conditions.met(c: Conditions, body: search.Body, crossings: u32) -> bool {
+    let ok_cross = match c.min_crossings {
+        .Some(mc) => crossings >= mc,
+        .None => true,
+    }
+    ok_cross && c.seconds_off(body) == 0.0
+}
+
+fn outside_range(x: f64, range: [f32; 2]) -> f64 {
+    std.f64.max(std.f64.max(range[0].to_f64() - x, x - range[1].to_f64()), 0.0)
+}
+
+pub fn Conditions.seconds_off(c: Conditions, body: search.Body) -> f64 {
+    let lv = body.local_velocity()
+    let vx = lv[0].to_f64()
+    let vy = lv[1].to_f64()
+    let vz = lv[2].to_f64()
+    let speed = std.f64.sqrt(vx * vx + vy * vy + vz * vz)
+    let fwd_x = body.values[2].to_f64()
+    let fwd_y = body.values[5].to_f64()
+    let fwd_z = body.values[8].to_f64()
+    let secs: f64 = 0.0
+    if c.min_speed is .Some(m) {
+        let s = std.f64.max(m.to_f64() - speed, 0.0) / GAIN_MS2
+        if s > secs { secs = s }
+    }
+    if c.pitch is .Some(range) {
+        let deg = std.f64.asin(std.f64.clamp(fwd_y, -1.0, 1.0)) * RAD_TO_DEG_64
+        let s = outside_range(deg, range) / TURN_DEG_S
+        if s > secs { secs = s }
+    }
+    if c.slide is .Some(range) {
+        let angle: f64 = if speed < 1.0e-3 {
+            0.0
+        } else {
+            let dot = (fwd_x * vx + fwd_y * vy + fwd_z * vz) / speed
+            std.f64.acos(std.f64.clamp(dot, -1.0, 1.0)) * RAD_TO_DEG_64
+        }
+        let s = outside_range(angle, range) / TURN_DEG_S
+        if s > secs { secs = s }
+    }
+    secs
+}
+
+fn test_car(fwd: [f32; 3], v: [f32; 3]) -> search.Body {
+    let b = search.Body {}
+    b.values[0] = 1.0
+    b.values[4] = fwd[2]
+    b.values[5] = fwd[1]
+    b.values[7] = -fwd[1]
+    b.values[8] = fwd[2]
+    b.values[16] = v[0]
+    b.values[17] = v[1]
+    b.values[18] = v[2]
+    b
+}
+
+test "a_box_counts_any_part_of_the_car_touching_it" {
+    let slab = TriggerBox { center: [0.0, 0.0, 0.0], half: [15.0, 0.3, 15.0], rotation: [0.0, 0.0, 0.0, 1.0] }
+    let b = test_car([0.0, -1.0, 0.0], [0.0, 0.0, 0.0])
+    b.values[10] = 2.0
+    assert !slab.contains(b.position())
+    assert slab.touches_car(b)
+    assert slab.car_distance(b) == 0.0
+    b.values[10] = 3.45
+    assert !slab.touches_car(b)
+    assert std.f64.abs(slab.car_distance(b) - 1.0) < 0.01
+}
+
+test "conditions_say_how_long_the_car_needs_to_meet_them" {
+    let h: f32 = 0.70710678
+    let b = test_car([0.0, -h, h], [0.0, 0.0, 80.0])
+    assert Conditions { min_speed: .Some(70.0f32), ..Conditions {} }.seconds_off(b) == 0.0
+    let faster = Conditions { min_speed: .Some(90.0f32), ..Conditions {} }
+    assert std.f64.abs(faster.seconds_off(b) - 2.0) < 1.0e-3
+    let steeper = Conditions { pitch: .Some([-90.0f32, -60.0]), ..Conditions {} }
+    assert std.f64.abs(steeper.seconds_off(b) - 15.0 / 90.0) < 1.0e-3
+    let third = Conditions { min_crossings: .Some(3u32), ..Conditions {} }
+    assert third.seconds_off(b) == 0.0
+    assert !third.met(b, 2) && third.met(b, 3)
+    assert !faster.met(b, 3)
+}
+
+test "rotation_moves_the_long_side_and_thin_box_segment_hits" {
+    let h: f32 = 0.70710678
+    let b = TriggerBox { center: [10.0, 0.0, 0.0], half: [2.0, 1.0, 0.5], rotation: [0.0, h, 0.0, h] }
+    assert b.contains([10.0, 0.0, 1.9])
+    assert !b.contains([11.9, 0.0, 0.0])
+    assert std.f64.abs(b.distance([10.0, 0.0, 5.0]) - 3.0) < 1.0e-5
+    assert !b.contains([8.0, 0.0, 0.0]) && !b.contains([12.0, 0.0, 0.0])
+    assert b.segment_hits([8.0, 0.0, 0.0], [12.0, 0.0, 0.0])
+    assert !b.segment_hits([8.0, 3.0, 0.0], [12.0, 3.0, 0.0])
+}

@@ -1,0 +1,367 @@
+namespace packs.catalog
+
+@derive(Copy, Eq)
+enum Trigger {
+    Inherit,
+    Replace(Option<u64>),
+}
+
+pub fn custom_block_name(model: str) -> str {
+    std.text.ascii_lower_str("${model}_CustomBlock")
+}
+
+pub fn names_custom_block(name: str) -> bool {
+    std.text.ascii_lower_str(name).ends_with("_customblock")
+}
+
+fn Crawler.block(mut c: Crawler, path: str) -> Block needs { std.sys.Fs } fails { packs.Error } {
+    let (buf, l) = c.read(path)?
+    let b = packs.blockinfo.read_block_info(buf.view_of(), l, path)?
+    let variants = Vec.with_capacity<Variant>(b.variants.len())
+    for vi in 0..b.variants.len() {
+        let v = b.variants[vi]
+        let mobils = Vec.with_capacity<Vec<Mobil>>(v.mobils.len())
+        for gi in 0..v.mobils.len() {
+            let g = v.mobils[gi]
+            let out_g = Vec.with_capacity<Mobil>(g.len())
+            for mi in 0..g.len() {
+                let m = g[mi]
+                out_g.push(Mobil {
+                    prefab: m.prefab.clone(),
+                    geom_translation: m.geom_translation,
+                    geom_rotation: m.geom_rotation,
+                })
+            }
+            mobils.push(move out_g)
+        }
+        let unit_clips = Vec.with_capacity<Vec<str>>(v.unit_clips.len())
+        for ui in 0..v.unit_clips.len() {
+            let uc = v.unit_clips[ui]
+            let out_uc = Vec.with_capacity<str>(uc.len())
+            for ci in 0..uc.len() {
+                out_uc.push(packs.packs.block_name(uc[ci]))
+            }
+            unit_clips.push(move out_uc)
+        }
+        variants.push(Variant {
+            ground: v.kind == packs.blockinfo.VariantKind.Ground,
+            index: v.index,
+            mobils: move mobils,
+            units: v.units.clone(),
+            unit_clips: move unit_clips,
+            waypoint_trigger: v.waypoint_trigger.clone(),
+            waypoint_trigger_surface: .None,
+        })
+    }
+    let block = Block {
+        name: b.name,
+        path: path.clone(),
+        class_id: b.class_id,
+        waypoint: b.waypoint,
+        no_respawn: b.no_respawn,
+        variants: move variants,
+        material_modifier: b.material_modifier,
+        material_modifier2: b.material_modifier2,
+        clip_type: b.clip_type,
+        symmetrical_clip: b.symmetrical_clip,
+    }
+    for vi in 0..block.variants.len() {
+        if block.variants[vi].waypoint_trigger is .Some(p) {
+            block.variants[vi].waypoint_trigger_surface = c.shape_file(p)
+        }
+    }
+    for vi in 0..block.variants.len() {
+        let mobils = block.variants[vi].mobils
+        for gi in 0..mobils.len() {
+            for mi in 0..mobils[gi].len() {
+                if mobils[gi][mi].prefab is .Some(p) {
+                    c.enqueue(p)
+                }
+            }
+        }
+    }
+    if block.material_modifier is .Some(m) {
+        c.modifier(m)
+    }
+    if block.material_modifier2 is .Some(m) {
+        c.modifier(m)
+    }
+    block
+}
+
+fn Crawler.custom_block(
+    mut c: Crawler,
+    key: str,
+    path: str,
+    known: Index,
+    items: [(str, str)],
+) -> bool needs { std.sys.Fs } fails { packs.Error } {
+    let name = custom_block_name(key)
+    if c.cat.index.custom_blocks.contains(name) {
+        return true
+    }
+    let (buf, l) = c.read(path)?
+    let node_start_opt: Option<u64> = .None
+    for i in 0..l.nodes.len() {
+        if l.nodes[i].class_id == 0x2e025000 {
+            node_start_opt = .Some(l.nodes[i].start)
+            break
+        }
+    }
+    let .Some(node_start) = node_start_opt else {
+        return false
+    }
+    let guard = packs.packs.path_key(key)
+    if !c.reading_blocks.insert(guard.clone()) {
+        fail packs.err("cyclic custom block $key")
+    }
+    let block_res: Result<Option<Block>, packs.Error> = try {
+        c.custom_block_model(path, buf.view_of(), l, node_start, known, items)?
+    }
+    let _ = c.reading_blocks.remove(guard)
+    let block = block_res?
+    c.cat.index.custom_blocks.insert(name, block)
+    true
+}
+
+fn is_better_archetype(cand: str, best: str) -> bool {
+    let cd = cand.contains("\\Deprecated\\")
+    let bd = best.contains("\\Deprecated\\")
+    if cd != bd {
+        return !cd
+    }
+    cand < best
+}
+
+fn Crawler.custom_block_model(
+    mut c: Crawler,
+    path: str,
+    buf: [u8],
+    l: packs.nodes.Layout,
+    start: u64,
+    known: Index,
+    items: [(str, str)],
+) -> Option<Block> needs { std.sys.Fs } fails { packs.Error } {
+    let ctx = packs.prefab.Ctx.new(buf, l, path)
+    let item = packs.custom_block.read(ctx, start)?
+    let collection = "${item.collection}"
+    let .Some(env) = packs.packs.environment(.Some(collection)) else {
+        fail packs.err("custom block collection ${item.collection}")
+    }
+    let own = "${env}\\"
+    let parent = std.text.ascii_lower_str(item.archetype)
+    for i in 0..items.len() {
+        let (k, p) = items[i]
+        if custom_block_name(k) == parent {
+            let _ = c.custom_block(k, p, known, items)?
+            break
+        }
+    }
+    let best_path: Option<str> = .None
+    let bkeys = known.blocks.keys_view()
+    for i in 0..bkeys.len() {
+        let p = bkeys[i]
+        if !p.starts_with(own) {
+            continue
+        }
+        if known.blocks.lookup(p) is .Some(blk) {
+            let bname = match blk.name {
+                .Some(n) => n,
+                .None => packs.packs.block_name(p),
+            }
+            if std.text.eq_ignore_ascii_case(bname, item.archetype) {
+                let take = match best_path {
+                    .Some(bp) => is_better_archetype(p, bp),
+                    .None => true,
+                }
+                if take {
+                    best_path = .Some(p.clone())
+                }
+            }
+        }
+    }
+    let archetype_opt: Option<Option<Block>> = match best_path {
+        .Some(bp) => match known.blocks.lookup(bp) {
+            .Some(blk) => .Some(.Some(blk)),
+            .None => .None,
+        },
+        .None => match c.cat.index.custom_blocks.lookup(parent) {
+            .Some(opt_blk) => .Some(opt_blk),
+            .None => known.custom_blocks.lookup(parent),
+        },
+    }
+    let block: Block = match archetype_opt {
+        .Some(.Some(arch)) => arch,
+        .Some(.None) => return .None,
+        .None => {
+            if names_custom_block(parent) {
+                return .None
+            }
+            fail packs.err("custom block archetype ${item.archetype} not extracted")
+        },
+    }
+    let archetype_path = block.path.clone()
+    let (archetype_buf, archetype_layout) = c.read(archetype_path)?
+    let original = packs.blockinfo.read_block_info(archetype_buf.view_of(), archetype_layout, archetype_path)?
+    let archetype_ctx = packs.prefab.Ctx.new(archetype_buf.view_of(), archetype_layout, archetype_path)
+    let triggers = packs.block_triggers.legacy_triggers(archetype_ctx, original)?
+    for ti in 0..triggers.len() {
+        let trigger = triggers[ti]
+        for vi in 0..block.variants.len() {
+            if block.variants[vi].ground == trigger.ground
+                && block.variants[vi].index == trigger.index
+                && block.variants[vi].waypoint_trigger is .None
+                && block.variants[vi].waypoint_trigger_surface is .None
+            {
+                let src_name = "${path}#inherited-trigger-${hex_lower_u64(trigger.start)}"
+                let surf_id = c.add_surface(trigger.surface.clone(), src_name, archetype_layout.head, archetype_path)
+                block.variants[vi].waypoint_trigger_surface = .Some(surf_id)
+                break
+            }
+        }
+    }
+    let replaced_triggers: Set<VariantKey> = Set.new()
+    let customized: Set<u32> = Set.new()
+    for mi in 0..item.mobils.len() {
+        if item.mobils[mi].crystal is .Some(_) {
+            let _ = customized.insert(item.mobils[mi].id)
+        }
+    }
+    for mi in 0..item.mobils.len() {
+        let mobil = item.mobils[mi]
+        let (ground, index, group, sub) = packs.custom_block.mobil_key(mobil.id)
+        let vi_opt: Option<u64> = .None
+        for vi in 0..block.variants.len() {
+            if block.variants[vi].ground == ground && block.variants[vi].index == index {
+                vi_opt = .Some(vi)
+                break
+            }
+        }
+        let .Some(vi) = vi_opt else {
+            continue
+        }
+        if group >= block.variants[vi].mobils.len() || sub >= block.variants[vi].mobils[group].len() {
+            continue
+        }
+        let trigger = Trigger.Inherit
+        let model: Option<EntModel> = if mobil.object is .Some(object) {
+            let m: EntModel = match object {
+                .Null => EntModel.None,
+                .Inline(so) => c.static_object(
+                    so.clone(),
+                    path,
+                    l.head,
+                    "${path}#mobil${mobil.id}",
+                    MeshCollision.Generated,
+                ),
+                .External(p) => c.static_file(p, MeshCollision.Generated),
+                .Earlier(idx) => {
+                    c.inline_static_object(path, idx, "${path}#mobil${mobil.id}")?
+                },
+            }
+            .Some(m)
+        } else if !item.compiled && mobil.crystal is .Some(cstart) {
+            let crystal = packs.crystal.read_for_collision(ctx, cstart) { p =>
+                c.crystal_material(p)?
+            }?
+            if !crystal.triggers.is_empty() {
+                let s = packs.crystal.trigger(crystal)?
+                let trig_id: Option<u64> = if s.surf is .Some(_) {
+                    .Some(c.add_surface(move s, "${path}#trigger${mobil.id}", l.head, path))
+                } else {
+                    .None
+                }
+                trigger = Trigger.Replace(trig_id)
+            }
+            let s = packs.crystal.collision(crystal)?
+            let m: EntModel = if s.surf is .None {
+                EntModel.None
+            } else {
+                EntModel.Static {
+                    shape: .Some(c.add_surface(move s, "${path}#mobil${mobil.id}", l.head, path)),
+                    mesh_collidable: true,
+                    source: .None,
+                }
+            }
+            .Some(m)
+        } else {
+            .None
+        }
+        if mobil.trigger is .Some(t) {
+            let trig_id: Option<u64> = match t {
+                .Inline(s) => .Some(c.add_surface(s.clone(), "${path}#trigger${mobil.id}", l.head, path)),
+                .External(p) => c.shape_file(p),
+                .Null => .None,
+                .Earlier(idx) => {
+                    let s = c.inline_surface(path, idx)?
+                    .Some(c.add_surface(move s, "${path}#trigger${mobil.id}", l.head, path))
+                },
+            }
+            trigger = Trigger.Replace(trig_id)
+        }
+        if model is .Some(mod_val) {
+            let prefab = "${path}#mobil${mobil.id}"
+            let ents: Vec<Ent> = [Ent.identity(move mod_val)]
+            if block.variants[vi].waypoint_trigger is .None
+                && block.variants[vi].waypoint_trigger_surface is .None
+            {
+                if trigger is .Replace(.Some(shape)) {
+                    ents.push(Ent.identity(EntModel.BlockTrigger { waypoint: .None, shape }))
+                }
+            }
+            c.cat.index.prefabs.insert(prefab.clone(), Prefab { ents: move ents })
+            block.variants[vi].mobils[group][sub].prefab = .Some(prefab)
+            block.variants[vi].mobils[group][sub].geom_translation = .None
+            block.variants[vi].mobils[group][sub].geom_rotation = .None
+            let ov_opt: Option<u64> = .None
+            for ovi in 0..original.variants.len() {
+                let ov = original.variants[ovi]
+                if (ov.kind == packs.blockinfo.VariantKind.Ground) == ground && ov.index == index {
+                    ov_opt = .Some(ovi)
+                    break
+                }
+            }
+            let .Some(ovi) = ov_opt else {
+                fail packs.err("custom archetype variant")
+            }
+            if group >= original.variants[ovi].mobils.len() {
+                fail packs.err("custom archetype mobil group")
+            }
+            let og = original.variants[ovi].mobils[group]
+            if sub >= og.len() {
+                fail packs.err("custom archetype mobil")
+            }
+            if og[sub].solid_frequency == 0 {
+                let companion_opt: Option<u64> = .None
+                for ci in 1..og.len() {
+                    let cand = (sub + ci) % og.len()
+                    if og[cand].solid_frequency != 0 {
+                        companion_opt = .Some(cand)
+                        break
+                    }
+                }
+                if companion_opt is .Some(companion) {
+                    let id = mobil.id - sub.to_u32() + companion.to_u32()
+                    if !customized.contains(id) {
+                        if companion >= block.variants[vi].mobils[group].len() {
+                            fail packs.err("custom companion mobil")
+                        }
+                        let replacement = block.variants[vi].mobils[group][sub].clone()
+                        block.variants[vi].mobils[group][companion] = replacement
+                    }
+                }
+            }
+        }
+        if block.variants[vi].waypoint_trigger is .Some(_)
+            || block.variants[vi].waypoint_trigger_surface is .Some(_)
+        {
+            if trigger is .Replace(shape) {
+                if replaced_triggers.insert(VariantKey { ground, index }) {
+                    block.variants[vi].waypoint_trigger_surface = shape
+                    block.variants[vi].waypoint_trigger = .None
+                }
+            }
+        }
+    }
+    .Some(block)
+}

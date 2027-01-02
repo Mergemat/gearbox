@@ -1,0 +1,140 @@
+namespace engine.static_world
+
+pub const LAYER_TRIGGER: u8 = 1
+pub const LAYER_STATIC: u8 = 2
+pub const LAYER_GATE: u8 = 0x16
+pub const NO_CHILD_TAG: u64 = 0xFFFF_FFFF
+
+@derive(Copy, Eq, Show)
+pub enum Entity {
+    None,
+    Waypoint(Option<u32>),
+    Gate(u32),
+}
+
+@derive(Copy, Eq, Show)
+pub struct Item {
+    pub entity: Entity = Entity.None,
+    pub shape: u32 = 0,
+    pub iso: engine.math.Iso = engine.math.ISO_IDENTITY,
+    pub layer: u8 = 0,
+    pub flags: engine.collision.ItemEvents = engine.collision.ITEM_EVENTS_NONE,
+    pub query_flags: engine.collision.ItemFlags = engine.collision.ITEM_FLAGS_NONE,
+    pub id: u32 = 0,
+    pub index: u32 = 0,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Surface {
+    pub shape: u32 = 0,
+    pub iso: engine.math.Iso = engine.math.ISO_IDENTITY,
+    pub item: u32 = 0,
+    pub tag: u64 = 0,
+}
+
+@derive(Eq, Show)
+pub struct Tree {
+    pub nodes: Vec<engine.arrays.TreeNode> = [],
+    pub leaves: u32 = 0,
+    pub depth: u32 = 0,
+    pub leaf_size: u32 = 2,
+    pub bounds: engine.math.Aabb = engine.math.AABB_EMPTY,
+}
+
+pub fn Tree.default() -> Tree {
+    Tree {
+        nodes: [],
+        leaves: 0,
+        depth: 0,
+        leaf_size: 2,
+        bounds: engine.math.AABB_EMPTY,
+    }
+}
+
+@derive(Eq, Show)
+pub struct Mesh {
+    pub vertices: Vec<engine.math.Vec3> = [],
+    pub triangles: Vec<engine.arrays.Triangle> = [],
+    pub cooked: Vec<engine.arrays.CookedTriangle> = [],
+    pub tree: Tree = Tree {
+        nodes: [],
+        leaves: 0,
+        depth: 0,
+        leaf_size: 2,
+        bounds: engine.math.AABB_EMPTY,
+    },
+}
+
+@derive(Eq, Show)
+pub struct Compound {
+    pub children: Vec<engine.ids.ShapeId> = [],
+    pub locations: Vec<engine.math.Iso> = [],
+    pub joints: Vec<i16> = [],
+    pub tree: Tree = Tree {
+        nodes: [],
+        leaves: 0,
+        depth: 0,
+        leaf_size: 2,
+        bounds: engine.math.AABB_EMPTY,
+    },
+}
+
+@derive(Copy, Eq, Show)
+pub struct Face {
+    pub normal: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub offset: f32 = 0.0,
+    pub axis: u32 = 0,
+    pub positive: bool = false,
+    pub start: u32 = 0,
+    pub count: u32 = 0,
+}
+
+@derive(Eq)
+pub struct Convex {
+    pub material: u16 = 0,
+    pub vertices: Vec<engine.math.Vec3> = [],
+    pub indices: Vec<u32> = [],
+    pub faces: Vec<Face> = [],
+    pub edges: Vec<[u32; 3]> = [],
+    pub normals: Vec<engine.math.Vec3> = [],
+    pub directions: Vec<engine.math.Vec3> = [],
+    pub bounds: engine.math.Aabb = engine.math.AABB_ZERO,
+}
+
+@derive(Eq)
+pub enum Geometry {
+    Mesh(Mesh),
+    Compound(Compound),
+    Convex(Convex),
+}
+
+@derive(Eq)
+pub struct Shape {
+    pub main_dir: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub geometry: Geometry,
+}
+
+@derive(Eq)
+pub struct StaticWorld {
+    pub items: Vec<Item> = [],
+    pub surfaces: Vec<Surface> = [],
+    pub shapes: Vec<Shape> = [],
+    pub tree: Tree = Tree {
+        nodes: [],
+        leaves: 0,
+        depth: 0,
+        leaf_size: 2,
+        bounds: engine.math.AABB_EMPTY,
+    },
+    pub material14_alias: bool = false,
+}
+
+pub fn StaticWorld.default() -> StaticWorld {
+    StaticWorld {
+        items: [],
+        surfaces: [],
+        shapes: [],
+        tree: Tree.default(),
+        material14_alias: false,
+    }
+}

@@ -1,0 +1,373 @@
+namespace world.session
+
+const RECENT_EVENT_DURATION_MS: u32 = 100
+const DEFAULT_INPUT_START_MS: i32 = -1500
+const VEHICLE_CLASS: u32 = 0x0a02_0000
+
+@derive(Copy, Eq, Show)
+pub struct OpenOptions {
+    pub t0: i32 = DEFAULT_INPUT_START_MS,
+    pub seed: Option<u32> = .None,
+    pub car: Option<engine.vehicle.Car> = .None,
+}
+
+pub struct Prepared {
+    pub target: engine.ghost.PlaybackTarget,
+    pub map: gbx.map.Map,
+    pub packs: packs.packs.PackSet,
+    pub layout: world.gameplay.Layout,
+    pub water: engine.world_water.Water,
+    pub bodies: world.bodies.Built,
+}
+
+pub fn Prepared.new(
+    map: gbx.map.Map,
+    ps: packs.packs.PackSet,
+) -> Prepared needs { std.sys.Fs, std.sys.Env } fails { world.Error } {
+    Prepared.new_for_target(map, ps, engine.ghost.PlaybackTarget.Client)?
+}
+
+fn build_prepared(
+    map: gbx.map.Map,
+    ps: packs.packs.PackSet,
+    assets: packs.assets.Assets,
+    target: engine.ghost.PlaybackTarget,
+) -> Prepared needs { std.sys.Fs } fails { world.Error } {
+    let catalog = world.statics.build_geometry(assets, map, ps)?
+    let item_wps = world.statics.spawn.item_waypoint_tags(map, assets, ps)?
+    let layout = world.gameplay.build_layout_with_catalog(map, assets, ps, catalog, item_wps.view_of())?
+    let water = world.water.build_with_catalog(map, assets, ps, catalog)?
+    let bodies = world.bodies.build_for_with_catalog(map, assets, ps, move catalog, item_wps.view_of(), target)?
+    Prepared {
+        target,
+        map: map.clone(),
+        packs: ps.clone(),
+        layout,
+        water,
+        bodies,
+    }
+}
+
+pub fn Prepared.new_with_base(
+    map: gbx.map.Map,
+    ps: packs.packs.PackSet,
+    base_assets: packs.assets.Assets,
+    target: engine.ghost.PlaybackTarget,
+) -> Prepared needs { std.sys.Fs } fails { world.Error } {
+    if !world.statics.packs.has_embedded_models(map) {
+        let trigger_cat = match try world.statics.packs.block_triggers_catalog(base_assets, map, ps) {
+            .Ok(c) => c,
+            .Err(e) => fail world.Error.new("map assets: block triggers: ${e.message}"),
+        }
+        if trigger_cat.surfaces.is_empty()
+            && trigger_cat.index.blocks.is_empty()
+            && trigger_cat.index.prefabs.is_empty()
+            && trigger_cat.index.errors.is_empty()
+        {
+            return build_prepared(map, ps, base_assets, target)?
+        }
+        let assets = base_assets.clone()
+        assets.add_catalog(move trigger_cat)
+        return build_prepared(map, ps, assets, target)?
+    }
+    let assets = base_assets.clone()
+    let errors = world.statics.packs.add_map_items(mut assets, map, ps)
+    if !errors.is_empty() {
+        let joined = std.text.join(errors, "; ")
+        fail world.Error.new("map assets: $joined")
+    }
+    build_prepared(map, ps, assets, target)?
+}
+
+pub fn Prepared.new_for_target(
+    map: gbx.map.Map,
+    ps: packs.packs.PackSet,
+    target: engine.ghost.PlaybackTarget,
+) -> Prepared needs { std.sys.Fs, std.sys.Env } fails { world.Error } {
+    let assets = match try packs.assets.Assets.from_packs(ps, packs.catalog.PAKS) {
+        .Ok(a) => a,
+        .Err(e) => fail world.Error.new(e.msg),
+    }
+    let errors = world.statics.packs.add_map_items(mut assets, map, ps)
+    if !errors.is_empty() {
+        let joined = std.text.join(errors, "; ")
+        fail world.Error.new("map assets: $joined")
+    }
+    build_prepared(map, ps, assets, target)?
+}
+
+pub fn Prepared.open(
+    p: Prepared,
+    options: OpenOptions,
+) -> engine.session.Session needs { std.sys.Fs } fails { world.Error } {
+    p.open_record(options, .None, true)?
+}
+
+pub fn Prepared.open_with_clone_target(
+    p: Prepared,
+    options: OpenOptions,
+    target: Option<engine.ghost.PlaybackTarget>,
+) -> engine.session.Session needs { std.sys.Fs } fails { world.Error } {
+    if target is .Some(t) {
+        if t != p.target {
+            fail world.Error.new("clone and obstacle targets differ")
+        }
+    }
+    p.open_record(options, .None, target.is_some())?
+}
+
+fn load_car(
+    map: gbx.map.Map,
+    ps: packs.packs.PackSet,
+    override_car: Option<engine.vehicle.Car>,
+    mut w: engine.world.World,
+    mut state: engine.world.State,
+) -> world.car.CarAssets needs { std.sys.Fs } fails { world.Error } {
+    let car = match override_car {
+        .Some(c) => c,
+        .None => {
+            let name = map.player_model ?? engine.vehicle.Car.Sport.name()
+            match engine.vehicle.Car.from_name(name) {
+                .Some(c) => c,
+                .None => fail world.Error.new("unsupported session car $name"),
+            }
+        },
+    }
+    world.car.CarAssets.load(ps, car, mut w, mut state)?
+}
+
+fn vehicle_assets(car: world.car.CarAssets) -> engine.session.VehicleAssets {
+    engine.session.VehicleAssets {
+        tuning: car.tuning().to_owned(),
+        geometry: car.geometry.clone(),
+        fluid: car.fluid.clone(),
+        impacts: car.impacts_model(),
+        post: car.post_model(),
+    }
+}
+
+fn spawn_car(
+    car: world.car.CarAssets,
+    gameplay: world.gameplay.Gameplay,
+    now: u32,
+    mut w: engine.world.World,
+    mut state: engine.world.State,
+    mut dyna: engine.dyna.Dyna,
+) -> (engine.vehicle.Vehicle, engine.vehicle.spawn.EffectRing, engine.session.VehicleAssets) fails { world.Error } {
+    let assets = vehicle_assets(car)
+    let vis_meta = engine.vehicle.vis.VisMeta {
+        tick: now,
+        recent_event_duration: RECENT_EVENT_DURATION_MS,
+    }
+    let sp_idx = gameplay.spawn.to_u64()
+    if sp_idx >= gameplay.race.rules.waypoints.len() {
+        fail world.Error.new("unknown spawn waypoint")
+    }
+    let start = world.car.VehicleStart {
+        pose: gameplay.race.rules.waypoints[sp_idx].pose,
+        entity: 0,
+        class_id: VEHICLE_CLASS,
+        collision_manager: 0,
+    }
+    let (vehicle, effects) = world.car.spawn_vehicle(car, start, mut w, mut state, mut dyna, vis_meta)?
+    (vehicle, effects, assets)
+}
+
+fn vehicle_model(
+    car: world.car.CarAssets,
+    move assets: engine.session.VehicleAssets,
+    state: engine.world.State,
+) -> engine.session.VehicleModel fails { world.Error } {
+    let collision = car.collision_template(state)?
+    engine.session.VehicleModel {
+        car: car.car,
+        assets,
+        spawn: car.spawn.clone(),
+        body: car.body,
+        collision,
+    }
+}
+
+fn load_models(
+    ps: packs.packs.PackSet,
+    initial: world.car.CarAssets,
+    move assets: engine.session.VehicleAssets,
+    mut w: engine.world.World,
+    mut state: engine.world.State,
+) -> [Option<engine.session.VehicleModel>; 4] needs { std.sys.Fs } fails { world.Error } {
+    let needed: [bool; 4] = [false, false, false, false]
+    for gate in w.gate_record {
+        if engine.vehicle.ModelChoice.from_effect(gate.effect) is .Some(ch) {
+            needed[ch.to_u8().to_u64()] = true
+        }
+    }
+    for shape in w.statics.shapes {
+        match shape.geometry {
+            .Mesh(mesh) => {
+                for tri in mesh.triangles {
+                    if engine.vehicle.ModelChoice.from_effect(tri.gameplay) is .Some(ch) {
+                        needed[ch.to_u8().to_u64()] = true
+                    }
+                }
+            },
+            .Convex(convex) => {
+                if engine.vehicle.ModelChoice.from_effect((convex.material >> 8).to_u8()) is .Some(ch) {
+                    needed[ch.to_u8().to_u64()] = true
+                }
+            },
+            .Compound(_) => {},
+        }
+    }
+    let start_car = initial.car
+    let models: [Option<engine.session.VehicleModel>; 4] = [.None, .None, .None, .None]
+    models[engine.vehicle.ModelChoice.Start.to_u8().to_u64()] = .Some(vehicle_model(initial, move assets, state)?)
+    let all_choices: [engine.vehicle.ModelChoice; 4] = [
+        engine.vehicle.ModelChoice.Start,
+        engine.vehicle.ModelChoice.Snow,
+        engine.vehicle.ModelChoice.Rally,
+        engine.vehicle.ModelChoice.Desert,
+    ]
+    for i in 0..4u64 {
+        let choice = all_choices[i]
+        if choice != engine.vehicle.ModelChoice.Start && needed[choice.to_u8().to_u64()] {
+            let loaded = world.car.CarAssets.load(ps, choice.car(start_car), mut w, mut state)?
+            let loaded_assets = vehicle_assets(loaded)
+            models[choice.to_u8().to_u64()] = .Some(vehicle_model(loaded, move loaded_assets, state)?)
+        }
+    }
+    models
+}
+
+pub fn Prepared.open_record(
+    p: Prepared,
+    options: OpenOptions,
+    start: Option<u32>,
+    clones: bool,
+) -> engine.session.Session needs { std.sys.Fs } fails { world.Error } {
+    let clock = match try engine.session.Clock.new(options.t0) {
+        .Ok(c) => c,
+        .Err(_) => fail world.Error.new("invalid clock start ${options.t0}"),
+    }
+    let gameplay = p.layout.gameplay(p.map, clock.start, clock.now, start)?
+    let w = engine.world.World { water: p.water.clone(), ..engine.world.World {} }
+    let state = engine.world.State {}
+    let dyna = world.bodies.manager(clock.start)
+    let _ = p.bodies.clone().register(mut w, mut state, mut dyna)?
+    let car = load_car(p.map, p.packs, options.car, mut w, mut state)?
+    let (vehicle, effects, assets) = spawn_car(car, gameplay, clock.now, mut w, mut state, mut dyna)?
+    let models = load_models(p.packs, car, move assets, mut w, mut state)?
+    state.scene.push(gameplay.scene)
+    let ghosts = world.ghost.build_for(p.map, if clones { .Some(p.target) } else { .None })?
+    let config = engine.session.SessionConfig {
+        models,
+        manager: 0,
+        scene: 0,
+        recent_event_duration: RECENT_EVENT_DURATION_MS,
+        rules_start: gameplay.settings.start,
+        options: engine.arena.ArenaOptions.new(gameplay.settings.flags),
+        grid: engine.collision.ByteGrid {},
+        initial_pose: gameplay.initial_pose,
+        ghosts,
+    }
+    engine.session.Session {
+        world: w,
+        state,
+        vehicle,
+        dyna,
+        race: gameplay.race,
+        rng: 1,
+        config,
+        effects,
+        clock,
+        seed: options.seed,
+        input: engine.race.InputState {},
+        applied: engine.session.Controls {},
+        respawns: .None,
+    }
+}
+
+pub fn Prepared.into_session(
+    move p: Prepared,
+    options: OpenOptions,
+) -> engine.session.Session needs { std.sys.Fs } fails { world.Error } {
+    p.into_session_record(options, .None, true)?
+}
+
+pub fn Prepared.into_session_record(
+    move p: Prepared,
+    options: OpenOptions,
+    start: Option<u32>,
+    clones: bool,
+) -> engine.session.Session needs { std.sys.Fs } fails { world.Error } {
+    let clock = match try engine.session.Clock.new(options.t0) {
+        .Ok(c) => c,
+        .Err(_) => fail world.Error.new("invalid clock start ${options.t0}"),
+    }
+    let gameplay = p.layout.gameplay(p.map, clock.start, clock.now, start)?
+    let water = move p.water
+    let bodies = move p.bodies
+    let w = engine.world.World { water: move water, ..engine.world.World {} }
+    let state = engine.world.State {}
+    let dyna = world.bodies.manager(clock.start)
+    let _ = bodies.register(mut w, mut state, mut dyna)?
+    let car = load_car(p.map, p.packs, options.car, mut w, mut state)?
+    let (vehicle, effects, assets) = spawn_car(car, gameplay, clock.now, mut w, mut state, mut dyna)?
+    let models = load_models(p.packs, car, move assets, mut w, mut state)?
+    state.scene.push(gameplay.scene)
+    let ghosts = world.ghost.build_for(p.map, if clones { .Some(p.target) } else { .None })?
+    let config = engine.session.SessionConfig {
+        models,
+        manager: 0,
+        scene: 0,
+        recent_event_duration: RECENT_EVENT_DURATION_MS,
+        rules_start: gameplay.settings.start,
+        options: engine.arena.ArenaOptions.new(gameplay.settings.flags),
+        grid: engine.collision.ByteGrid {},
+        initial_pose: gameplay.initial_pose,
+        ghosts,
+    }
+    engine.session.Session {
+        world: w,
+        state,
+        vehicle,
+        dyna,
+        race: gameplay.race,
+        rng: 1,
+        config,
+        effects,
+        clock,
+        seed: options.seed,
+        input: engine.race.InputState {},
+        applied: engine.session.Controls {},
+        respawns: .None,
+    }
+}
+
+pub fn open(
+    map: gbx.map.Map,
+    ps: packs.packs.PackSet,
+    options: OpenOptions,
+) -> engine.session.Session needs { std.sys.Fs, std.sys.Env } fails { world.Error } {
+    let p = Prepared.new(map, ps)?
+    p.into_session(options)?
+}
+
+pub fn open_file(
+    map_path: str,
+    packs_dir: str,
+    options: OpenOptions,
+) -> engine.session.Session needs { std.sys.Fs, std.sys.Env } fails { world.Error } {
+    let bytes = match try std.sys.Fs.read(map_path) {
+        .Ok(b) => b,
+        .Err(_) => fail world.Error.new("reading $map_path"),
+    }
+    let map = match try gbx.map.Map.parse(bytes.view_of()) {
+        .Ok(m) => m,
+        .Err(e) => fail world.Error.new(e.msg),
+    }
+    let ps = match try packs.packs.PackSet.open(packs_dir) {
+        .Ok(p) => p,
+        .Err(e) => fail world.Error.new(e.msg),
+    }
+    open(map, ps, options)?
+}

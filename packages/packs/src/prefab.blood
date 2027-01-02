@@ -1,0 +1,494 @@
+namespace packs.prefab
+
+@derive(Eq)
+pub enum NodeLink<T> {
+    Null,
+    External(str),
+    Earlier(u32),
+    Inline(T),
+}
+
+@derive(Eq)
+pub enum Model {
+    Prefab(Box<Prefab>),
+    StaticObject(StaticObject),
+    DynaObject(DynaObject),
+    Kinematic(packs.map_model.Animation),
+    Trigger {
+        waypoint: Option<u32>,
+        shape: NodeLink<packs.surface.Surface>,
+        mergeable: bool,
+    },
+    Surface(packs.surface.Surface),
+    Other(u32),
+}
+
+@derive(Eq)
+pub struct StaticObject {
+    pub version: u32,
+    pub mesh: NodeLink<u64>,
+    pub mesh_collidable: bool,
+    pub shape: NodeLink<packs.surface.Surface>,
+}
+
+@derive(Eq)
+pub struct DynaObject {
+    pub version: u32,
+    pub mesh: NodeLink<u64>,
+    pub is_static: bool,
+    pub dyna_shape: NodeLink<packs.surface.Surface>,
+    pub static_shape: NodeLink<packs.surface.Surface>,
+    pub physics: packs.map_model.Dyna,
+}
+
+@derive(Eq)
+pub struct Ent {
+    pub model_index: u32,
+    pub model: NodeLink<Model>,
+    pub rotation: [f32; 4],
+    pub position: [f32; 3],
+    pub params: Option<(u32, Vec<u8>)>,
+    pub name: str,
+}
+
+@derive(Eq)
+pub struct Prefab {
+    pub version: u32,
+    pub url: str,
+    pub ents: Vec<Ent>,
+}
+
+// Without a chunk header, only a known model archive can establish an out-of-order node.
+pub fn is_model_header(class: u32, version: u32) -> bool {
+    (class == 0x09144000 && version == 13)
+        || (class == 0x09145000 && version >= 9 && version <= 11)
+        || (class == 0x09159000 && version <= 3)
+        || (class == 0x09179000 && version <= 2)
+}
+
+pub struct Ctx {
+    pub buf: Vec<u8>,
+    pub layout: packs.nodes.Layout,
+    pub path: str,
+}
+
+pub fn Ctx.new(buf: [u8], layout: packs.nodes.Layout, path: str) -> Ctx {
+    Ctx {
+        buf: buf.to_vec(),
+        layout: layout.clone(),
+        path: path.clone(),
+    }
+}
+
+pub fn Ctx.from_vec(move buf: Vec<u8>, move layout: packs.nodes.Layout, path: str) -> Ctx {
+    Ctx {
+        buf: move buf,
+        layout: move layout,
+        path: path.clone(),
+    }
+}
+
+pub fn Ctx.noderef<T>(
+    ctx: Ctx,
+    mut r: gbx.reader.Reader,
+    inline: |Ctx, mut gbx.reader.Reader, u32| -> T fails E,
+) -> NodeLink<T> fails { packs.Error, E } {
+    try {
+        let idx = r.u32()?
+        if idx == std.u32.MAX {
+            return .Null
+        }
+        if ctx.layout.head.refs.contains(idx) {
+            let p = match ctx.layout.head.ref_path(ctx.path, idx) {
+                .Some(s) => s,
+                .None => "<resource $idx>",
+            }
+            return .External(p)
+        }
+        let start = r.pos() + 4
+        if ctx.layout.by_start.lookup(start) is .Some(ni) {
+            if ctx.layout.nodes[ni].index == idx {
+                let class = ctx.layout.nodes[ni].class_id
+                r.skip(4)?
+                return .Inline(inline(ctx, mut r, class)?)
+            }
+        }
+        .Earlier(idx)
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+pub fn Ctx.noderef_skip(ctx: Ctx, mut r: gbx.reader.Reader) -> NodeLink<u8> fails { packs.Error } {
+    ctx.noderef(mut r) { c, mut r, _ =>
+        c.skip_node(mut r)?
+        0u8
+    }?
+}
+
+pub fn Ctx.skip_node(ctx: Ctx, mut r: gbx.reader.Reader) fails { packs.Error } {
+    let pos = r.pos()
+    let .Some(ni) = ctx.layout.by_start.lookup(pos) else {
+        fail packs.err("no node at $pos")
+    }
+    let .Some(end) = ctx.layout.nodes[ni].end else {
+        fail packs.err("cannot skip node of class ${ctx.layout.nodes[ni].class_id} archived without chunks")
+    }
+    try {
+        r.skip(end - pos)?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+}
+
+fn read_dyna_surface(c: Ctx, mut r: gbx.reader.Reader, class: u32) -> packs.surface.Surface fails { packs.Error } {
+    if class != 0x0900c000 {
+        fail packs.err("dyna shape of class $class")
+    }
+    c.surface(mut r)?
+}
+
+pub fn Ctx.dyna_object(ctx: Ctx, mut r: gbx.reader.Reader) -> DynaObject fails { packs.Error } {
+    try {
+        let version = r.u32()?
+        let is_static = r.u32()? != 0
+        let dynamize_on_spawn = r.u32()? != 0
+        let mesh = ctx.noderef(mut r) { c, mut r, class =>
+            if class != 0x090bb000 {
+                fail packs.err("dyna mesh of class $class")
+            }
+            let start = r.pos()
+            c.skip_node(mut r)?
+            start
+        }?
+        let dyna_shape = ctx.noderef(mut r) { c, mut r, class =>
+            read_dyna_surface(c, mut r, class)?
+        }?
+        let static_shape = ctx.noderef(mut r) { c, mut r, class =>
+            read_dyna_surface(c, mut r, class)?
+        }?
+        if version != 13 {
+            fail packs.err("dyna archive version $version: ${ctx.path}")
+        }
+        let _ = r.f32()?
+        let mass = r.f32()?
+        r.skip(8 + 8 + 2 + 8 + 1 + 8)?
+        let animation: Option<str> = match ctx.noderef_skip(mut r)? {
+            .Null => .None,
+            .External(p) => .Some(p),
+            _ => fail packs.err("unsupported inline legacy location animation: ${ctx.path}"),
+        }
+        let _ = r.u32()?
+        let physical_animation = r.u32()? != 0
+        if r.u32()? != std.u32.MAX {
+            fail packs.err("unsupported dyna water model: ${ctx.path}")
+        }
+        let physics = packs.map_model.Dyna {
+            dynamize_on_spawn,
+            mass,
+            animation,
+            physical_animation,
+        }
+        DynaObject {
+            version,
+            mesh,
+            is_static,
+            dyna_shape,
+            static_shape,
+            physics,
+        }
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+pub fn Ctx.surface(ctx: Ctx, mut r: gbx.reader.Reader) -> packs.surface.Surface fails { packs.Error } {
+    let (s, end) = packs.surface.read_node(ctx.buf.view_of(), r.pos()) { mut rd, _idx =>
+        if rd.peek_u32() is .Some(c) {
+            if packs.unpack.is_class(c) {
+                try {
+                    rd.skip(4)?
+                } catch {
+                    gbx.Error { msg } => fail packs.err(msg),
+                }
+                ctx.skip_node(mut rd)?
+            }
+        }
+    }?
+    try {
+        r.skip(end - r.pos())?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+    s
+}
+
+pub fn Ctx.static_object(ctx: Ctx, mut r: gbx.reader.Reader) -> StaticObject fails { packs.Error } {
+    try {
+        let version = r.u32()?
+        if version > 3 {
+            fail packs.err("static object version $version")
+        }
+        let mesh = ctx.noderef(mut r) { c, mut r, class =>
+            if class != 0x090bb000 {
+                fail packs.err("static object mesh of class $class")
+            }
+            let start = r.pos()
+            c.skip_node(mut r)?
+            start
+        }?
+        let mesh_collidable = r.u8()? != 0
+        let shape: NodeLink<packs.surface.Surface> = if mesh_collidable {
+            .Null
+        } else {
+            ctx.noderef(mut r) { c, mut r, class =>
+                if class != 0x0900c000 {
+                    fail packs.err("static object shape of class $class")
+                }
+                c.surface(mut r)?
+            }?
+        }
+        StaticObject {
+            version,
+            mesh,
+            mesh_collidable,
+            shape,
+        }
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+pub fn Ctx.model(ctx: Ctx, mut r: gbx.reader.Reader, class: u32) -> Model fails { packs.Error } {
+    try {
+        match class {
+            0x09145000 => .Prefab(Box.new(ctx.prefab(mut r)?)),
+            0x2f0ca000 => .Kinematic(packs.map_model.animation_node(mut r)?),
+            0x09159000 => .StaticObject(ctx.static_object(mut r)?),
+            0x09144000 => .DynaObject(ctx.dyna_object(mut r)?),
+            0x09178000 => {
+                let _ = r.u32()?
+                let kind = r.u32()?
+                let shape = ctx.noderef(mut r) { c, mut r, _ => c.surface(mut r)? }?
+                let _ = r.u32()?
+                .Trigger {
+                    waypoint: .Some(kind),
+                    shape,
+                    mergeable: false,
+                }
+            },
+            0x09179000 => {
+                let v = r.u32()?
+                let shape = ctx.noderef(mut r) { c, mut r, _ => c.surface(mut r)? }?
+                let mergeable = v >= 2 && r.u32()? != 0
+                .Trigger {
+                    waypoint: .None,
+                    shape,
+                    mergeable,
+                }
+            },
+            0x0917b000 => {
+                let _ = r.u32()?
+                let _ = ctx.noderef(mut r) { c, mut r, cls =>
+                    let _ = c.model(mut r, cls)?
+                    0u8
+                }?
+                .Other(0x0917b000)
+            },
+            0x0900c000 => .Surface(ctx.surface(mut r)?),
+            c => {
+                ctx.skip_node(mut r)?
+                .Other(c)
+            },
+        }
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+pub fn Ctx.item_variants(ctx: Ctx, start: u64) -> Vec<NodeLink<Model>> fails { packs.Error } {
+    try {
+        let r = gbx.reader.Reader.new(ctx.buf.view_of())
+        r.skip(start)?
+        let version = r.u32()?
+        if version > 1 {
+            fail packs.err("item variant list version $version")
+        }
+        let count = r.len()?
+        if count >= (1u64 << 16) {
+            fail packs.err("item variant count $count")
+        }
+        let variants = Vec.with_capacity<NodeLink<Model>>(count)
+        for _ in 0..count {
+            let tags = r.len()?
+            if tags >= (1u64 << 12) {
+                fail packs.err("item variant tag count $tags")
+            }
+            for _ in 0..tags {
+                let _ = r.string()?
+                let _ = r.string()?
+            }
+            variants.push(ctx.noderef(mut r) { c, mut r, class => c.model(mut r, class)? }?)
+            if version >= 1 {
+                let _ = r.u32()?
+            }
+        }
+        variants
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+pub fn Ctx.prefab(ctx: Ctx, mut r: gbx.reader.Reader) -> Prefab fails { packs.Error } {
+    try {
+        let version = r.u32()?
+        if version < 9 || version > 11 {
+            fail packs.err("prefab version $version")
+        }
+        r.skip(8)?
+        let url = r.string()?
+        let _ = r.i32()?
+        let n = r.u32()?.to_u64()
+        if n >= (1u64 << 16) {
+            fail packs.err("bad ent count $n")
+        }
+        let _ = r.i32()?
+        let ents = Vec.with_capacity<Ent>(n)
+        for _ in 0..n {
+            let .Some(model_index) = r.peek_u32() else {
+                fail packs.err("missing prefab model")
+            }
+            let model = ctx.noderef(mut r) { c, mut r, class => c.model(mut r, class)? }?
+            let rx = r.f32()?
+            let ry = r.f32()?
+            let rz = r.f32()?
+            let rw = r.f32()?
+            let rotation: [f32; 4] = [rx, ry, rz, rw]
+            let position = r.vec3()?
+            let pc = r.u32()?
+            let params: Option<(u32, Vec<u8>)> = if pc == std.u32.MAX {
+                .None
+            } else {
+                let start = r.pos()
+                skip_params(mut r, pc)?
+                .Some((pc, ctx.buf.view_of()[start..r.pos()].to_vec()))
+            }
+            let name = r.string()?
+            ents.push(Ent {
+                model_index,
+                model,
+                rotation,
+                position,
+                params,
+                name,
+            })
+        }
+        Prefab { version, url, ents }
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn skip_placement(mut r: gbx.reader.Reader) fails { packs.Error } {
+    try {
+        let _ = r.u32()?
+        let _ = r.i32()?
+        let n = r.u32()?.to_u64()
+        if n >= (1u64 << 12) {
+            fail packs.err("bad option count")
+        }
+        for _ in 0..n {
+            let k = r.u32()?.to_u64()
+            if k >= (1u64 << 12) {
+                fail packs.err("bad tag count")
+            }
+            for _ in 0..k {
+                let _ = r.string()?
+                let _ = r.string()?
+            }
+        }
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn skip_params(mut r: gbx.reader.Reader, class: u32) fails { packs.Error } {
+    try {
+        match class {
+            0x2f0a9000 => skip_placement(mut r)?,
+            0x2f0b6000 => {
+                let v = r.u32()?
+                let _ = r.f32()?
+                let _ = r.i32()?
+                let _ = r.u32()?
+                if v >= 1 {
+                    r.skip(12)?
+                    if v >= 2 {
+                        let _ = r.u32()?
+                    }
+                }
+            },
+            0x2f0c8000 => {
+                let _ = r.u32()?
+                r.skip(8 + 24)?
+            },
+            0x2f0d8000 => {
+                let _ = r.u32()?
+                let n = r.u32()?.to_u64()
+                if n >= (1u64 << 12) {
+                    fail packs.err("bad placement count")
+                }
+                for _ in 0..n {
+                    skip_placement(mut r)?
+                }
+                let k1 = r.u32()?.to_u64()
+                r.skip(2 * k1)?
+                let k2 = r.u32()?.to_u64()
+                r.skip(28 * k2)?
+            },
+            0x2f0d9000 => {
+                let _ = r.u32()?
+                let _ = r.f32()?
+            },
+            c => fail packs.err("unknown ent params class $c"),
+        }
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+pub fn read_prefab(buf: [u8], layout: packs.nodes.Layout, path: str) -> Prefab fails { packs.Error } {
+    if layout.head.class_id != 0x09145000 {
+        fail packs.err("not a prefab (class ${layout.head.class_id})")
+    }
+    let body_start = layout.head.body_start
+    let ctx = Ctx.new(buf, layout, path)
+    let r = gbx.reader.Reader.new(buf)
+    try {
+        r.skip(body_start)?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+    ctx.prefab(mut r)?
+}
+
+test "is_model_header_checks" {
+    assert is_model_header(0x09144000, 13)
+    assert !is_model_header(0x09144000, 12)
+    assert is_model_header(0x09145000, 9)
+    assert is_model_header(0x09145000, 11)
+    assert !is_model_header(0x09145000, 8)
+    assert is_model_header(0x09159000, 0)
+    assert is_model_header(0x09159000, 3)
+    assert !is_model_header(0x09159000, 4)
+    assert is_model_header(0x09179000, 2)
+    assert !is_model_header(0x09179000, 3)
+}

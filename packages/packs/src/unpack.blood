@@ -1,0 +1,543 @@
+namespace packs.unpack
+
+pub fn is_class(id: u32) -> bool {
+    (id & 0xfff) == 0 && (has_class(id) || gbx.classid.remap_class_id(id) != id)
+}
+
+pub fn is_node_class(id: u32) -> bool {
+    (id & 0x00ff_f000) != 0 && is_class(id)
+}
+
+fn u32_to_le_bytes(v: u32) -> [u8; 4] {
+    [
+        (v & 0xFF).to_u8(),
+        ((v >> 8) & 0xFF).to_u8(),
+        ((v >> 16) & 0xFF).to_u8(),
+        ((v >> 24) & 0xFF).to_u8(),
+    ]
+}
+
+fn dummy_id(raw_id: u32) -> u32 {
+    let id = gbx.classid.remap_class_id(raw_id)
+    match id {
+        0x0a003000 => 0x0a001000,
+        0x090bf000 => 0x0804b000,
+        0x0917e000 | 0x09184000 => 0x05010000,
+        0x09185000 => 0x05002000,
+        _ => {
+            let .Some(p) = class_parent(id) else {
+                assert false
+                return 0
+            }
+            match gbx.classid.archive_class_id(p) {
+                0x07031000 => 0x07001000,
+                parent => parent,
+            }
+        },
+    }
+}
+
+pub struct GbxHead {
+    pub class_id: u32,
+    pub num_nodes: u32,
+    pub body_start: u64,
+    pub refs: Set<u32>,
+    pub ref_files: Map<u32, str>,
+    pub ancestor_level: u32,
+    pub body_compressed: bool,
+}
+
+pub fn GbxHead.ref_path(h: GbxHead, own: str, index: u32) -> Option<str> {
+    let .Some(rel) = h.ref_files.lookup(index) else {
+        return .None
+    }
+    let own_bs = own.replace("/", "\\")
+    let parts = own_bs.split("\\")
+    let _ = try parts.pop()
+    for _ in 0..h.ancestor_level.to_u64() {
+        let .Ok(_) = try parts.pop() else {
+            return .None
+        }
+    }
+    let p = ""
+    for i in 0..parts.len() {
+        p.push(parts[i])
+        p.push("\\")
+    }
+    p.push(rel)
+    .Some(p)
+}
+
+fn parse_dirs(
+    mut r: gbx.reader.Reader,
+    depth: u64,
+    prefix: str,
+    mut out: Vec<str>,
+) -> bool {
+    let .Ok(n) = try r.u32() else {
+        return false
+    }
+    if n > 10_000 || depth > 32 {
+        return false
+    }
+    for _ in 0..n.to_u64() {
+        let .Ok(name) = try r.string() else {
+            return false
+        }
+        let path = "${prefix}${name}\\"
+        out.push(path.clone())
+        if !parse_dirs(mut r, depth + 1, path, mut out) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn parse_head(buf: [u8]) -> Option<Result<GbxHead, packs.Error>> {
+    let r = gbx.reader.Reader.new(buf)
+    let .Ok(magic) = try r.bytes_vec(3) else {
+        return .None
+    }
+    if magic.len() != 3 || magic[0] != 0x47 || magic[1] != 0x42 || magic[2] != 0x58 {
+        return .Some(.Err(packs.err("not a GBX file")))
+    }
+    let .Ok(version) = try r.u16() else {
+        return .None
+    }
+    if version != 6 {
+        return .Some(.Err(packs.err("GBX version $version")))
+    }
+    let .Ok(fmt) = try r.bytes_vec(4) else {
+        return .None
+    }
+    let body_compressed = fmt[2] == 0x43 // 'C'
+    let .Ok(class_id) = try r.u32() else {
+        return .None
+    }
+    let .Ok(user_u32) = try r.u32() else {
+        return .None
+    }
+    let .Ok(_) = try r.skip(user_u32.to_u64()) else {
+        return .None
+    }
+    let .Ok(num_nodes) = try r.u32() else {
+        return .None
+    }
+    let .Ok(nrefs) = try r.u32() else {
+        return .None
+    }
+    let refs = Set.new<u32>()
+    let ref_files = Map.new<u32, str>()
+    let ancestor_level: u32 = 0
+    if nrefs > 0 {
+        if nrefs > 100_000 {
+            return .Some(.Err(packs.err("bad ref count")))
+        }
+        let .Ok(al) = try r.u32() else {
+            return .None
+        }
+        ancestor_level = al
+        let folders: Vec<str> = []
+        if !parse_dirs(mut r, 0, "", mut folders) {
+            return .None
+        }
+        for _ in 0..nrefs.to_u64() {
+            let .Ok(flags) = try r.u32() else {
+                return .None
+            }
+            let name: Option<str> = if (flags & 4) != 0 {
+                let .Ok(_) = try r.u32() else {
+                    return .None
+                }
+                .None
+            } else {
+                let .Ok(s) = try r.string() else {
+                    return .None
+                }
+                .Some(s)
+            }
+            let .Ok(index) = try r.u32() else {
+                return .None
+            }
+            let _ = refs.insert(index)
+            let .Ok(_) = try r.u32() else {
+                return .None
+            }
+            if (flags & 4) == 0 {
+                let .Ok(folder_u32) = try r.u32() else {
+                    return .None
+                }
+                let folder = folder_u32.to_u64()
+                let dir: str = if folder == 0 {
+                    ""
+                } else if folder <= folders.len() {
+                    folders[folder - 1].clone()
+                } else {
+                    return .Some(.Err(packs.err("GBX folder index $folder out of range")))
+                }
+                if name is .Some(n) {
+                    ref_files.insert(index, "${dir}${n}")
+                }
+            }
+        }
+    }
+    .Some(.Ok(GbxHead {
+        class_id,
+        num_nodes,
+        body_start: r.pos(),
+        refs,
+        ref_files,
+        ancestor_level,
+        body_compressed,
+    }))
+}
+
+@derive(Eq)
+pub struct NodeEvent {
+    pub end: u64,
+    pub class_id: u32,
+    pub main: bool,
+    pub raw: Option<[u8; 4]>,
+}
+
+pub fn NodeEvent.bytes(e: NodeEvent) -> [u8; 4] {
+    match e.raw {
+        .Some(b) => b,
+        .None => u32_to_le_bytes(dummy_id(e.class_id)),
+    }
+}
+
+pub struct NodeScanner {
+    pub head: Option<GbxHead>,
+    priv seen: Set<u32>,
+    priv pos: u64,
+    priv ids: Vec<str>,
+    priv pending: Vec<NodeEvent>,
+    priv not_gbx: bool,
+}
+
+fn u32_at(b: [u8], p: u64) -> Option<u32> {
+    if p > b.len() || b.len() - p < 4 {
+        return .None
+    }
+    let v = b[p].to_u32()
+        | (b[p + 1].to_u32() << 8)
+        | (b[p + 2].to_u32() << 16)
+        | (b[p + 3].to_u32() << 24)
+    .Some(v)
+}
+
+fn find_u32_le(b: [u8], start: u64, needle: u32) -> Option<u64> {
+    let nb = u32_to_le_bytes(needle)
+    if start > b.len() || b.len() - start < 4 {
+        return .None
+    }
+    let limit = b.len() - 4
+    let i = start
+    while i <= limit {
+        if b[i] == nb[0] && b[i + 1] == nb[1] && b[i + 2] == nb[2] && b[i + 3] == nb[3] {
+            return .Some(i - start)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+pub fn new_id_at(b: [u8], p: u64) -> Option<(str, u64)> {
+    let .Some(flag) = u32_at(b, p) else { return .None }
+    if flag != 0x4000_0000 && flag != 0x8000_0000 {
+        return .None
+    }
+    let .Some(len_u32) = u32_at(b, p + 4) else { return .None }
+    let len = len_u32.to_u64()
+    if len == 0 || len > 256 {
+        return .None
+    }
+    if p + 8 > b.len() || len > b.len() - (p + 8) {
+        return .None
+    }
+    let t = b[p + 8..p + 8 + len]
+    for i in 0..t.len() {
+        let c = t[i]
+        if !(c >= 0x20 || c == 0x0A || c == 0x0D || c == 0x09) {
+            return .None
+        }
+    }
+    .Some((t.to_vec().into_str_lossy(), p + 8 + len))
+}
+
+enum Parsed {
+    No,
+    NeedMore,
+    Yes([u8; 4], u64),
+}
+
+pub fn NodeScanner.new() -> NodeScanner {
+    NodeScanner {
+        head: .None,
+        seen: Set.new<u32>(),
+        pos: 0,
+        ids: [],
+        pending: [],
+        not_gbx: false,
+    }
+}
+
+pub fn NodeScanner.default() -> NodeScanner {
+    NodeScanner.new()
+}
+
+fn NodeScanner.tuning_chunk(s: NodeScanner, b: [u8], p: u64) -> Parsed {
+    let q = p + 4
+    let .Some(v_init) = u32_at(b, q) else {
+        return .NeedMore
+    }
+    let v = v_init
+    if v == 3 {
+        q = q + 4
+        let .Some(x) = u32_at(b, q) else {
+            return .NeedMore
+        }
+        v = x
+    }
+    let name: str = if (v & 0xc000_0000) != 0 && (v & 0x3fff_ffff) == 0 {
+        match new_id_at(b, q) {
+            .Some((t, e)) => {
+                q = e
+                t
+            },
+            .None => {
+                if b.len() < q + 264 {
+                    return .NeedMore
+                } else {
+                    return .No
+                }
+            },
+        }
+    } else if (v & 0xc000_0000) != 0 && v != 0xffff_ffff {
+        let idx = (v & 0x3fff_ffff).to_u64()
+        q = q + 4
+        if idx == 0 || idx - 1 >= s.ids.len() {
+            return .No
+        }
+        s.ids[idx - 1].clone()
+    } else {
+        return .No
+    }
+    if name.len() < 4 {
+        return .No
+    }
+    let nb = std.bytes.of_str(name)
+    let tag: [u8; 4] = [nb[0], nb[1], nb[2], nb[3]]
+    if u32_at(b, p) == .Some(0x090c_9000) {
+        return .Yes(tag, q)
+    }
+    let .Some(idx) = u32_at(b, q) else {
+        return .NeedMore
+    }
+    q = q + 4
+    let in_refs = match s.head {
+        .Some(h) => h.refs.contains(idx),
+        .None => false,
+    }
+    if idx != 0xffff_ffff && !s.seen.contains(idx) && !in_refs {
+        let .Some(end_rel) = find_u32_le(b, q, 0xfacade01u32) else {
+            return .NeedMore
+        }
+        q = q + end_rel + 4
+    }
+    q = q + 4
+    if q > b.len() {
+        return .NeedMore
+    }
+    .Yes(tag, q)
+}
+
+fn starts_with_gbx(b: [u8]) -> bool {
+    b.len() >= 3 && b[0] == 0x47 && b[1] == 0x42 && b[2] == 0x58
+}
+
+pub fn NodeScanner.scan(mut s: NodeScanner, out: [u8]) -> Vec<NodeEvent> fails { packs.Error } {
+    let ev: Vec<NodeEvent> = []
+    if s.not_gbx {
+        return ev
+    }
+    if s.head is .None {
+        match parse_head(out) {
+            .None => return ev,
+            .Some(.Err(e)) => {
+                if !starts_with_gbx(out) {
+                    s.not_gbx = true
+                    return ev
+                }
+                fail e
+            },
+            .Some(.Ok(h)) => {
+                if !h.body_compressed {
+                    let .Some(first) = u32_at(out, h.body_start) else {
+                        return ev
+                    }
+                    if is_class(first & 0xffff_f000) {
+                        ev.push(NodeEvent {
+                            end: h.body_start,
+                            class_id: h.class_id,
+                            main: true,
+                            raw: .None,
+                        })
+                    }
+                }
+                s.pos = h.body_start
+                s.head = .Some(move h)
+            },
+        }
+    }
+    let body_compressed = match s.head {
+        .Some(h) => h.body_compressed,
+        .None => return ev,
+    }
+    if body_compressed {
+        return ev
+    }
+    let num_nodes = match s.head {
+        .Some(h) => h.num_nodes,
+        .None => 0,
+    }
+    while s.pos + 8 <= out.len() {
+        let p = s.pos
+        let found_pending: Option<u64> = .None
+        for i in 0..s.pending.len() {
+            if s.pending[i].end <= p {
+                found_pending = .Some(i)
+                break
+            }
+        }
+        if found_pending is .Some(idx) {
+            let .Ok(item) = try s.pending.remove(idx) else { break }
+            ev.push(item)
+            continue
+        }
+        let .Some(w) = u32_at(out, p) else { break }
+        if w == 0x0906_a001 && u32_at(out, p + 4) == .Some(1) {
+            ev.push(NodeEvent {
+                end: p + 8,
+                class_id: 0x0905_7000,
+                main: false,
+                raw: .None,
+            })
+        }
+        if w == 0x0a01_1005 {
+            let end_opt: Option<u64> = match u32_at(out, p + 4) {
+                .Some(1) => .Some(p + 8),
+                .Some(c) => {
+                    if (c & 0xffff_f000) == 0x0600_3000 {
+                        .Some(p + 4)
+                    } else {
+                        .None
+                    }
+                },
+                .None => .None,
+            }
+            if end_opt is .Some(end_pos) {
+                ev.push(NodeEvent {
+                    end: end_pos,
+                    class_id: 0x0600_3000,
+                    main: false,
+                    raw: .None,
+                })
+            }
+        }
+        if w == 0x090e_b000 || w == 0x090c_9000 {
+            match s.tuning_chunk(out, p) {
+                .NeedMore => break,
+                .Yes(name, end_pos) => {
+                    s.pending.push(NodeEvent {
+                        end: end_pos,
+                        class_id: 0,
+                        main: false,
+                        raw: .Some(name),
+                    })
+                },
+                .No => {},
+            }
+        }
+        if w == 0x4000_0000 || w == 0x8000_0000 {
+            if new_id_at(out, p) is .Some((t, _)) {
+                s.ids.push(t)
+            }
+        }
+        if w != 0 && w < num_nodes {
+            let .Some(cid) = u32_at(out, p + 4) else { break }
+            if (cid & 0xfff) == 0 && !s.seen.contains(w) {
+                let in_refs = match s.head {
+                    .Some(h) => h.refs.contains(w),
+                    .None => false,
+                }
+                if !in_refs && is_class(cid) {
+                    let chunked = match u32_at(out, p + 8) {
+                        .None => true,
+                        .Some(c) => is_class(c & 0xffff_f000),
+                    }
+                    if chunked {
+                        ev.push(NodeEvent {
+                            end: p + 8,
+                            class_id: cid,
+                            main: false,
+                            raw: .None,
+                        })
+                        let _ = s.seen.insert(w)
+                        s.pos = p + 8
+                        continue
+                    }
+                }
+            }
+        }
+        s.pos = s.pos + 1
+    }
+    while true {
+        let found: Option<u64> = .None
+        for i in 0..s.pending.len() {
+            if s.pending[i].end <= out.len() && s.pending[i].end <= s.pos + 8 {
+                found = .Some(i)
+                break
+            }
+        }
+        let .Some(idx) = found else { break }
+        let .Ok(item) = try s.pending.remove(idx) else { break }
+        ev.push(item)
+    }
+    for i in 0..ev.len() {
+        if ev[i].raw is .None {
+            let remapped = gbx.classid.remap_class_id(ev[i].class_id)
+            if !has_class(remapped) {
+                fail packs.err("unsupported node class ${ev[i].class_id} at ${ev[i].end}")
+            }
+        }
+    }
+    ev
+}
+
+pub fn unpack(pak: packs.pak.Pak, i: u64) -> Vec<u8> needs { std.sys.Fs } fails { packs.Error } {
+    let d = packs.pak.FileDecoder.new(pak, i)?
+    if !d.is_encrypted() || d.entry.dont_use_dummy_write() {
+        while !d.done() {
+            let _ = d.pull(1u64 << 20)?
+        }
+        return d.output().to_vec()
+    }
+    let compressed = d.entry.is_compressed()
+    let s = NodeScanner.new()
+    while !d.done() {
+        let n = if compressed { 0 } else { 256 - (d.delivered() % 256) }
+        try {
+            let _ = d.pull(n)?
+        } catch {
+            packs.Error { msg } => fail packs.err("file $i (${pak.file_path(i)}): $msg"),
+        }
+        let events = s.scan(d.output())?
+        for ei in 0..events.len() {
+            let b = events[ei].bytes()
+            d.dummy_write(b)
+        }
+    }
+    d.output().to_vec()
+}

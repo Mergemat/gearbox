@@ -1,0 +1,177 @@
+namespace engine.ghost
+
+@derive(Copy, Eq, Show)
+pub enum PlaybackTarget {
+    Client,
+}
+
+pub fn PlaybackTarget.default() -> PlaybackTarget {
+    PlaybackTarget.Client
+}
+
+pub fn PlaybackTarget.sample_sin_cos(t: PlaybackTarget, angle: f32) -> (f32, f32) {
+    match t {
+        .Client => sin_cos(angle),
+    }
+}
+
+fn PlaybackTarget.acos(t: PlaybackTarget, x: f32) -> f32 {
+    match t {
+        .Client => acos(x),
+    }
+}
+
+fn PlaybackTarget.sin(t: PlaybackTarget, angle: f32) -> f32 {
+    match t {
+        .Client => sin_cos(angle).0,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Sample {
+    pub time_ms: i32 = 0,
+    pub sequence: u8 = 0,
+    pub contact: engine.vehicle.ghost.Contact = engine.vehicle.ghost.Contact {},
+}
+
+@derive(Copy, Eq, Show)
+pub struct CloneConfig {
+    pub start: f32 = 0.0,
+    pub speed: f32 = 1.0,
+}
+
+@derive(Eq, Show)
+pub struct Track {
+    pub samples: Vec<Sample> = [],
+    pub start_ms: i32 = 0,
+    pub end_ms: i32 = 0,
+}
+
+@derive(Eq, Show)
+pub struct Playback {
+    pub target: PlaybackTarget = PlaybackTarget.Client,
+    pub tracks: Vec<Track> = [],
+    pub clones: Vec<CloneConfig> = [],
+}
+
+pub fn Playback.default() -> Playback {
+    Playback {}
+}
+
+pub fn Playback.contacts(p: Playback, time: f32) -> Vec<engine.vehicle.ghost.Contact> {
+    let out: Vec<engine.vehicle.ghost.Contact> = []
+    for clone in p.clones {
+        if time < clone.start {
+            continue
+        }
+        let local = std.f32.max((time - clone.start) * clone.speed, 0.0)
+        let ms = ((local.to_f64() * 1000000000.0).to_i64() / 1000000).to_i32()
+        for track in p.tracks {
+            if ms < track.start_ms || track.end_ms < ms {
+                continue
+            }
+            if track.sample(ms, local, p.target) is .Some(c) {
+                let contact = c
+                contact.velocity = contact.velocity.scale(clone.speed)
+                out.push(contact)
+            }
+        }
+    }
+    out
+}
+
+fn partition_point_samples(samples: [Sample], ms: i32) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = samples.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if samples[mid].time_ms <= ms {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+fn Track.sample(track: Track, ms: i32, time: f32, target: PlaybackTarget) -> Option<engine.vehicle.ghost.Contact> {
+    if track.samples.is_empty() {
+        return .None
+    }
+    let last = track.samples.len() - 1
+    let pp = partition_point_samples(track.samples.view_of(), ms)
+    let b_idx = if pp < last { pp } else { last }
+    let a_idx = if track.samples[b_idx].time_ms > ms {
+        if b_idx > 0 { b_idx - 1 } else { 0 }
+    } else {
+        b_idx
+    }
+    let prev_idx = if a_idx > 0 { a_idx - 1 } else { 0 }
+    let next_idx = if b_idx + 1 < last { b_idx + 1 } else { last }
+    let p = track.samples[prev_idx]
+    let a = track.samples[a_idx]
+    let b = track.samples[b_idx]
+    let n = track.samples[next_idx]
+    if a.sequence != b.sequence {
+        return .Some(b.contact)
+    }
+    let k: f32 = if a.time_ms == b.time_ms {
+        0.0
+    } else {
+        (time - a.time_ms.to_f32() * 0.001) / ((b.time_ms - a.time_ms).to_f32() * 0.001)
+    }
+    let ap = a.contact.pose.pos
+    let bp = b.contact.pose.pos
+    let position = bp.sub(ap).scale(k).add(ap)
+    if p.sequence == b.sequence && a.sequence == b.sequence && n.sequence == b.sequence {
+        let da = bp.sub(p.contact.pose.pos).scale(0.5)
+        let db = n.contact.pose.pos.sub(ap).scale(0.5)
+        let k2 = k * k
+        let k3 = k2 * k
+        let px = (((bp.x - ap.x) * 3.0 - (da.x + da.x)) - db.x) * k2 + (da.x * k + ap.x) + ((ap.x - bp.x) + (ap.x - bp.x) + da.x + db.x) * k3
+        let py = (((bp.y - ap.y) * 3.0 - (da.y + da.y)) - db.y) * k2 + (da.y * k + ap.y) + ((ap.y - bp.y) + (ap.y - bp.y) + da.y + db.y) * k3
+        let pz = (((bp.z - ap.z) * 3.0 - (da.z + da.z)) - db.z) * k2 + (da.z * k + ap.z) + ((ap.z - bp.z) + (ap.z - bp.z) + da.z + db.z) * k3
+        position = engine.math.Vec3.new(px, py, pz)
+    }
+    .Some(engine.vehicle.ghost.Contact {
+        pose: engine.math.Iso.new(rotation(a.contact.pose.rot, b.contact.pose.rot, k, target), position),
+        velocity: b.contact.velocity.sub(a.contact.velocity).scale(k).add(a.contact.velocity),
+    })
+}
+
+fn rotation(a: engine.math.Mat3, b: engine.math.Mat3, k: f32, target: PlaybackTarget) -> engine.math.Mat3 {
+    let original = engine.math.Quat.from_mat3(a).to_array()
+    let qa = original
+    let qb = engine.math.Quat.from_mat3(b).to_array()
+    let dot = ((qa[2] * qb[2] + qb[1] * qa[1]) + qa[3] * qb[3]) + qa[0] * qb[0]
+    if dot < 0.0 {
+        dot = -dot
+        qa = [-qa[0], -qa[1], -qa[2], -qa[3]]
+    }
+    let left = 1.0 - k
+    let right = k
+    if 0.00001 < std.f32.max(std.f32.abs(k), std.f32.abs(left)) * (1.0 - dot) {
+        let angle = target.acos(dot)
+        let sin = target.sin(angle)
+        if 0.00001 <= std.f32.abs(sin) {
+            let inv = 1.0 / sin
+            left = target.sin(angle * left) * inv
+            right = target.sin(angle * right) * inv
+        }
+    }
+    let q: [f32; 4] = [
+        right * qb[0] + left * qa[0],
+        right * qb[1] + left * qa[1],
+        right * qb[2] + left * qa[2],
+        right * qb[3] + left * qa[3],
+    ]
+    let close = true
+    for i in 0..4u64 {
+        let lim = std.f32.max(std.f32.max(std.f32.abs(original[i]), std.f32.abs(q[i])), 1.0) * 0.00001
+        if std.f32.abs(original[i] - q[i]) > lim {
+            close = false
+            break
+        }
+    }
+    if close { a } else { engine.math.Quat.from_array(q).to_mat3() }
+}

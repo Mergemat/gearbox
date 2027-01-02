@@ -1,0 +1,103 @@
+namespace engine.vehicle.forces
+
+const WATER_WHEEL_HALF_PI: f32 = 1.5707964
+
+pub fn wheel_forces(
+    vehicle: engine.vehicle.Vehicle,
+    mut dyna: engine.dyna.Dyna,
+    step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    world: engine.world.World,
+    fraction: f32,
+) {
+    let wheel_count = geometry.wheels.len()
+    let inverse_count = 1.0 / wheel_count.to_f32()
+    let index: u64 = 0
+    while index < wheel_count {
+        let definition = geometry.wheels[index]
+        index = index + 1
+        let orientation = vehicle.quat
+        let rotated_anchor = orientation.rotate(definition.anchor)
+        let y = rotated_anchor.y + vehicle.pos.y
+        let x = rotated_anchor.x + vehicle.pos.x
+        let z = rotated_anchor.z + vehicle.pos.z
+        let lo = y - definition.radius
+        let span = (y + definition.radius) - lo
+        let q = engine.water.query(world.water, engine.math.Vec3.new(x, lo, z), span, true)
+        if !q.hit {
+            continue
+        }
+        let vel = body_velocity_at(dyna, step, engine.math.Vec3.new(x, y, z))
+        let vx = vel.x
+        let vy = vel.y
+        let vz = vel.z
+        let vx2 = vx * vx
+        let vz2 = vz * vz
+        let speed_lift = tuning.water_lift_by_speed.eval(std.f32.sqrt(vx2 + vz2) * KMH)
+        let vertical_lift = tuning.water_lift_by_vertical_speed.eval(vy * KMH)
+        let forward_axis = orientation.rotate(engine.math.Vec3.new(0.0, 0.0, 1.0))
+        let l2 = (vy * vy + vx2) + vz2
+        let nx = vx
+        let ny = vy
+        let nz = vz
+        if l2 > TINY && std.f32.MAX > l2 {
+            let k = 1.0 / std.f32.sqrt(l2)
+            nx = k * vx
+            ny = vy * k
+            nz = vz * k
+        }
+        let dot = (ny * forward_axis.y + nx * forward_axis.x) + nz * forward_axis.z
+        let heading_lift = tuning.water_lift_by_heading.eval(dot * (vehicle.controls.gas - vehicle.controls.brake))
+        let up = heading_lift * (vertical_lift * speed_lift) * fraction * inverse_count
+        let inverse_orientation = engine.math.Quat.new(orientation.w, -orientation.x, -orientation.y, -orientation.z)
+        body_add_local_force(mut dyna, step, inverse_orientation.rotate(engine.math.Vec3.new(0.0, up, 0.0)))
+        let speed_drag = tuning.water_wheel_drag.eval(std.f32.sqrt(l2) * KMH)
+        let immersion_drag = engine.math.fast_exp2(
+            engine.math.fast_log2(vehicle.immersion) * tuning.water_drag_immersion_power,
+        )
+        let drag_scale = speed_drag * (-fraction) * inverse_count * immersion_drag
+        let drag_force = inverse_orientation.rotate(
+            engine.math.Vec3.new(drag_scale * vx, drag_scale * vy, drag_scale * vz),
+        )
+        let inverse_dt = 1.0 / step.dt
+        body_add_local_force(
+            mut dyna,
+            step,
+            engine.math.Vec3.new(
+                drag_force.x * inverse_dt,
+                drag_force.y * inverse_dt,
+                drag_force.z * inverse_dt,
+            ),
+        )
+        let steers = definition.steers && !vehicle_has_effect_flag(vehicle, 8)
+        let steering_angle: f32 = if steers { -vehicle.steering * WATER_WHEEL_HALF_PI } else { 0.0 }
+        let steering_rotation = engine.math.Quat.about_y(steering_angle)
+        let side_axis = steering_rotation.rotate(engine.math.Vec3.new(1.0, 0.0, 0.0))
+        let steer_forward_axis = steering_rotation.rotate(engine.math.Vec3.new(0.0, 0.0, 1.0))
+        let l0 = step.local_velocity.x
+        let l1 = step.local_velocity.y
+        let l2_vel = step.local_velocity.z
+        let side = (side_axis.y * l1 + side_axis.x * l0) + side_axis.z * l2_vel
+        let ll = (l1 * l1 + l0 * l0) + l2_vel * l2_vel
+        let abs_side = std.f32.abs(side * KMH)
+        let velocity_direction = if ll > TINY && std.f32.MAX > ll {
+            let k = 1.0 / std.f32.sqrt(ll)
+            engine.math.Vec3.new(l0 * k, l1 * k, l2_vel * k)
+        } else {
+            engine.math.Vec3.new(l0, l1, l2_vel)
+        }
+        let lateral_response = tuning.water_lateral_force.eval(abs_side)
+        let forward_force = lateral_response * abs_side * inverse_count
+        let forward_drag = steer_forward_axis.scale(forward_force)
+        let k = (if (std.f32.to_bits(side) >> 31) != 0 { 1.0 } else { -1.0 }) * forward_force
+        let side_drag = side_axis.scale(k)
+        let backward_drag = ((side_drag.y + forward_drag.y) * velocity_direction.y
+            + (side_drag.x + forward_drag.x) * velocity_direction.x)
+            + (side_drag.z + forward_drag.z) * velocity_direction.z
+        let neg_backward_drag = -engine.math.maxss(backward_drag, 0.0)
+        body_add_local_force(mut dyna, step, velocity_direction.scale(neg_backward_drag))
+        body_add_local_force(mut dyna, step, forward_drag)
+        body_add_local_force(mut dyna, step, side_drag)
+    }
+}

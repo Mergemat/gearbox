@@ -1,0 +1,491 @@
+namespace packs.catalog
+
+@derive(Eq)
+pub struct Block {
+    pub name: Option<str> = .None,
+    pub path: str = "",
+    pub class_id: u32 = 0,
+    pub waypoint: Option<str> = .None,
+    pub no_respawn: bool = false,
+    pub variants: Vec<Variant> = [],
+    pub material_modifier: Option<str> = .None,
+    pub material_modifier2: Option<str> = .None,
+    pub clip_type: u32 = 0,
+    pub symmetrical_clip: Option<str> = .None,
+}
+
+@derive(Eq)
+pub struct Variant {
+    pub ground: bool = false,
+    pub index: u64 = 0,
+    pub mobils: Vec<Vec<Mobil>> = [],
+    pub units: Vec<[i32; 3]> = [],
+    pub unit_clips: Vec<Vec<str>> = [],
+    pub waypoint_trigger: Option<str> = .None,
+    pub waypoint_trigger_surface: Option<u64> = .None,
+}
+
+@derive(Eq)
+pub struct Mobil {
+    pub prefab: Option<str> = .None,
+    pub geom_translation: Option<[f32; 3]> = .None,
+    pub geom_rotation: Option<[f32; 3]> = .None,
+}
+
+@derive(Eq)
+pub enum EntModel {
+    None,
+    Prefab(str),
+    Static {
+        shape: Option<u64>,
+        mesh_collidable: bool,
+        source: Option<str>,
+    },
+    Surface(u64),
+    Trigger {
+        waypoint: Option<u32>,
+        shape: Option<u64>,
+        mergeable: bool,
+        loc: Option<[f32; 12]>,
+    },
+    BlockTrigger {
+        waypoint: Option<u32>,
+        shape: u64,
+    },
+    Dyna {
+        dyna_shape: Option<u64>,
+        static_shape: Option<u64>,
+        is_static: bool,
+        source: Option<str>,
+    },
+    Other {
+        class_id: Option<u32>,
+        path: Option<str>,
+    },
+    Vehicle {
+        physics: str,
+        visual: str,
+    },
+}
+
+@derive(Eq)
+pub struct Ent {
+    pub model: EntModel = EntModel.None,
+    pub rotation: [f32; 4] = [0.0, 0.0, 0.0, 1.0],
+    pub position: [f32; 3] = [0.0, 0.0, 0.0],
+    pub params_class: Option<u32> = .None,
+    pub name: str = "",
+}
+
+pub fn Ent.identity(move model: EntModel) -> Ent {
+    Ent {
+        model: move model,
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        position: [0.0, 0.0, 0.0],
+        params_class: .None,
+        name: "",
+    }
+}
+
+@derive(Eq)
+pub struct Prefab {
+    pub ents: Vec<Ent> = [],
+}
+
+pub fn Prefab.default() -> Prefab {
+    Prefab { ents: [] }
+}
+
+@derive(Eq)
+pub struct SurfaceInfo {
+    pub source: str = "",
+    pub materials: Vec<Option<str>> = [],
+    pub extra_refs: u32 = 0,
+    pub tree: Option<packs.veget.Params> = .None,
+}
+
+@derive(Eq)
+pub struct Modifier {
+    pub skin: Option<str> = .None,
+    pub folder: str = "",
+    pub skinned: Vec<(str, str)> = [],
+}
+
+@derive(Eq)
+pub struct Decoration {
+    pub name: str = "",
+    pub map: Option<str> = .None,
+    pub collection: Option<str> = .None,
+    pub size: [i32; 3] = [0, 0, 0],
+    pub map_size: Option<[i32; 3]> = .None,
+    pub blocks: Vec<(str, u8, [i32; 3], u32)> = [],
+    pub level0: Option<u32> = .None,
+}
+
+pub fn Decoration.default() -> Decoration {
+    Decoration {}
+}
+
+@derive(Eq)
+pub struct Item {
+    pub models: Vec<EntModel> = [],
+    pub variants: Vec<Vec<EntModel>> = [],
+    pub material_modifier: Option<str> = .None,
+}
+
+pub fn Item.default() -> Item {
+    Item {}
+}
+
+pub fn Item.models_for(it: Item, variant: u64) -> [EntModel] from { it } {
+    if it.variants.is_empty() {
+        it.models.view_of()
+    } else if variant < it.variants.len() {
+        it.variants[variant].view_of()
+    } else {
+        it.variants[0].view_of()
+    }
+}
+
+@derive(Eq)
+pub struct Index {
+    pub blocks: Map<str, Block> = Map.new(),
+    pub custom_blocks: Map<str, Option<Block>> = Map.new(),
+    pub prefabs: Map<str, Prefab> = Map.new(),
+    pub surfaces: Vec<SurfaceInfo> = [],
+    pub materials: Map<str, (u8, u8)> = Map.new(),
+    pub modifiers: Map<str, Modifier> = Map.new(),
+    pub items: Map<str, Item> = Map.new(),
+    pub decorations: Map<str, Decoration> = Map.new(),
+    pub collection_modifiers: Map<str, str> = Map.new(),
+    pub errors: Vec<str> = [],
+}
+
+pub fn Index.default() -> Index {
+    Index {}
+}
+
+@derive(Eq)
+pub struct Catalog {
+    pub index: Index = Index {},
+    pub surfaces: Vec<packs.surface.Surface> = [],
+}
+
+pub fn Catalog.default() -> Catalog {
+    Catalog {}
+}
+
+pub fn Catalog.push_surface(
+    mut cat: Catalog,
+    move surface: packs.surface.Surface,
+    source: str,
+    head: packs.unpack.GbxHead,
+    own: str,
+) -> u64 {
+    let materials = Vec.with_capacity<Option<str>>(surface.materials.len())
+    for i in 0..surface.materials.len() {
+        let m: Option<str> = match surface.materials[i] {
+            .Material(idx) => head.ref_path(own, idx),
+            .SurfaceId(_) => .None,
+        }
+        materials.push(m)
+    }
+    let index = cat.surfaces.len()
+    cat.surfaces.push(move surface)
+    cat.index.surfaces.push(SurfaceInfo {
+        source: source.clone(),
+        materials: move materials,
+        extra_refs: 0,
+        tree: .None,
+    })
+    index
+}
+
+@derive(Eq, Hash)
+struct NodeKey {
+    path: str,
+    index: u32,
+}
+
+@derive(Copy, Eq, Hash)
+struct VariantKey {
+    ground: bool,
+    index: u64,
+}
+
+struct Crawler {
+    set: packs.embedded.Source,
+    cat: Catalog,
+    prefab_queue: Vec<str>,
+    prefab_head: u64,
+    seen_prefabs: Set<str>,
+    seen_modifiers: Set<str>,
+    reading_blocks: Set<str>,
+    reading_models: Set<NodeKey>,
+    shape_files: Map<str, Option<u64>>,
+    static_files: Map<str, StaticFile>,
+    shared_statics: Map<NodeKey, EntModel>,
+    shared_models: Map<NodeKey, EntModel>,
+    id_base: u64,
+}
+
+fn Crawler.new(move set: packs.embedded.Source, id_base: u64) -> Crawler {
+    Crawler {
+        set: move set,
+        cat: Catalog.default(),
+        prefab_queue: [],
+        prefab_head: 0,
+        seen_prefabs: Set.new(),
+        seen_modifiers: Set.new(),
+        reading_blocks: Set.new(),
+        reading_models: Set.new(),
+        shape_files: Map.new(),
+        static_files: Map.new(),
+        shared_statics: Map.new(),
+        shared_models: Map.new(),
+        id_base,
+    }
+}
+
+fn Crawler.reuse(mut c: Crawler, known: Index) {
+    let pkeys = known.prefabs.keys_view()
+    for i in 0..pkeys.len() {
+        let _ = c.seen_prefabs.insert(packs.packs.path_key(pkeys[i]))
+    }
+    for i in 0..known.surfaces.len() {
+        let s = known.surfaces[i]
+        if !s.source.contains("#") {
+            c.shape_files.insert(packs.packs.path_key(s.source), .Some(i))
+        }
+    }
+    for i in 0..pkeys.len() {
+        if known.prefabs.get_view(pkeys[i]) is .Some(p) {
+            for j in 0..p.ents.len() {
+                let e = p.ents[j]
+                if e.model is .Static { source: .Some(s), shape: _, mesh_collidable: _ } {
+                    c.static_files.insert(packs.packs.path_key(s.clone()), StaticFile.Model(e.model.clone()))
+                }
+            }
+        }
+    }
+    c.cat.index.modifiers = known.modifiers.clone()
+    c.cat.index.materials = known.materials.clone()
+}
+
+fn Crawler.read(
+    c: Crawler,
+    path: str,
+) -> (Vec<u8>, packs.nodes.Layout) needs { std.sys.Fs } fails { packs.Error } {
+    let buf = c.set.read_path(path)?
+    let l = packs.nodes.layout(buf.view_of())?
+    (buf, l)
+}
+
+fn Crawler.add_surface(
+    mut c: Crawler,
+    move s: packs.surface.Surface,
+    source: str,
+    head: packs.unpack.GbxHead,
+    own: str,
+) -> u64 {
+    c.id_base + c.cat.push_surface(move s, source, head, own)
+}
+
+fn Crawler.enqueue(mut c: Crawler, path: str) {
+    if c.seen_prefabs.insert(packs.packs.path_key(path)) {
+        c.prefab_queue.push(path.clone())
+    }
+}
+
+fn Crawler.finish(move c: Crawler, extra_materials: [str]) -> Catalog needs { std.sys.Fs } {
+    while c.prefab_head < c.prefab_queue.len() {
+        let p = c.prefab_queue[c.prefab_head].clone()
+        c.prefab_head = c.prefab_head + 1
+        let res: Result<(), packs.Error> = try { c.prefab(p)?; () }
+        if res is .Err(e) {
+            c.cat.index.errors.push("$p: ${e.msg}")
+        }
+    }
+    let materials: Vec<str> = []
+    for i in 0..c.cat.index.surfaces.len() {
+        let mats = c.cat.index.surfaces[i].materials
+        for j in 0..mats.len() {
+            if mats[j] is .Some(m) {
+                materials.push(m.clone())
+            }
+        }
+    }
+    for i in 0..materials.len() {
+        c.material(materials[i])
+    }
+    for i in 0..extra_materials.len() {
+        c.material(extra_materials[i])
+    }
+    c.cat
+}
+
+fn hex_lower_u64(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    if v == 0 {
+        return "0"
+    }
+    let rev: Vec<u8> = []
+    let x = v
+    while x > 0 {
+        rev.push(digits.byte(x & 15))
+        x = x >> 4
+    }
+    let out = Vec.with_capacity<u8>(rev.len())
+    let i = rev.len()
+    while i > 0 {
+        i = i - 1
+        out.push(rev[i])
+    }
+    out.into_str_lossy()
+}
+
+fn hex_lower_u64_padded16(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = Vec.with_capacity<u8>(16)
+    let shift: u64 = 60
+    for _ in 0..16u64 {
+        out.push(digits.byte((v >> shift) & 15))
+        if shift >= 4 {
+            shift = shift - 4
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub fn crawl(
+    set: packs.packs.PackSet,
+    paks: [str],
+) -> Catalog needs { std.sys.Fs } fails { packs.Error } {
+    let c = Crawler.new(packs.embedded.Source.Packs(set.clone()), 0)
+    let block_files: Vec<str> = []
+    let item_files: Vec<str> = []
+    let material_files: Vec<str> = []
+    let decoration_files: Vec<str> = []
+    let collection_files: Vec<str> = []
+    let all_files = set.files()
+    for fi in 0..all_files.len() {
+        let (r, f) = all_files[fi]
+        let .Ok(name) = try std.path.file_name(set.paks[r.pak].path) else {
+            continue
+        }
+        let pname = std.text.ascii_lower_str(name)
+        let matched = false
+        for pi in 0..paks.len() {
+            if pname.contains(paks[pi]) {
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            continue
+        }
+        let fp = set.paks[r.pak].file_path(r.file)
+        if packs.blockinfo.is_block_info(f.class_id) {
+            block_files.push(fp)
+            continue
+        }
+        let lower = std.text.ascii_lower_str(fp)
+        if f.class_id == 0x2e002000 && lower.ends_with(".item.gbx") {
+            item_files.push(fp)
+        } else if f.class_id == 0x09079000 && lower.ends_with(".material.gbx") {
+            material_files.push(fp)
+        } else if f.class_id == 0x03038000 && lower.ends_with(".decoration.gbx") {
+            decoration_files.push(fp)
+        } else if f.class_id == 0x03033000 && lower.ends_with(".collection.gbx") {
+            collection_files.push(fp)
+        }
+    }
+    for ci in 0..collection_files.len() {
+        let path = collection_files[ci]
+        let .Ok(buf) = try set.read_path(path) else {
+            continue
+        }
+        let head = match packs.unpack.parse_head(buf.view_of()) {
+            .Some(.Ok(h)) => h,
+            _ => continue,
+        }
+        let ref_keys = head.ref_files.keys_view().to_vec()
+        ref_keys.sort()
+        let modifier_opt: Option<str> = .None
+        for ri in 0..ref_keys.len() {
+            if head.ref_path(path, ref_keys[ri]) is .Some(p) {
+                if std.text.ascii_lower_str(p).ends_with(".terrainmodifier.gbx") {
+                    modifier_opt = .Some(p)
+                    break
+                }
+            }
+        }
+        if modifier_opt is .Some(m) {
+            c.modifier(m)
+            c.cat.index.collection_modifiers.insert(packs.packs.block_name(path), m)
+        }
+    }
+    for di in 0..decoration_files.len() {
+        let path = decoration_files[di]
+        let res: Result<Decoration, packs.Error> = try decoration(set, path)
+        match res {
+            .Ok(d) => c.cat.index.decorations.insert(path.clone(), d),
+            .Err(e) => c.cat.index.errors.push("$path: ${e.msg}"),
+        }
+    }
+    for bi in 0..block_files.len() {
+        let path = block_files[bi]
+        let res: Result<Block, packs.Error> = try c.block(path)
+        match res {
+            .Ok(block) => c.cat.index.blocks.insert(path.clone(), block),
+            .Err(e) => c.cat.index.errors.push("$path: ${e.msg}"),
+        }
+    }
+    for ii in 0..item_files.len() {
+        let path = item_files[ii]
+        let res: Result<Item, packs.Error> = try c.item(path)
+        match res {
+            .Ok(it) => {
+                if it.material_modifier is .Some(modifier) {
+                    c.modifier(modifier)
+                }
+                c.cat.index.items.insert(path.clone(), it)
+            },
+            .Err(e) => c.cat.index.errors.push("$path: ${e.msg}"),
+        }
+    }
+    c.finish(material_files.view_of())
+}
+
+pub fn crawl_embedded(
+    src: packs.embedded.Source,
+    items: [(str, str)],
+    known: Index,
+    id_base: u64,
+) -> Catalog needs { std.sys.Fs } {
+    let c = Crawler.new(src.clone(), id_base)
+    c.reuse(known)
+    for i in 0..items.len() {
+        let (key, path) = items[i]
+        let cb_res: Result<bool, packs.Error> = try c.custom_block(key, path, known, items)
+        match cb_res {
+            .Ok(true) => continue,
+            .Ok(false) => {},
+            .Err(e) => {
+                c.cat.index.errors.push("$path: ${e.msg}")
+                continue
+            },
+        }
+        let it_res: Result<Item, packs.Error> = try c.item(path)
+        match it_res {
+            .Ok(it) => c.cat.index.items.insert(key.clone(), it),
+            .Err(e) => c.cat.index.errors.push("$path: ${e.msg}"),
+        }
+    }
+    let catalog = c.finish([])
+    let mkeys = known.modifiers.keys_view()
+    for i in 0..mkeys.len() {
+        let _ = catalog.index.modifiers.remove(mkeys[i])
+    }
+    catalog
+}

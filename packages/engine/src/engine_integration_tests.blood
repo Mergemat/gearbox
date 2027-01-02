@@ -1,0 +1,373 @@
+namespace engine.tests
+
+test "reused_records_follow_item_order_and_entry_ranges" {
+    let world = engine.world.World {}
+    let state = engine.world.State {}
+    let handles = engine.dyna.Handles.default()
+    let a = engine.math.Aabb.new(engine.math.VEC3_ZERO, engine.math.Vec3.new(1.0, 2.0, 3.0))
+    let b = engine.math.Aabb.new(engine.math.Vec3.new(3.0, 2.0, 1.0), engine.math.VEC3_ZERO)
+    state.shape_entry = [
+        engine.collision.ShapeEntry { bounds: engine.math.AABB_EMPTY, ..engine.collision.ShapeEntry {} },
+        engine.collision.ShapeEntry { bounds: a, ..engine.collision.ShapeEntry {} },
+        engine.collision.ShapeEntry { bounds: b, ..engine.collision.ShapeEntry {} },
+    ]
+    state.dynamic_item = [
+        engine.collision.DynamicItem { layer: 21, body: std.u32.MAX, entry_count: 2, ..engine.collision.DynamicItem {} },
+        engine.collision.DynamicItem { layer: 2, body: std.u32.MAX, ..engine.collision.DynamicItem {} },
+    ]
+    state.collision_world.push(engine.collision.CollisionWorld {
+        discrete_items: [engine.ids.DynamicItemId.new(0), engine.ids.DynamicItemId.new(1)],
+        shape_entries: engine.collision.RangeU32.new(1, 3),
+        ..engine.collision.CollisionWorld {}
+    })
+    let collision = engine.collision.DynaCollision { world: move world, state: move state, manager: 0 }
+    let records: Vec<engine.dyna.solver.CollisionRecord> = []
+    let empty_bodies: Vec<engine.dyna.Body> = []
+    collision.cache_into(handles, empty_bodies.view_of(), mut records)
+    assert records[0].boxes.len() == 2
+    assert records[0].boxes[0] == a
+    assert records[0].boxes[1] == b
+    collision.state.collision_world[0].discrete_items.swap(0, 1)
+    collision.state.dynamic_item[0].entry_start = 1
+    collision.state.dynamic_item[0].entry_count = 1
+    collision.cache_into(handles, empty_bodies.view_of(), mut records)
+    assert records[0].class == 2
+    assert records[0].boxes.is_empty()
+    assert records[1].class == 21
+    assert records[1].boxes.len() == 1
+    assert records[1].boxes[0] == b
+    collision.state.collision_world[0].discrete_items.clear()
+    collision.cache_into(handles, empty_bodies.view_of(), mut records)
+    assert records.is_empty()
+}
+
+fn body_state_bits(v: engine.dyna.BodyState) -> ([u32; 12], [u32; 4], [u32; 3], [u32; 3]) {
+    let p = v.pose().to_array()
+    let q = v.quat.to_array()
+    let vel = v.vel.to_array()
+    let ang = v.ang_vel.to_array()
+    (
+        [
+            std.f32.to_bits(p[0]), std.f32.to_bits(p[1]), std.f32.to_bits(p[2]), std.f32.to_bits(p[3]),
+            std.f32.to_bits(p[4]), std.f32.to_bits(p[5]), std.f32.to_bits(p[6]), std.f32.to_bits(p[7]),
+            std.f32.to_bits(p[8]), std.f32.to_bits(p[9]), std.f32.to_bits(p[10]), std.f32.to_bits(p[11]),
+        ],
+        [std.f32.to_bits(q[0]), std.f32.to_bits(q[1]), std.f32.to_bits(q[2]), std.f32.to_bits(q[3])],
+        [std.f32.to_bits(vel[0]), std.f32.to_bits(vel[1]), std.f32.to_bits(vel[2])],
+        [std.f32.to_bits(ang[0]), std.f32.to_bits(ang[1]), std.f32.to_bits(ang[2])],
+    )
+}
+
+fn iso_bits(v: engine.math.Iso) -> [u32; 12] {
+    let p = v.to_array()
+    [
+        std.f32.to_bits(p[0]), std.f32.to_bits(p[1]), std.f32.to_bits(p[2]), std.f32.to_bits(p[3]),
+        std.f32.to_bits(p[4]), std.f32.to_bits(p[5]), std.f32.to_bits(p[6]), std.f32.to_bits(p[7]),
+        std.f32.to_bits(p[8]), std.f32.to_bits(p[9]), std.f32.to_bits(p[10]), std.f32.to_bits(p[11]),
+    ]
+}
+
+test "shared_motion_keeps_independent_translations_and_rotation_bits" {
+    let dyna = engine.dyna.Dyna.default()
+    let state = engine.world.State {}
+    let world = engine.world.World {}
+    let curve = engine.dyna.kinematic.MotionCurve {
+        segments: [engine.dyna.kinematic.Segment {
+            easing: engine.dyna.kinematic.Easing.Linear,
+            reversed: 0,
+            duration: 800,
+        }],
+        cached_duration: 0,
+    }
+    let angles: [f32; 2] = [0.0, 90.0]
+    for ai in 0..2u64 {
+        let motion = engine.dyna.kinematic.Motion {}
+        motion.model.translation = curve.clone()
+        motion.model.translation_end = 10.0
+        motion.model.rotation = curve.clone()
+        motion.model.rotation_axis = 1
+        motion.model.rotation_end = angles[ai]
+        dyna.animations.push(move motion)
+    }
+    let turned = engine.math.Quat.about_y(0.7).to_mat3()
+    let signed = engine.math.MAT3_IDENTITY
+    signed.rows[0].y = -0.0
+    let setups: [(u32, engine.math.Mat3); 6] = [
+        (0, engine.math.MAT3_IDENTITY),
+        (0, signed),
+        (1, signed),
+        (1, signed),
+        (1, turned),
+        (1, turned),
+    ]
+    for si in 0..6u64 {
+        let animation = setups[si].0
+        let rot = setups[si].1
+        let body = dyna.handles.take()
+        let item = engine.ids.DynamicItemId.new(state.dynamic_item.len().to_u32())
+        let placement = engine.math.Iso.new(rot, engine.math.Vec3.new(1234.5 * item.raw.to_f32(), -0.0, -2.75))
+        state.dynamic_item.push(engine.collision.DynamicItem {})
+        dyna.bodies.push(engine.dyna.Body { item: .Some(item), ..engine.dyna.Body.default() })
+        dyna.constraints.push(engine.dyna.kinematic.KinematicConstraint { body, placement, animation })
+    }
+    let times: [i64; 4] = [0, 133000000, 799000000, 800000000]
+    for ti in 0..4u64 {
+        let time = times[ti]
+        engine.collision.with_dyna_collision(mut world, mut state, 0, |mut dc| -> () {
+            dyna.kinematic_update(time, mut dc)
+        })
+        for row in dyna.constraints {
+            let motion = dyna.animations[row.animation.to_u64()]
+            let expected = engine.dyna.BodyState.kinematic(
+                row.placement.compose(motion.current),
+                row.placement.compose(motion.past),
+                engine.dyna.constants.SAMPLE_DT,
+            )
+            let body = dyna.body(row.body)
+            assert body_state_bits(body.state) == body_state_bits(expected)
+            if body.item is .Some(it_id) {
+                let placement = state.dynamic_item[it_id.index()].iso
+                assert iso_bits(placement) == iso_bits(expected.pose())
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "contact_normals_retain_history_across_collision_steps" {
+    let bounds = engine.math.Aabb { center: engine.math.VEC3_ZERO, half: engine.math.Vec3.new(2.0, 2.0, 2.0) }
+    let world = engine.world.World {}
+    world.statics.shapes.push(engine.static_world.Shape {
+        main_dir: engine.math.VEC3_ZERO,
+        geometry: engine.static_world.Geometry.Convex(engine.static_world.Convex {
+            material: 0,
+            vertices: [
+                engine.math.Vec3.new(-1.0, 0.0, -1.0),
+                engine.math.Vec3.new(-1.0, 0.0, 1.0),
+                engine.math.Vec3.new(1.0, 0.0, 1.0),
+                engine.math.Vec3.new(1.0, 0.0, -1.0),
+            ],
+            indices: [0, 1, 2, 3],
+            faces: [engine.static_world.Face {
+                normal: engine.math.Vec3.new(0.0, 1.0, 0.0),
+                offset: 0.0,
+                axis: 1,
+                positive: true,
+                start: 0,
+                count: 4,
+            }],
+            edges: [],
+            normals: [],
+            directions: [],
+            bounds,
+        }),
+    })
+    let tilted = engine.math.Iso.new(
+        engine.math.Mat3.from_array([0.995, -0.1, 0.0, 0.1, 0.995, 0.0, 0.0, 0.0, 1.0]),
+        engine.math.VEC3_ZERO,
+    )
+    for i in 0..2u32 {
+        world.statics.items.push(engine.static_world.Item {
+            entity: engine.static_world.Entity.None,
+            shape: 0,
+            iso: tilted,
+            layer: 2,
+            flags: engine.collision.ITEM_EVENTS_NONE,
+            query_flags: engine.collision.ITEM_FLAGS_NONE,
+            id: i,
+            index: i,
+        })
+        world.statics.surfaces.push(engine.static_world.Surface {
+            shape: 0,
+            iso: tilted,
+            item: i,
+            tag: std.u32.MAX.to_u64(),
+        })
+    }
+    let leaves: Vec<engine.tree.Leaf> = [
+        engine.tree.Leaf { bounds, index: 0 },
+        engine.tree.Leaf { bounds, index: 1 },
+    ]
+    world.statics.tree.nodes = engine.tree.AabbTree.build(mut leaves, 1).nodes
+    let state = engine.world.State {}
+    state.ellipsoid_shape.push(engine.collision.EllipsoidShape { material: 0, radii: engine.math.Vec3.new(0.4, 0.4, 0.4) })
+    state.sphere_shape.push(engine.collision.SphereShape { material: 0, radius: 0.4 })
+    state.dynamic_item.push(engine.collision.DynamicItem {
+        shape: engine.ids.ShapeId.Ellipsoid(engine.ids.EllipsoidId.new(0)),
+        layer: 4,
+        entry_count: 1,
+        ..engine.collision.DynamicItem {}
+    })
+    state.shape_entry.push(engine.collision.ShapeEntry {
+        shape: engine.ids.ShapeId.Ellipsoid(engine.ids.EllipsoidId.new(0)),
+        item: .Some(engine.ids.ItemId.Dynamic(engine.ids.DynamicItemId.new(0))),
+        tag: std.u32.MAX.to_u64(),
+        ..engine.collision.ShapeEntry {}
+    })
+    state.collision_world.push(engine.collision.CollisionWorld {
+        shape_entries: engine.collision.RangeU32.new(0, 1),
+        ..engine.collision.CollisionWorld {}
+    })
+    let dyna = engine.dyna.Dyna.default()
+    let body = dyna.handles.take()
+    dyna.bodies.push(engine.dyna.Body.default())
+    dyna.bodies[0].state.set_pose(engine.math.Iso.new(engine.math.MAT3_IDENTITY, engine.math.Vec3.new(0.0, 0.3, 0.0)))
+    let vehicle = engine.vehicle.Vehicle {
+        body: body.raw,
+        item: .Some(engine.ids.DynamicItemId.new(0)),
+        ..engine.vehicle.Vehicle {}
+    }
+    let tuning = engine.vehicle.Tuning { collision_scale: 1.0, ..engine.vehicle.Tuning {} }
+    let geometry = engine.vehicle.ForceGeometry {}
+    let impacts = engine.vehicle.ImpactModel {}
+    let events: Vec<engine.vehicle.step.Event> = []
+    let meta = engine.vehicle.step.StepMeta { manager: 0, tick: 0, dt: 0.01, record_events: false }
+    let first = engine.vehicle.step.collision_step(
+        mut world,
+        mut state,
+        mut dyna,
+        mut vehicle,
+        tuning,
+        geometry,
+        impacts,
+        meta,
+        mut events,
+        0,
+        0.01,
+        0.01,
+    )
+    assert first.contacts.len() == 1
+    assert first.contacts.records[0].normal.x < -0.05
+    for si in 0..world.statics.surfaces.len() {
+        world.statics.surfaces[si].iso = engine.math.ISO_IDENTITY
+    }
+    for ii in 0..world.statics.items.len() {
+        world.statics.items[ii].iso = engine.math.ISO_IDENTITY
+    }
+    state.dynamic_item[0].shape = engine.ids.ShapeId.Sphere(engine.ids.SphereId.new(0))
+    state.shape_entry[0].shape = engine.ids.ShapeId.Sphere(engine.ids.SphereId.new(0))
+    let second = engine.vehicle.step.collision_step(
+        mut world,
+        mut state,
+        mut dyna,
+        mut vehicle,
+        tuning,
+        geometry,
+        impacts,
+        meta,
+        mut events,
+        10000000,
+        0.01,
+        0.01,
+    )
+    assert second.contacts.len() == 1
+    assert second.contacts.records[0].normal.x < -0.05
+}
+
+test "batched_mesh_contacts_match_individual_queries_including_overflow" {
+    let bounds = engine.math.Aabb.new(engine.math.VEC3_ZERO, engine.math.Vec3.new(4.0, 4.0, 4.0))
+    let world = engine.world.World {}
+    let leaf0: Vec<engine.tree.Leaf> = [engine.tree.Leaf { bounds, index: 0 }]
+    world.statics.shapes.push(engine.static_world.Shape {
+        main_dir: engine.math.VEC3_ZERO,
+        geometry: engine.static_world.Geometry.Mesh(engine.static_world.Mesh {
+            vertices: [
+                engine.math.Vec3.new(-3.0, 0.0, -3.0),
+                engine.math.Vec3.new(0.0, 0.0, 3.0),
+                engine.math.Vec3.new(3.0, 0.0, -3.0),
+            ],
+            triangles: [],
+            cooked: [engine.arrays.CookedTriangle {
+                normal: engine.math.Vec3.new(0.0, 1.0, 0.0),
+                verts: [0, 1, 2],
+                ..engine.arrays.CookedTriangle {}
+            }],
+            tree: engine.static_world.Tree {
+                nodes: engine.tree.AabbTree.build(mut leaf0, 1).nodes,
+                bounds,
+                ..engine.static_world.Tree {}
+            },
+        }),
+    })
+    let state = engine.world.State {}
+    let shape = engine.ids.ShapeId.Ellipsoid(engine.ids.EllipsoidId.new(0))
+    state.ellipsoid_shape.push(engine.collision.EllipsoidShape { material: 1, radii: engine.math.Vec3.new(0.4, 1.2, 0.6) })
+    state.dynamic_item.push(engine.collision.DynamicItem { shape, ..engine.collision.DynamicItem {} })
+    let xs: [f32; 3] = [-0.4, 0.4, 10.0]
+    for xi in 0..3u64 {
+        state.shape_entry.push(engine.collision.ShapeEntry {
+            shape,
+            item: .Some(engine.ids.ItemId.Dynamic(engine.ids.DynamicItemId.new(0))),
+            bounds,
+            iso: engine.math.Iso.new(engine.math.MAT3_IDENTITY, engine.math.Vec3.new(xs[xi], 0.9, 0.0)),
+            ..engine.collision.ShapeEntry {}
+        })
+    }
+    let manager = engine.collision.CollisionWorld {
+        shape_entries: engine.collision.RangeU32.new(0, 3),
+        ..engine.collision.CollisionWorld {}
+    }
+    let filter = engine.collision.QueryFilter {
+        lists: engine.collision.LISTS_SURFACES,
+        ..engine.collision.QueryFilter.default()
+    }
+    let leaves: Vec<engine.tree.Leaf> = []
+    let caps: [u64; 3] = [0, 1, 16]
+    for i in 0..5u32 {
+        let rotation = engine.math.Mat3.from_array([0.8, 0.0, -0.6, 0.0, 1.0, 0.0, 0.6, 0.0, 0.8])
+        let iso = engine.math.Iso.new(rotation, engine.math.Vec3.new(0.1, i.to_f32() * 0.16, 0.1))
+        world.statics.items.push(engine.static_world.Item {
+            entity: engine.static_world.Entity.None,
+            shape: 0,
+            iso,
+            layer: 2,
+            flags: engine.collision.ITEM_EVENTS_NONE,
+            query_flags: engine.collision.ITEM_FLAGS_NONE,
+            id: i,
+            index: i,
+        })
+        world.statics.surfaces.push(engine.static_world.Surface {
+            shape: 0,
+            iso,
+            item: i,
+            tag: std.u32.MAX.to_u64(),
+        })
+        leaves.push(engine.tree.Leaf { bounds, index: i })
+        let leaves_copy = leaves.clone()
+        world.statics.tree.nodes = engine.tree.AabbTree.build(mut leaves_copy, 1).nodes
+        for ci in 0..3u64 {
+            let capacity = caps[ci]
+            let out1 = engine.collision.ContactList.new(capacity)
+            let pool1 = engine.collision.ContactList.new(capacity)
+            for first in 0..3u16 {
+                state.dynamic_item[0].entry_start = first
+                state.dynamic_item[0].entry_count = 1
+                manager.append_contacts_for_item(
+                    world,
+                    state,
+                    engine.ids.DynamicItemId.new(0),
+                    filter,
+                    mut pool1,
+                    mut out1,
+                )
+            }
+            let expected_len = if capacity < 2 * leaves.len() { capacity } else { 2 * leaves.len() }
+            assert out1.len() == expected_len
+            let out3 = engine.collision.ContactList.new(capacity)
+            let pool3 = engine.collision.ContactList.new(capacity)
+            state.dynamic_item[0].entry_start = 0
+            state.dynamic_item[0].entry_count = 3
+            manager.append_contacts_for_item(
+                world,
+                state,
+                engine.ids.DynamicItemId.new(0),
+                filter,
+                mut pool3,
+                mut out3,
+            )
+            assert out3 == out1
+            assert pool3 == pool1
+        }
+    }
+}

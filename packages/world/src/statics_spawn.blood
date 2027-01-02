@@ -1,0 +1,317 @@
+namespace world.statics.spawn
+
+const SPAWN_IDENTITY: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+
+fn model_file(files: packs.packs.PackSet, path: str) -> Vec<u8> needs { std.sys.Fs } fails { world.Error } {
+    match try files.read_path(path) {
+        .Ok(b) => b,
+        .Err(e) => fail world.Error.new("spawn model $path: ${e.msg}"),
+    }
+}
+
+pub fn item_location(item: gbx.map.Item) -> ([f32; 9], [f32; 3]) {
+    let frame = packs.placement.free_location_variant(
+        item.position,
+        item.yaw_pitch_roll,
+        packs.placement.VariantOffset {},
+    )
+    let frame2 = packs.placement.compose_iso(frame, (SPAWN_IDENTITY, [0.0, 0.0, 0.0]))
+    packs.placement.compose_iso((SPAWN_IDENTITY, item.pivot), frame2)
+}
+
+fn quat_matrix(q: [f32; 4]) -> [f32; 9] {
+    engine.math.Quat.from_array(q).to_mat3().to_array()
+}
+
+fn pose_transform(bits: [u32; 12]) -> ([f32; 9], [f32; 3]) {
+    let r: [f32; 9] = [0.0f32; 9]
+    let p: [f32; 3] = [0.0f32; 3]
+    for i in 0..9u64 {
+        r[i] = std.f32.from_bits(bits[i])
+    }
+    for i in 0..3u64 {
+        p[i] = std.f32.from_bits(bits[i + 9])
+    }
+    (r, p)
+}
+
+fn pose_bits(tr: ([f32; 9], [f32; 3])) -> [u32; 12] {
+    let out: [u32; 12] = [0u32; 12]
+    for i in 0..9u64 {
+        out[i] = std.f32.to_bits(tr.0[i])
+    }
+    for i in 0..3u64 {
+        out[i + 9] = std.f32.to_bits(tr.1[i])
+    }
+    out
+}
+
+fn prefab_spawns(
+    assets: packs.assets.Assets,
+    files: packs.packs.PackSet,
+    path: str,
+    mut stack: Vec<str>,
+) -> Vec<([f32; 9], [f32; 3])> needs { std.sys.Fs } fails { world.Error } {
+    if stack.len() >= 32 {
+        fail world.Error.new("recursive spawn prefab $path")
+    }
+    for p in stack {
+        if p == path {
+            fail world.Error.new("recursive spawn prefab $path")
+        }
+    }
+    stack.push(path.clone())
+    let .Some(prefab) = assets.index.prefabs.get_view(path) else {
+        let _ = try stack.pop()
+        fail world.Error.new("spawn prefab $path missing")
+    }
+    let out: Vec<([f32; 9], [f32; 3])> = []
+    for ent in prefab.ents {
+        let q = ent.rotation
+        let frame = (quat_matrix([q[3], q[0], q[1], q[2]]), ent.position)
+        match ent.model {
+            .Prefab(child) => {
+                let child_s = child.clone()
+                let sub = prefab_spawns(assets, files, child_s, mut stack)?
+                for sp in sub {
+                    out.push(packs.placement.compose_iso(sp, frame))
+                }
+            },
+            .Other { class_id: .Some(0x0917_a000), .. } => {
+                let bytes = model_file(files, path)?
+                let pose = match try packs.spawn.item_landmark(bytes.view_of()) {
+                    .Ok(p) => p,
+                    .Err(e) => fail world.Error.new(e.msg),
+                }
+                out.push(packs.placement.compose_iso(pose_transform(pose), frame))
+            },
+            _ => {},
+        }
+    }
+    let _ = try stack.pop()
+    out
+}
+
+fn nadeo_item_spawn(
+    assets: packs.assets.Assets,
+    files: packs.packs.PackSet,
+    name: str,
+) -> [u32; 12] needs { std.sys.Fs } fails { world.Error } {
+    let matched_path: Option<str> = .None
+    let matched_count: u64 = 0
+    let keys = assets.index.items.keys_view()
+    for i in 0..keys.len() {
+        let path = keys[i]
+        if path.starts_with("Stadium\\Items\\") && packs.assets.block_name(path) == name {
+            if assets.index.items.contains(path) {
+                matched_path = .Some(path.clone())
+                matched_count = matched_count + 1
+            }
+        }
+    }
+    if matched_count != 1 {
+        fail world.Error.new("ambiguous/missing spawn item $name")
+    }
+    let .Some(mpath) = matched_path else {
+        fail world.Error.new("ambiguous/missing spawn item $name")
+    }
+    let .Some(entry) = assets.index.items.get_view(mpath) else {
+        fail world.Error.new("ambiguous/missing spawn item $name")
+    }
+    let spawns: Vec<([f32; 9], [f32; 3])> = []
+    for mi in 0..entry.models.len() {
+        if entry.models[mi] is .Prefab(path) {
+            let stack: Vec<str> = []
+            let path_s = path.clone()
+            let sub = prefab_spawns(assets, files, path_s, mut stack)?
+            for s in sub {
+                spawns.push(s)
+            }
+        }
+    }
+    let first = if spawns.is_empty() { (SPAWN_IDENTITY, [0.0f32, 0.0, 0.0]) } else { spawns[0] }
+    pose_bits(first)
+}
+
+pub fn block_pose(
+    map: gbx.map.Map,
+    block: gbx.map.Block,
+    assets: packs.assets.Assets,
+    files: packs.packs.PackSet,
+    geometry: world.statics.model.Catalog,
+) -> [u32; 12] needs { std.sys.Fs } fails { world.Error } {
+    let model = block.clone()
+    let custom: Option<[u32; 12]> = .None
+    if block.name.ends_with("_CustomBlock") {
+        let base_name = block.name[0..(block.name.len() - 12)].clone()
+        let file_idx = match try map.embedded.item_file_index(base_name) {
+            .Ok(i) => i,
+            .Err(e) => fail world.Error.new(e.msg),
+        }
+        let file = map.embedded.files[file_idx]
+        let mobil: [u64; 3] = [
+            gbx.map.block_variant(block.flags).to_u64(),
+            block.variant.to_u64(),
+            block.sub_variant.to_u64(),
+        ]
+        let (nm, pose) = match try packs.spawn.block_item_waypoint(file.data.view_of(), block.is_ground(), mobil) {
+            .Ok(pair) => pair,
+            .Err(e) => fail world.Error.new(e.msg),
+        }
+        model.name = nm
+        custom = pose
+    }
+    let paths = assets.block_paths(model.name)
+    if paths.is_empty() {
+        fail world.Error.new("waypoint block ${model.name} absent from assets")
+    }
+    let path = paths[0]
+    let .Some(block_geometry) = geometry.geometry(world.statics.model.BlockKey.of(model)) else {
+        fail world.Error.new("waypoint block placement metadata absent")
+    }
+    let local = match custom {
+        .Some(pose) => pose_transform(pose),
+        .None => {
+            let bytes = model_file(files, path)?
+            let bsp = match try packs.spawn.block_spawn(
+                bytes.view_of(),
+                path,
+                model.is_ground(),
+                gbx.map.block_variant(model.flags).to_u64(),
+            ) {
+                .Ok(v) => v,
+                .Err(e) => fail world.Error.new(e.msg),
+            }
+            let ang = bsp.yaw_pitch_roll
+            (quat_matrix(packs.placement.angles_quat(ang[0], ang[1], ang[2])), bsp.position)
+        },
+    }
+    let frame = match block.free {
+        .Some(ft) => (quat_matrix(packs.placement.angles_quat(ft.rotation[0], ft.rotation[1], ft.rotation[2])), ft.position),
+        .None => packs.placement.grid_location_cell(
+            block_geometry.cell,
+            block.coord,
+            block.dir.to_u32(),
+            block_geometry.size,
+        ),
+    }
+    let frame2 = if packs.placement.variant_applies(block_geometry.offset) {
+        packs.placement.compose_iso(packs.placement.variant_transform(block_geometry.offset), frame)
+    } else {
+        frame
+    }
+    pose_bits(packs.placement.compose_iso(local, frame2))
+}
+
+pub fn nadeo_item_path(
+    assets: packs.assets.Assets,
+    files: packs.packs.PackSet,
+    name: str,
+    env: str,
+) -> str fails { world.Error } {
+    if assets.find_item(name, env) is .Some(p) {
+        return p
+    }
+    for pi in 0..files.paks.len() {
+        let nfiles = files.paks[pi].files.len()
+        for fi in 0..nfiles {
+            if packs.assets.block_name(files.paks[pi].files[fi].name) == name {
+                let path = files.paks[pi].file_path(fi)
+                if packs.assets.block_name(path) == name {
+                    return path
+                }
+            }
+        }
+    }
+    fail world.Error.new("item $name absent from the packs")
+}
+
+pub fn item_waypoint_tags(
+    map: gbx.map.Map,
+    assets: packs.assets.Assets,
+    files: packs.packs.PackSet,
+) -> Vec<Option<str>> needs { std.sys.Fs } fails { world.Error } {
+    let models: Map<str, Option<str>> = Map.new()
+    let out: Vec<Option<str>> = Vec.with_capacity(map.items.len())
+    let map_env = world.statics.packs.environment(map)?
+    for item in map.items {
+        let .Some(name) = item.model else {
+            fail world.Error.new("item has no model")
+        }
+        if models.lookup(name) is .Some(tag) {
+            out.push(tag)
+            continue
+        }
+        let tag: Option<str> = match try map.embedded.item_file_index(name) {
+            .Ok(idx) => match try packs.spawn.item_waypoint_tag(map.embedded.files[idx].data.view_of()) {
+                .Ok(t) => t,
+                .Err(e) => fail world.Error.new("item $name: ${e.msg}"),
+            },
+            .Err(_) => {
+                let env = packs.packs.environment(item.collection) ?? map_env
+                let ipath = nadeo_item_path(assets, files, name, env)?
+                let data = match try files.read_path(ipath) {
+                    .Ok(b) => b,
+                    .Err(e) => fail world.Error.new(e.msg),
+                }
+                match try packs.spawn.item_waypoint_tag(data.view_of()) {
+                    .Ok(t) => t,
+                    .Err(e) => fail world.Error.new("item $name: ${e.msg}"),
+                }
+            },
+        }
+        models.insert(name.clone(), tag.clone())
+        out.push(move tag)
+    }
+    out
+}
+
+pub fn item_poses(
+    map: gbx.map.Map,
+    item: gbx.map.Item,
+    assets: packs.assets.Assets,
+    files: packs.packs.PackSet,
+) -> ([u32; 12], [u32; 12]) needs { std.sys.Fs } fails { world.Error } {
+    let .Some(name) = item.model else {
+        fail world.Error.new("waypoint item has no model")
+    }
+    let is_nadeo = match item.author {
+        .Some(a) => a == "Nadeo",
+        .None => false,
+    }
+    let local_bits: [u32; 12] = if is_nadeo {
+        nadeo_item_spawn(assets, files, name)?
+    } else {
+        let emb_idx = match try map.embedded.item_file_index(name) {
+            .Ok(i) => i,
+            .Err(e) => fail world.Error.new(e.msg),
+        }
+        match try packs.spawn.item_landmark(map.embedded.files[emb_idx].data.view_of()) {
+            .Ok(b) => b,
+            .Err(e) => fail world.Error.new(e.msg),
+        }
+    }
+    let local = pose_transform(local_bits)
+    let frame = item_location(item)
+    let pose = pose_bits(packs.placement.compose_iso(local, frame))
+    let environment = world.statics.packs.environment(map)?
+    let .Some(path) = assets.find_anchored_item(item, environment) else {
+        fail world.Error.new("waypoint item $name absent from assets")
+    }
+    let .Some(cat_item) = assets.index.items.get_view(path) else {
+        fail world.Error.new("waypoint item $name absent from assets")
+    }
+    let has_prefab = false
+    for m in cat_item.models_for(0) {
+        if m is .Prefab(_) {
+            has_prefab = true
+            break
+        }
+    }
+    if !has_prefab {
+        return (pose, pose)
+    }
+    let rotation = engine.math.Mat3.from_array(frame.0)
+    let respawn_frame = (engine.math.Quat.from_mat3(rotation).to_mat3().to_array(), frame.1)
+    (pose, pose_bits(packs.placement.compose_iso(local, respawn_frame)))
+}

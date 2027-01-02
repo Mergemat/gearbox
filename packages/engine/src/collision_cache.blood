@@ -1,0 +1,68 @@
+namespace engine.collision.cache
+
+@derive(Copy, Eq, Show)
+pub struct BodyStatus {
+    pub asleep: bool = false,
+    pub detached: bool = false,
+    pub special: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ItemCache {
+    pub entries: engine.collision.RangeU32 = engine.collision.RANGE_U32_EMPTY,
+    pub layer_mask: u32 = 0,
+    pub layer_bit: u32 = 0,
+    pub flags: engine.collision.ItemFlags = engine.collision.ITEM_FLAGS_NONE,
+    pub body_slot: u32 = 0,
+    pub layer: u8 = 0,
+    pub body_flags: u8 = 0,
+}
+
+pub fn item_cache_entry(
+    state: engine.world.State,
+    id: engine.ids.DynamicItemId,
+    entries: engine.collision.RangeU32,
+    layers: [u32],
+    body_status: |u32| -> BodyStatus,
+) -> ItemCache {
+    let item = state.dynamic_item[id.index()]
+    let body_flags: u8 = if item.cached_body == std.u32.MAX {
+        0
+    } else {
+        let status = body_status(item.cached_body)
+        let b0: u8 = if status.asleep || status.detached { 1 } else { 0 }
+        let b1: u8 = if status.special { 2 } else { 0 }
+        b0 | b1
+    }
+    let range = if item.entry_count == 0 {
+        engine.collision.RANGE_U32_EMPTY
+    } else {
+        let first = entries.start + item.entry_start.to_u32()
+        engine.collision.RangeU32.new(first, first + item.entry_count.to_u32())
+    }
+    ItemCache {
+        entries: range,
+        layer_mask: layers[item.layer.to_u64()] & (item.blocked_layers ^ std.u32.MAX),
+        layer_bit: if item.layer == 0 { 0u32 } else { 1u32 << ((item.layer - 1).to_u32() & 31) },
+        flags: item.flags,
+        body_slot: item.cached_body,
+        layer: item.layer,
+        body_flags,
+    }
+}
+
+pub fn create_dyna_cache(
+    state: engine.world.State,
+    order: [engine.ids.DynamicItemId],
+    entries: engine.collision.RangeU32,
+    layers: [u32],
+    body_status: |u32| -> BodyStatus,
+) -> Vec<ItemCache> {
+    let out: Vec<ItemCache> = []
+    let i: u64 = 0
+    while i < order.len() {
+        out.push(item_cache_entry(state, order[i], entries, layers, body_status))
+        i = i + 1
+    }
+    out
+}

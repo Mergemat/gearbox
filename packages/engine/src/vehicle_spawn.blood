@@ -1,0 +1,416 @@
+namespace engine.vehicle.spawn
+
+@derive(Copy, Eq, Show)
+pub struct WheelModel {
+    pub position: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub shape: u32 = 0,
+}
+
+@derive(Eq, Show)
+pub struct Assets {
+    pub wheels: Vec<WheelModel> = [],
+    pub water_bounds: engine.math.Aabb = engine.math.Aabb {},
+    pub travel: f32 = 0.0,
+    pub water_travel: f32 = 0.0,
+    pub airborne_height: f32 = 0.0,
+    pub gravity_coefficient: f32 = 0.0,
+    pub model_gravity: f32 = 0.0,
+    pub inverse_inertia: engine.math.Mat3 = engine.math.MAT3_IDENTITY,
+    pub effect_defaults: [f32; 3] = [0.0, 0.0, 0.0],
+}
+
+@derive(Copy, Eq, Show)
+pub struct Reset {
+    pub full: bool = false,
+    pub keep_effects: bool = false,
+    pub spin_up_torque: f32 = 0.0,
+    pub airborne: bool = false,
+}
+
+pub const RESET_FULL: Reset = Reset {
+    full: true,
+    keep_effects: false,
+    spin_up_torque: 0.0,
+    airborne: false,
+}
+
+@derive(Eq, Show)
+pub struct EffectRing {
+    pub values: Vec<u32> = [],
+    pub head: u32 = 0,
+    pub len: u32 = 0,
+}
+
+pub fn EffectRing.reset(mut r: EffectRing) {
+    if r.values.is_empty() {
+        r.values.push(0)
+    }
+    r.len = 1
+    r.head = (r.values.len() - 1).to_u32()
+    r.values[r.head.to_u64()] = std.u32.MAX
+}
+
+fn submerged(world: engine.world.World, vehicle: engine.vehicle.Vehicle, bounds_in: engine.math.Aabb) -> bool {
+    let bounds = bounds_in.transform_quat(vehicle.quat, vehicle.pos)
+    let half = std.f32.abs(bounds.half.y)
+    let point = engine.math.Vec3.new(bounds.center.x, bounds.center.y - half, bounds.center.z)
+    engine.water.query(world.water, point, half + half, true).hit
+}
+
+fn place_item(mut state: engine.world.State, id: engine.ids.DynamicItemId, pose: engine.math.Iso) {
+    let idx = id.index()
+    state.dynamic_item[idx].iso = pose
+    state.dynamic_item[idx].pos = pose.pos
+    state.dynamic_item[idx].quat = engine.math.Quat.from_mat3(pose.rot)
+}
+
+fn wheel_pose(mut state: engine.world.State, compound: Option<engine.ids.ShapeId>, shape: u32, pose: engine.math.Iso) {
+    let .Some(sid) = compound else { assert false; return }
+    let .Some(cid) = sid.compound() else { assert false; return }
+    state.compound_instance[cid.index()].transforms[shape.to_u64()] = pose
+}
+
+pub fn arena_pose(
+    initial: engine.math.Iso,
+    parent: Option<engine.math.Iso>,
+    landmarks: [engine.race.RaceWaypoint],
+    landmark: u32,
+) -> engine.math.Iso {
+    if landmark == engine.race.INITIAL_SPAWN {
+        match parent {
+            .None => initial,
+            .Some(p) => engine.math.Iso.new(
+                transpose_product(initial.rot, p.rot),
+                p.rot.transform_y_first(initial.pos).add(p.pos),
+            ),
+        }
+    } else {
+        landmarks[landmark.to_u64()].pose
+    }
+}
+
+pub fn clear_inputs(mut vehicle: engine.vehicle.Vehicle) {
+    clear_current_inputs(mut vehicle)
+    engine.vehicle.clear_previous_controls(mut vehicle)
+    vehicle.previous_controls.control_word =
+        engine.vehicle.race_flags.InputFlags.new(vehicle.previous_controls.control_word).cleared().raw
+}
+
+pub fn clear_current_inputs(mut vehicle: engine.vehicle.Vehicle) {
+    engine.vehicle.clear_current_controls(mut vehicle)
+    vehicle.controls.control_word =
+        engine.vehicle.race_flags.InputFlags.new(vehicle.controls.control_word).cleared().raw
+}
+
+pub fn clear_vehicle_inputs(mut vehicles: Vec<engine.vehicle.Vehicle>) {
+    for i in 0..vehicles.len() {
+        clear_current_inputs(mut vehicles[i])
+    }
+}
+
+pub fn wheel_state(mut wheel: engine.vehicle.Wheel) {
+    wheel.suspension_length = 0.0
+    wheel.suspension_rate = 0.0
+    wheel.suspension_delta = 0.0
+    wheel.contact_point_x = 0.0
+    wheel.contact_point_y = 0.0
+    wheel.contact_point_z = 0.0
+    wheel.spin = 0.0
+    wheel.previous_contact = 0
+    wheel.contact = 0
+    wheel.last_impact_time_ns = std.u64.MAX
+    wheel.material = 0
+    wheel.surface = 0
+    wheel.contact_normal_x = 0.0
+    wheel.contact_normal_y = 0.0
+    wheel.contact_normal_z = 0.0
+    wheel.hover_depth = 0.0
+    wheel.boost_contact = 0
+    wheel.surface_normal.x = 0.0
+    wheel.surface_normal.y = 0.0
+    wheel.surface_normal.z = 0.0
+    wheel.surface_item = .None
+    wheel.slipping = 0
+    wheel.slip = 0.0
+    wheel.spin_angle = 0.0
+    wheel.steering_angle = 0.0
+    wheel.sample_time = 0
+    wheel.sample_count = 0
+    wheel.sample_sum = 0.0
+    wheel.drive_coefficient = 1.0
+    wheel.effect_mode = 0
+    wheel.effect_start = std.u32.MAX
+    wheel.effect_level = 0.0
+    wheel.effect_floor = 0.0
+    wheel.ground_pull_distance = 0.0
+}
+
+pub fn transpose_product(left_m: engine.math.Mat3, right_m: engine.math.Mat3) -> engine.math.Mat3 {
+    let left = left_m.to_array()
+    let right = right_m.to_array()
+    let out: [f32; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for index in 0..9u64 {
+        let row = index / 3
+        let column = index % 3
+        out[index] = (left[3 + column] * right[3 * row + 1] + left[column] * right[3 * row])
+            + left[6 + column] * right[3 * row + 2]
+    }
+    engine.math.Mat3.from_array(out)
+}
+
+pub fn post_product(left_m: engine.math.Mat3, right_m: engine.math.Mat3) -> engine.math.Mat3 {
+    let left = left_m.to_array()
+    let right = right_m.to_array()
+    let out: [f32; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for index in 0..9u64 {
+        let row = index / 3
+        let column = index % 3
+        let t0 = right[row] * left[column]
+        let t1 = right[3 + row] * left[3 + column]
+        let t2 = right[6 + row] * left[6 + column]
+        out[index] = if column == 0 || index == 7 { (t1 + t0) + t2 } else { (t0 + t1) + t2 }
+    }
+    engine.math.Mat3.from_array(out)
+}
+
+fn effect_state(
+    mut vehicle: engine.vehicle.Vehicle,
+    assets: Assets,
+    keep: bool,
+    mut ring: EffectRing,
+) {
+    vehicle.gear_effect_thrust = 1.0
+    ring.reset()
+    vehicle.last_jump = 0
+    vehicle.recent_effect_time = 0
+    vehicle.vehicle_effect_thrust = assets.effect_defaults[0]
+    vehicle.vehicle_effect_speed_scale = assets.effect_defaults[1]
+    vehicle.vehicle_effect_gravity = assets.effect_defaults[2]
+    vehicle.gravity_effect_scale = 1.0
+    vehicle.post_force_effect_active = 0
+    if !keep {
+        vehicle.gear_effect_active = 0
+        vehicle.gravity_effect_active = 0
+        vehicle.jump_kind = 0
+        vehicle.axis_torque_enabled = 0
+        vehicle.vehicle_effect_active = 0
+        vehicle.gravity_effect_thrust = 1.0
+        vehicle.vehicle_effect_amplified = 0
+        vehicle.external_jump = 0
+    }
+}
+
+fn set_history_poses(mut vehicle: engine.vehicle.Vehicle) {
+    let one = std.f32.to_bits(1.0)
+    let zero = std.f32.to_bits(0.0)
+    let row: [u32; 7] = [one, zero, zero, zero, zero, zero, zero]
+    vehicle.history_poses = [row, row, row, row]
+}
+
+fn contact_state(mut vehicle: engine.vehicle.Vehicle, full: bool) {
+    engine.vehicle.clear_contact_history(mut vehicle)
+    vehicle.suspension_frame = engine.math.MAT3_IDENTITY
+    if full {
+        engine.vehicle.clear_full_contact_history(mut vehicle)
+        set_history_poses(mut vehicle)
+    }
+}
+
+fn wheels_reset(
+    mut vehicle: engine.vehicle.Vehicle,
+    assets: Assets,
+    airborne: bool,
+    world: engine.world.World,
+    mut state: engine.world.State,
+) {
+    let is_sub = submerged(world, vehicle, assets.water_bounds)
+    vehicle.in_water = if is_sub { 1 } else { 0 }
+    let travel = if is_sub { assets.water_travel } else { assets.travel }
+    let height = if airborne { assets.airborne_height } else { travel }
+    for index in 0..assets.wheels.len() {
+        let model = assets.wheels[index]
+        let wheel = vehicle.wheels[index]
+        wheel_state(mut wheel)
+        wheel.suspension_length = height
+        vehicle.wheels[index] = wheel
+        let position = model.position
+        let pose = engine.math.Iso.new(
+            engine.math.MAT3_IDENTITY,
+            engine.math.Vec3.new(
+                position.x + -height * 0.0,
+                (position.y + travel) + -height,
+                position.z + -height * 0.0,
+            ),
+        )
+        vehicle.wheel_poses[index].transform = pose
+        if model.shape != std.u32.MAX {
+            wheel_pose(mut state, vehicle.shape, model.shape, pose)
+        }
+    }
+}
+
+fn history(vehicle: engine.vehicle.Vehicle) -> [u32; 9] {
+    [
+        std.f32.to_bits(vehicle.wear[0]),
+        std.f32.to_bits(vehicle.wear[1]),
+        std.f32.to_bits(vehicle.wear[2]),
+        std.f32.to_bits(vehicle.wear[3]),
+        std.f32.to_bits(vehicle.wear[4]),
+        std.f32.to_bits(vehicle.wear[5]),
+        std.f32.to_bits(vehicle.wear[6]),
+        std.f32.to_bits(vehicle.wear[7]),
+        std.f32.to_bits(vehicle.wear[8]),
+    ]
+}
+
+fn restore_history(mut vehicle: engine.vehicle.Vehicle, hist: [u32; 9]) {
+    vehicle.wear = [
+        std.f32.from_bits(hist[0]),
+        std.f32.from_bits(hist[1]),
+        std.f32.from_bits(hist[2]),
+        std.f32.from_bits(hist[3]),
+        std.f32.from_bits(hist[4]),
+        std.f32.from_bits(hist[5]),
+        std.f32.from_bits(hist[6]),
+        std.f32.from_bits(hist[7]),
+        std.f32.from_bits(hist[8]),
+    ]
+}
+
+pub fn reset(
+    mut vehicle: engine.vehicle.Vehicle,
+    assets: Assets,
+    mut dyna: engine.dyna.Dyna,
+    params: Reset,
+    world: engine.world.World,
+    mut state: engine.world.State,
+    mut ring: EffectRing,
+    visual: |mut engine.vehicle.Vehicle, engine.dyna.Dyna, bool| -> (),
+) {
+    clear_inputs(mut vehicle)
+    engine.vehicle.clear_reset_state(mut vehicle)
+    let seq0 = vehicle.state_sequence
+    let seq1 = vehicle.respawn_sequence
+    let quat = vehicle.quat
+    let pos = vehicle.pos
+    let count = vehicle.engine_flags
+    let hist = history(vehicle)
+    engine.vehicle.reset_wheel_coefficients(mut vehicle)
+    vehicle.slow_motion_gate = std.u32.MAX
+    engine.vehicle.reset_state(mut vehicle)
+    if !params.full {
+        restore_history(mut vehicle, hist)
+    }
+    vehicle.state_sequence = seq0
+    vehicle.respawn_sequence = seq1
+    vehicle.spin_up_torque = params.spin_up_torque
+    vehicle.spin_up_duration = if params.airborne { 1 } else { 0 }
+    vehicle.flags = engine.vehicle.race_flags.RaceFlags.new(vehicle.flags).reset().raw
+    vehicle.quat = quat
+    vehicle.pos = pos
+    vehicle.engine_flags = count
+    if params.full {
+        vehicle.control_entity = std.u32.MAX
+        assert vehicle.detached_wheel_count == 0
+    }
+    vehicle.control_flags = engine.race.countdown.ControlFlags.new(vehicle.control_flags).after_reset().raw
+    let shapes: [u32; 4] = [std.u32.MAX, std.u32.MAX, std.u32.MAX, std.u32.MAX]
+    for index in 0..assets.wheels.len() {
+        shapes[index] = assets.wheels[index].shape
+    }
+    vehicle.wheel_transform_0 = shapes[0]
+    vehicle.wheel_transform_1 = shapes[1]
+    vehicle.wheel_transform_2 = shapes[2]
+    vehicle.wheel_transform_3 = shapes[3]
+    wheels_reset(mut vehicle, assets, params.airborne, world, mut state)
+    if vehicle.body != std.u32.MAX {
+        let handle = engine.dyna.BodyHandle.new(vehicle.body)
+        let slot = dyna.body_slot(handle)
+        dyna.bodies[slot].state.vel = engine.math.VEC3_ZERO
+        dyna.bodies[slot].state.ang_vel = engine.math.VEC3_ZERO
+        dyna.clear_acc(handle)
+    }
+    let gravity0 = assets.model_gravity * vehicle.gravity_scale
+    let gravity = if gravity0 >= 0.0 { engine.math.minss(gravity0, 1.0) } else { 0.0 }
+    vehicle.gravity = gravity * assets.gravity_coefficient
+    if vehicle.body != std.u32.MAX {
+        let slot = dyna.body_slot(engine.dyna.BodyHandle.new(vehicle.body))
+        dyna.bodies[slot].record.coefficient = vehicle.gravity
+    }
+    let rotation = engine.math.Mat3.from_quat(quat)
+    vehicle.world_inverse_inertia = post_product(transpose_product(rotation, assets.inverse_inertia), rotation)
+    effect_state(mut vehicle, assets, params.keep_effects, mut ring)
+    vehicle.sound_speed = -1.0
+    contact_state(mut vehicle, params.full)
+    visual(mut vehicle, dyna, false)
+    vehicle.visual[0] = vehicle.visual[1]
+}
+
+pub fn reset_at_pose(
+    mut vehicle: engine.vehicle.Vehicle,
+    assets: Assets,
+    mut dyna: engine.dyna.Dyna,
+    params: Reset,
+    world: engine.world.World,
+    mut state: engine.world.State,
+    mut ring: EffectRing,
+    record_events: bool,
+    mut events: Vec<engine.vehicle.effects.Event>,
+    visual: |mut engine.vehicle.Vehicle, engine.dyna.Dyna, bool| -> (),
+) {
+    if params.keep_effects && vehicle.effect_flags != 0 {
+        engine.vehicle.effects.post_event(
+            vehicle,
+            std.u32.MAX,
+            engine.vehicle.effects.EventKind.Restored,
+            record_events,
+            mut events,
+        )
+    }
+    reset(mut vehicle, assets, mut dyna, params, world, mut state, mut ring, visual)
+    vehicle.visual[1] = engine.vehicle.VISUAL_STATE
+    visual(mut vehicle, dyna, true)
+    vehicle.visual[0] = vehicle.visual[1]
+    assert vehicle.replica == 0
+}
+
+pub fn respawn(
+    mut vehicle: engine.vehicle.Vehicle,
+    assets: Assets,
+    mut dyna: engine.dyna.Dyna,
+    pose: engine.math.Iso,
+    params: Reset,
+    world: engine.world.World,
+    mut state: engine.world.State,
+    mut ring: EffectRing,
+    record_events: bool,
+    mut events: Vec<engine.vehicle.effects.Event>,
+    visual: |mut engine.vehicle.Vehicle, engine.dyna.Dyna, bool| -> (),
+) {
+    vehicle.respawn_sequence = engine.numeric.wrap_add_u32(vehicle.respawn_sequence.to_u32(), 1).to_u8()
+    vehicle.pos = pose.pos
+    vehicle.quat = engine.math.Quat.from_mat3(pose.rot)
+    if vehicle.body != std.u32.MAX {
+        dyna.set_pose(engine.dyna.BodyHandle.new(vehicle.body), pose)
+    }
+    if vehicle.item is .Some(item) {
+        place_item(mut state, item, pose)
+    }
+    reset_at_pose(mut vehicle, assets, mut dyna, params, world, mut state, mut ring, record_events, mut events, visual)
+}
+
+pub fn constructed(entity: u32) -> engine.vehicle.Vehicle {
+    let vehicle = engine.vehicle.Vehicle {}
+    engine.vehicle.reset_full_state(mut vehicle)
+    vehicle.visual = [engine.vehicle.VISUAL_STATE, engine.vehicle.VISUAL_STATE]
+    vehicle.key = entity
+    vehicle.control_flags = 1
+    vehicle.body = std.u32.MAX
+    vehicle.collision_items_len = 1
+    vehicle.tag = std.u8.MAX
+    vehicle.slow_motion_gate = std.u32.MAX
+    vehicle.surface_contact_gate = std.u32.MAX
+    vehicle.previous_level_power = vehicle.level_power_scale
+    clear_current_inputs(mut vehicle)
+    vehicle
+}

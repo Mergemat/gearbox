@@ -1,0 +1,275 @@
+namespace packs.tuning
+
+fn Archive.chunk(mut a: Archive, id: u32, mut entry: Entry) fails { packs.Error } {
+    try {
+        match id {
+            0x090eb000 => {
+                a.id()?
+                a.node(mut entry, Target.Other)?
+                a.reader.skip(4)?
+            },
+            0x090eb001 | 0x090ed035 | 0x090ed03b | 0x090ed03c | 0x090ed042 | 0x090ed043 | 0x090ed047
+            | 0x090ed05f | 0x090ed066 | 0x090ed078 => a.reader.skip(4)?,
+            0x090ed000 => {
+                a.reader.skip(4)?
+                entry.tuning.steering_angle_constant = a.reader.f32()?
+                entry.tuning.steering_angle_speed_scale = a.reader.f32()?
+                entry.tuning.forward_speed_limit = a.reader.f32()?
+                entry.tuning.suspension_stiffness = a.reader.f32()?
+                entry.tuning.suspension_damping = a.reader.f32()?
+                entry.tuning.suspension_grip_upper_length = a.reader.f32()?
+                entry.tuning.suspension_grip_lower_length = a.reader.f32()?
+                entry.tuning.suspension_rest_length = a.reader.f32()?
+                a.reader.skip(3 * 4)?
+            },
+            0x090ed001 => a.id()?,
+            0x090ed002 => {
+                entry.tuning.mass = a.reader.f32()?
+                entry.tuning.longitudinal_balance = a.reader.f32()?
+                entry.tuning.center_height_offset = a.reader.f32()?
+            },
+            0x090ed005 => {
+                entry.tuning.ground_gravity = a.reader.f32()?
+                entry.tuning.air_gravity = entry.tuning.ground_gravity
+            },
+            0x090ed007 => entry.tuning.steering_rate = a.reader.f32()?,
+            0x090ed009 => entry.tuning.brake_constant = a.reader.f32()?,
+            0x090ed00b => {
+                entry.tuning.inertia_mass = a.reader.f32()?
+                entry.tuning.inertia_half.x = a.reader.f32()?
+                entry.tuning.inertia_half.y = a.reader.f32()?
+                entry.tuning.inertia_half.z = a.reader.f32()?
+            },
+            0x090ed00d => entry.tuning.wheel_surface = a.reader.u32()?.to_u8(),
+            0x090ed00e => entry.tuning.suspension_kind = a.reader.u32()?,
+            0x090ed010 => {
+                entry.tuning.model_kind = a.reader.u32()?
+                entry.tuning.lateral_torque_scale = a.reader.f32()?
+            },
+            0x090ed013 => a.reader.skip(12 * 4)?,
+            0x090ed014 | 0x090ed039 | 0x090ed03a | 0x090ed041 => a.reader.skip(2 * 4)?,
+            0x090ed017 => a.reader.skip(8 * 4)?,
+            0x090ed018 => {
+                entry.tuning.air_linear_drag = a.reader.f32()?
+                entry.tuning.angular_drag_linear = a.reader.f32()?
+                entry.tuning.angular_drag_quadratic = a.reader.f32()?
+            },
+            0x090ed01d => {
+                entry.tuning.air_gravity = a.reader.f32()?
+                entry.tuning.thrust_pitch_offset = a.reader.f32()?
+            },
+            0x090ed01f | 0x090ed07d | 0x090ed084 => a.reader.skip(3 * 4)?,
+            0x090ed020 => a.reader.skip(4 * 4)?,
+            0x090ed023 => {
+                entry.tuning.impulse_angular_blend = a.reader.f32()?
+                entry.tuning.steering_full_response_speed = a.reader.f32()?
+            },
+            0x090ed026 => {
+                entry.tuning.grip_slope_lower = a.reader.f32()?
+                entry.tuning.grip_slope_upper = a.reader.f32()?
+                entry.tuning.thrust_slope_lower = a.reader.f32()?
+                entry.tuning.thrust_slope_upper = a.reader.f32()?
+            },
+            0x090ed027 => {
+                entry.tuning.slipping_steering_scale = a.reader.f32()?
+                entry.tuning.grip_excess_blend = a.reader.f32()?
+            },
+            0x090ed02e => {
+                entry.tuning.steering_thrust_loss_scale = a.reader.f32()?
+                a.reader.skip(4)?
+            },
+            0x090ed031 => {
+                entry.tuning.speed_limit_force = a.reader.f32()?
+                entry.tuning.longitudinal_force_feedback = a.reader.f32()?
+            },
+            0x090ed033 => entry.tuning.max_angular_velocity = a.reader.f32()?,
+            0x090ed034 => entry.tuning.impulse_speed_squared_limit = a.reader.f32()?,
+            0x090ed03e => entry.tuning.body_contact_drag_ms = a.reader.u32()?,
+            0x090ed044 => entry.tuning.slip_thrust_demand_scale = a.reader.f32()?,
+            0x090ed04d => entry.tuning.force_feedback_threshold = a.reader.f32()?,
+            0x090ed04e => {
+                entry.tuning.force_feedback_pitch_scale = a.reader.f32()?
+                entry.tuning.force_feedback_roll_scale = a.reader.f32()?
+            },
+            0x090ed051 => entry.tuning.pivot_arm_grip_scale = a.reader.f32()?,
+            0x090ed053 => entry.tuning.pivot_radial_damping = a.reader.f32()?,
+            0x090ed056 => {
+                entry.tuning.rpm_pivot_rate = a.reader.f32()?
+                entry.tuning.rpm_air_acceleration = a.reader.f32()?
+                entry.tuning.rpm_air_deceleration = a.reader.f32()?
+            },
+            0x090ed05c => {
+                entry.tuning.reverse_brake_slipping_cap = a.reader.f32()?
+                entry.tuning.reverse_brake_gripping_cap = a.reader.f32()?
+            },
+            0x090ed062 => entry.tuning.special_grip_yaw_scale = a.reader.f32()?,
+            0x090ed063 => entry.tuning.special_grip_steering_scale = a.reader.f32()?,
+            0x090ed064 => entry.tuning.special_grip_yaw_damping = a.reader.f32()?,
+            0x090ed065 => entry.tuning.special_grip_lateral_scale = a.reader.f32()?,
+            0x090ed06a => {
+                entry.tuning.maximum_speed = a.reader.f32()?
+                entry.tuning.reverse_selection_speed = a.reader.f32()?
+            },
+            0x090ed06e => entry.tuning.suspension_anchor_offset = a.reader.f32()?,
+            0x090ed072 => {
+                a.reader.skip(3 * 4)?
+                entry.tuning.drive_selector = a.reader.u32()?
+            },
+            0x090ed085 => {
+                entry.tuning.pipe_side_contact_enabled = a.reader.u32()?
+                a.reader.skip(4)?
+                entry.tuning.contact_volume_bottom = a.reader.f32()?
+                entry.tuning.contact_volume_top = a.reader.f32()?
+                entry.tuning.contact_volume_half_width = a.reader.f32()?
+                entry.tuning.contact_volume_half_depth = a.reader.f32()?
+            },
+            0x090ed086 => {
+                a.reader.skip(4)?
+                entry.tuning.contact_volume_inner_scale = a.reader.f32()?
+            },
+            0x090ed088 => entry.tuning.substep_distance = a.reader.f32()?,
+            0x090ed089 => {
+                a.version(10)?
+                entry.tuning.adhesion_downforce = a.curve()?
+                a.reader.skip(17 * 4)?
+                a.skip_curves(3)?
+            },
+            0x090ed08a => {
+                a.version(8)?
+                a.reader.skip(4 * 4)?
+                a.skip_curves(6)?
+                a.reader.skip(4)?
+                a.skip_curves(1)?
+                a.reader.skip(4)?
+            },
+            0x090ed08b => a.impact_and_adhesion(mut entry)?,
+            0x090ed08c => {
+                a.version(1)?
+                a.reader.skip(5 * 4)?
+            },
+            0x090ed08d => {
+                a.version(6)?
+                a.reader.skip(7 * 4)?
+            },
+            0x090ed08e => {
+                a.version(4)?
+                a.node_array(mut entry, true)?
+                a.node_array(mut entry, true)?
+                a.node(mut entry, Target.Other)?
+                a.node(mut entry, Target.Other)?
+                a.node_array(mut entry, false)?
+            },
+            0x090ed094 => a.turbo(mut entry)?,
+            0x090ed095 => a.air_control(mut entry)?,
+            0x090ed096 => a.gearbox(mut entry)?,
+            0x090ed097 => a.friction(mut entry)?,
+            0x090ed098 => {
+                a.version(2)?
+                a.reader.skip(9 * 4)?
+            },
+            0x090ed099 | 0x090ed09a => {
+                a.version(0)?
+                a.node(mut entry, Target.Other)?
+            },
+            0x090ed09b => a.jump_and_control(mut entry)?,
+            0x090ed09c => {
+                a.version(21)?
+                a.skip_curves(3)?
+                a.reader.skip(2 * 4)?
+                a.node(mut entry, Target.Other)?
+                a.node(mut entry, Target.Other)?
+                a.node(mut entry, Target.Other)?
+                a.skip_curves(4)?
+                a.reader.skip(4)?
+                a.node(mut entry, Target.Other)?
+                a.reader.skip(4)?
+                a.skip_curves(1)?
+                a.reader.skip(5 * 4)?
+                a.skip_curves(2)?
+                a.reader.skip(2 * 4)?
+                a.skip_curves(4)?
+                a.reader.skip(2 * 4)?
+                a.skip_curves(1)?
+                a.reader.skip(4)?
+            },
+            0x090ed09d => a.water_reference(mut entry)?,
+            WATER_MODEL => a.water_model(mut entry)?,
+            0x090ed09e => {
+                a.version(8)?
+                a.reader.skip(8 * 4)?
+                a.skip_curves(2)?
+                a.reader.skip(3 * 4)?
+            },
+            0x090ed09f => {
+                a.version(14)?
+                a.skip_curves(1)?
+                a.reader.skip(4 * 4)?
+                a.skip_curves(2)?
+                a.reader.skip(7 * 4)?
+                a.skip_curves(1)?
+                a.reader.skip(4)?
+                a.skip_curves(2)?
+                a.reader.skip(11 * 4)?
+                a.skip_curves(2)?
+                a.reader.skip(6 * 4)?
+            },
+            0x090ed0a0 => a.bumper(mut entry)?,
+            0x090ed0a1 => {
+                a.version(2)?
+                a.skip_curves(2)?
+                a.reader.skip(2 * 4)?
+                a.skip_curves(2)?
+                a.reader.skip(5 * 4)?
+                a.skip_curves(1)?
+            },
+            0x090ed0a2 => {
+                a.version(2)?
+                a.skip_curves(12)?
+            },
+            0x090ed0a3 => a.grip(mut entry)?,
+            0x090ed0a4 => a.power(mut entry)?,
+            0x090ed0a5 => a.hover(mut entry)?,
+            0x090ed0a6 => a.yaw(mut entry)?,
+            0x090ed0a7 => a.boost(mut entry)?,
+            0x090ed0a8 => a.drag(mut entry)?,
+            0x090ed0a9 => a.contact_impact(mut entry)?,
+            0x090ed0aa => {
+                a.version(0)?
+                entry.tuning.pipe_side_angle = a.reader.f32()?
+            },
+            0x090ed0ab => {
+                a.version(1)?
+                entry.tuning.slow_start_enabled = a.reader.u32()?
+                entry.tuning.slow_start_release_ms = a.reader.u32()?
+                entry.tuning.slow_start_speed_limit = a.reader.f32()?
+                entry.tuning.slow_start_boost = a.curve()?
+            },
+            0x090ed0ac => {
+                a.version(0)?
+                a.reader.skip(4)?
+            },
+            0x090ed0ad => a.water(mut entry)?,
+            0x090ed0ae => {
+                a.version(2)?
+                entry.tuning.special_contact_depth_enabled = a.reader.u32()?
+                entry.tuning.special_contact_depth_by_speed = a.curve()?
+                a.reader.skip(4)?
+            },
+            0x090ed0af => a.steering_and_pivot(mut entry)?,
+            0x090ed0b0 => {
+                let version = a.reader.u32()?
+                if version > 1 {
+                    fail packs.err("car transform tuning version $version")
+                }
+                entry.tuning.transform_suspension_length = a.reader.f32()?
+                if version >= 1 {
+                    entry.tuning.transform_height_offset = a.reader.f32()?
+                }
+            },
+            _ => fail packs.err("unsupported tuning chunk $id"),
+        }
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}

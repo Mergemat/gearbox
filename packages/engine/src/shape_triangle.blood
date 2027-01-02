@@ -1,0 +1,150 @@
+namespace engine.shape
+
+const HORIZONTAL_NORMAL_LIMIT: f32 = 0.99999
+
+@derive(Copy, Eq, Show)
+pub struct HorizontalTriangle {
+    pub vertices: [engine.math.Vec3; 3],
+    pub normal: engine.math.Vec3,
+}
+
+const HORIZONTAL_TRIANGLE_ZERO: HorizontalTriangle = HorizontalTriangle {
+    vertices: [engine.math.VEC3_ZERO, engine.math.VEC3_ZERO, engine.math.VEC3_ZERO],
+    normal: engine.math.VEC3_ZERO,
+}
+
+@inline
+pub fn split_horizontal_arr(
+    vertices: [engine.math.Vec3; 3],
+    normal: engine.math.Vec3,
+    capacity: u64,
+) -> ([HorizontalTriangle; 2], u64) {
+    let out: [HorizontalTriangle; 2] = [HORIZONTAL_TRIANGLE_ZERO, HORIZONTAL_TRIANGLE_ZERO]
+    let len: u64 = 0
+    let y0 = vertices[0].y
+    let y1 = vertices[1].y
+    let y2 = vertices[2].y
+    if std.f32.abs(normal.y) > HORIZONTAL_NORMAL_LIMIT {
+        let ord = order_y(y0, y1, y2)
+        if len < capacity {
+            out[len] = HorizontalTriangle { vertices: [vertices[ord[0]], vertices[ord[1]], vertices[ord[2]]], normal }
+            len = len + 1
+        }
+        return (out, len)
+    }
+    let has_pair = false
+    let p: u64 = 0
+    let q: u64 = 0
+    let r: u64 = 0
+    if y1 - y0 == 0.0 {
+        has_pair = true; p = 0; q = 2; r = 1
+    } else if y2 - y0 == 0.0 {
+        has_pair = true; p = 0; q = 1; r = 2
+    } else if y2 - y1 == 0.0 {
+        has_pair = true; p = 1; q = 0; r = 2
+    }
+    if has_pair {
+        if vertices[q].y > vertices[p].y {
+            if len < capacity {
+                out[len] = HorizontalTriangle { vertices: [vertices[q], vertices[p], vertices[r]], normal }
+                len = len + 1
+            }
+        } else {
+            if len < capacity {
+                out[len] = HorizontalTriangle { vertices: [vertices[p], vertices[r], vertices[q]], normal }
+                len = len + 1
+            }
+        }
+        return (out, len)
+    }
+    let ord = order_y(y0, y1, y2)
+    let a = ord[0]
+    let b = ord[1]
+    let c = ord[2]
+    let t = (vertices[b].y - vertices[c].y) / (vertices[a].y - vertices[c].y)
+    let split = engine.math.Vec3.new(
+        vertices[c].x + (vertices[a].x - vertices[c].x) * t,
+        vertices[b].y,
+        vertices[c].z + (vertices[a].z - vertices[c].z) * t,
+    )
+    if len < capacity {
+        out[len] = HorizontalTriangle { vertices: [vertices[a], split, vertices[b]], normal }
+        len = len + 1
+    }
+    if len < capacity {
+        out[len] = HorizontalTriangle { vertices: [split, vertices[b], vertices[c]], normal }
+        len = len + 1
+    }
+    (out, len)
+}
+
+pub fn split_horizontal(
+    vertices: [engine.math.Vec3; 3],
+    normal: engine.math.Vec3,
+    mut out: Vec<HorizontalTriangle>,
+    capacity: u64,
+) {
+    let y0 = vertices[0].y
+    let y1 = vertices[1].y
+    let y2 = vertices[2].y
+    if std.f32.abs(normal.y) > HORIZONTAL_NORMAL_LIMIT {
+        let ord = order_y(y0, y1, y2)
+        if out.len() < capacity {
+            out.push(HorizontalTriangle { vertices: [vertices[ord[0]], vertices[ord[1]], vertices[ord[2]]], normal })
+        }
+        return
+    }
+    let has_pair = false
+    let p: u64 = 0
+    let q: u64 = 0
+    let r: u64 = 0
+    if y1 - y0 == 0.0 {
+        has_pair = true; p = 0; q = 2; r = 1
+    } else if y2 - y0 == 0.0 {
+        has_pair = true; p = 0; q = 1; r = 2
+    } else if y2 - y1 == 0.0 {
+        has_pair = true; p = 1; q = 0; r = 2
+    }
+    if has_pair {
+        if vertices[q].y > vertices[p].y {
+            if out.len() < capacity {
+                out.push(HorizontalTriangle { vertices: [vertices[q], vertices[p], vertices[r]], normal })
+            }
+        } else {
+            if out.len() < capacity {
+                out.push(HorizontalTriangle { vertices: [vertices[p], vertices[r], vertices[q]], normal })
+            }
+        }
+        return
+    }
+    let ord = order_y(y0, y1, y2)
+    let a = ord[0]
+    let b = ord[1]
+    let c = ord[2]
+    let t = (vertices[b].y - vertices[c].y) / (vertices[a].y - vertices[c].y)
+    let split = engine.math.Vec3.new(
+        vertices[c].x + (vertices[a].x - vertices[c].x) * t,
+        vertices[b].y,
+        vertices[c].z + (vertices[a].z - vertices[c].z) * t,
+    )
+    if out.len() < capacity {
+        out.push(HorizontalTriangle { vertices: [vertices[a], split, vertices[b]], normal })
+    }
+    if out.len() < capacity {
+        out.push(HorizontalTriangle { vertices: [split, vertices[b], vertices[c]], normal })
+    }
+}
+
+fn order_y(a: f32, b: f32, c: f32) -> [u64; 3] {
+    if a > b {
+        if a > c {
+            if b > c { [0, 1, 2] } else { [0, 2, 1] }
+        } else {
+            [2, 0, 1]
+        }
+    } else if c > a {
+        if c > b { [2, 1, 0] } else { [1, 2, 0] }
+    } else {
+        [1, 0, 2]
+    }
+}

@@ -1,0 +1,9 @@
+Package {
+    name: "run"
+    deps: [
+        Dep { name: "engine" }
+        Dep { name: "gbx" }
+        Dep { name: "packs" }
+        Dep { name: "world" }
+    ]
+}

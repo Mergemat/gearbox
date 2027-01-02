@@ -1,5 +1,4 @@
-use gearbox_engine::collision::{CollisionWorld, Lists, QueryFilter, Ray};
-use gearbox_engine::shape::Geometry;
+use gearbox_engine::collision::{Lists, QueryFilter, Ray};
 use gearbox_engine::{Iso, Session, Vec3};
 
 pub const FEATURES: usize = 3;
@@ -52,29 +51,14 @@ const EXTRA: [Vec3; 6] = [
 
 pub fn read(session: &Session, out: &mut [f32], extra: &mut [f32]) {
     let body = session.body();
-    measure(
-        Geometry::new(&session.world, &session.state),
-        &session.state.collision_world[session.config.manager],
-        Iso { pos: body.pos, rot: body.rot },
-        out,
-        extra,
-    );
-}
-
-pub fn measure(
-    geometry: Geometry<'_>,
-    manager: &CollisionWorld,
-    pose: Iso,
-    out: &mut [f32],
-    extra: &mut [f32],
-) {
+    let pose = Iso { pos: body.pos, rot: body.rot };
     assert_eq!(out.len(), LEN);
     assert!(extra.is_empty() || extra.len() == EXTRA_LEN);
-    let filter = QueryFilter { lists: Lists::SURFACES, layers: 0x12_8002, ..QueryFilter::default() };
+    let filter = QueryFilter { lists: Lists::SURFACES, layers: 0x12_8002 };
     let up = pose.rot * Vec3::new(0.0, 1.0, 0.0);
     let cast = |direction: Vec3| {
         let ray = Ray { origin: pose.pos, direction: pose.rot * direction };
-        manager.raycast(geometry, ray, filter).map(|hit| (hit.fraction, hit.normal))
+        session.raycast(ray, filter).map(|hit| (hit.fraction, hit.normal))
     };
     let (sides, around) = extra.split_at_mut(extra.len().min(DIRECTIONS.len() * 2));
     for (i, (slot, &direction)) in out.as_chunks_mut::<FEATURES>().0.iter_mut().zip(&DIRECTIONS).enumerate() {

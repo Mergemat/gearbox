@@ -1,0 +1,480 @@
+namespace packs.solid
+
+fn cursor(b: [u8], p: u64) -> gbx.reader.Reader fails { packs.Error } {
+    try {
+        let r = gbx.reader.Reader.new(b)
+        r.skip(p)?
+        r
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+}
+
+fn chunk(b: [u8], start: u64, end: u64, id: u32) -> u64 fails { packs.Error } {
+    if start > end || end > b.len() {
+        fail packs.err("node bounds")
+    }
+    let slice = b[start..end]
+    if slice.len() >= 4 {
+        let b0 = (id & 0xFF).to_u8()
+        let b1 = ((id >> 8) & 0xFF).to_u8()
+        let b2 = ((id >> 16) & 0xFF).to_u8()
+        let b3 = ((id >> 24) & 0xFF).to_u8()
+        let limit = slice.len() - 4
+        let p: u64 = 0
+        while p <= limit {
+            if slice[p] == b0 && slice[p + 1] == b1 && slice[p + 2] == b2 && slice[p + 3] == b3 {
+                return start + p + 4
+            }
+            p = p + 1
+        }
+    }
+    fail packs.err("missing chunk $id")
+}
+
+fn skip_id(mut r: gbx.reader.Reader) fails { packs.Error } {
+    try {
+        let id = r.u32()?
+        if id == 3 {
+            id = r.u32()?
+        }
+        if id != std.u32.MAX && (id & 0xc0000000) != 0 && (id & 0x3fffffff) == 0 {
+            let _ = r.string()?
+        }
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+}
+
+fn node(ctx: packs.prefab.Ctx, index: u32) -> packs.nodes.NodeSpan fails { packs.Error } {
+    for i in 0..ctx.layout.nodes.len() {
+        if ctx.layout.nodes[i].index == index {
+            return ctx.layout.nodes[i]
+        }
+    }
+    fail packs.err("missing visual node $index")
+}
+
+fn reference(mut r: gbx.reader.Reader, ctx: packs.prefab.Ctx) -> u32 fails { packs.Error } {
+    try {
+        let index = r.u32()?
+        let n = node(ctx, index)?
+        if r.pos() + 4 == n.start {
+            let .Some(end) = n.end else {
+                fail packs.err("visual node without end")
+            }
+            r.skip(end - r.pos())?
+        }
+        index
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn positions(ctx: packs.prefab.Ctx, index: u32) -> Vec<[f32; 3]> fails { packs.Error } {
+    let n = node(ctx, index)?
+    if n.class_id != packs.vertex.CLASS {
+        fail packs.err("position stream class ${n.class_id}")
+    }
+    let r = cursor(ctx.buf.view_of(), n.start)?
+    let count = packs.vertex.header(mut r)?
+    try {
+        if r.u32()? != std.u32.MAX {
+            fail packs.err("shared vertex stream not decoded")
+        }
+        let decls = packs.vertex.declarations(mut r, count)?
+        let out: Option<Vec<[f32; 3]>> = .None
+        for i in 0..decls.len() {
+            let (semantic, ty, bytes) = decls[i]
+            if semantic == 0 && ty == 2 {
+                let vs = Vec.with_capacity<[f32; 3]>(count)
+                for _ in 0..count {
+                    vs.push(r.vec3()?)
+                }
+                out = .Some(move vs)
+            } else {
+                r.skip(bytes)?
+            }
+        }
+        let .Some(res) = move out else {
+            fail packs.err("vertex stream without positions")
+        }
+        res
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+@overflow(wrap)
+fn wrap_add_i32(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+fn visual(ctx: packs.prefab.Ctx, index: u32) -> (Vec<[f32; 3]>, Vec<u32>) fails { packs.Error } {
+    let n = node(ctx, index)?
+    if n.class_id != 0x0901e000 {
+        fail packs.err("collision visual class ${n.class_id}")
+    }
+    let .Some(end) = n.end else {
+        fail packs.err("visual without end")
+    }
+    let chunk_pos = chunk(ctx.buf.view_of(), n.start, end, 0x0900600fu32)?
+    let r = cursor(ctx.buf.view_of(), chunk_pos)?
+    try {
+        let version = r.u32()?
+        if version < 4 || version > 6 {
+            fail packs.err("visual version $version")
+        }
+        let flags = r.u32()?
+        if (flags & 7) != 0 {
+            fail packs.err("skinned collision visual")
+        }
+        let _ = r.u32()?
+        let count = r.len()?
+        if count == 0 {
+            return ([], [])
+        }
+        let streams = r.len()?
+        if streams != 1 {
+            fail packs.err("collision visual has $streams vertex streams")
+        }
+        let stream = reference(mut r, ctx)?
+        let vertices = positions(ctx, stream)?
+        if vertices.len() != count {
+            fail packs.err("visual/stream vertex count differs")
+        }
+        let idx_bytes = packs.nodes.visual_indices(ctx.buf.view_of(), ctx.layout.nodes.view_of(), n.start)?
+        let ir = gbx.reader.Reader.new(idx_bytes)
+        if !ir.bool32()? {
+            fail packs.err("collision visual without index buffer")
+        }
+        let kind = ir.u32()?
+        if kind != 0x09057000 && kind != 0x09057001 {
+            fail packs.err("index buffer chunk $kind")
+        }
+        let _ = ir.u32()?
+        let n_indices = ir.len()?
+        let indices = Vec.with_capacity<u32>(n_indices)
+        let last: i32 = 0
+        for _ in 0..n_indices {
+            let v: i32 = if kind == 0x09057001 {
+                wrap_add_i32(last, ir.i16()?.to_i32())
+            } else {
+                ir.u16()?.to_i32()
+            }
+            last = v
+            indices.push(v.to_u32() & 0xFFFF)
+        }
+        if (indices.len() % 3) != 0 {
+            fail packs.err("invalid visual triangle indices")
+        }
+        for i in 0..indices.len() {
+            if indices[i].to_u64() >= vertices.len() {
+                fail packs.err("invalid visual triangle indices")
+            }
+        }
+        (vertices, indices)
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+pub fn collision(
+    ctx: packs.prefab.Ctx,
+    start: u64,
+    resolve: |str| -> [u8; 2] fails E,
+) -> packs.surface.Surface fails { packs.Error, E } {
+    let r = cursor(ctx.buf.view_of(), start)?
+    try {
+        if r.u32()? != 0x090bb000 {
+            fail packs.err("Solid2 chunk")
+        }
+        let version = r.u32()?
+        if version < 29 || version > 34 {
+            fail packs.err("Solid2 version $version")
+        }
+        skip_id(mut r)?
+        let n_geoms = r.len()?
+        let geoms = Vec.with_capacity<(u32, u32, u32)>(n_geoms)
+        for _ in 0..n_geoms {
+            let vis = r.u32()?
+            let mat = r.u32()?
+            let _ = r.u32()?
+            let flags = r.u32()?
+            if version >= 32 {
+                let _ = r.u32()?
+            }
+            geoms.push((vis, mat, flags))
+        }
+        if r.u32()? != 10 {
+            fail packs.err("visual array version")
+        }
+        let n_vis = r.len()?
+        let visuals = Vec.with_capacity<u32>(n_vis)
+        for _ in 0..n_vis {
+            visuals.push(reference(mut r, ctx)?)
+        }
+        let n_ids = r.len()?
+        for _ in 0..n_ids {
+            skip_id(mut r)?
+        }
+        let material_count = r.len()?
+        let refs: Vec<packs.prefab.NodeLink<u64>> = if material_count > 0 {
+            custom_materials(ctx, mut r, version, material_count)?
+        } else {
+            if r.u32()? != 10 {
+                fail packs.err("material array version")
+            }
+            let nm = r.len()?
+            let list = Vec.with_capacity<packs.prefab.NodeLink<u64>>(nm)
+            for _ in 0..nm {
+                list.push(node_link(ctx, mut r)?)
+            }
+            list
+        }
+        let materials = Vec.with_capacity<[u8; 2]>(refs.len())
+        for i in 0..refs.len() {
+            materials.push(material_ids(ctx, refs[i].clone(), resolve)?)
+        }
+        let vertices: Vec<[f32; 3]> = []
+        let triangles: Vec<packs.surface.MeshTri> = []
+        let has_geometry = false
+        for gi in 0..geoms.len() {
+            let (vi, mi, flags) = geoms[gi]
+            if (flags & 1) == 0 {
+                continue
+            }
+            if mi.to_u64() >= materials.len() {
+                fail packs.err("shaded geometry material index")
+            }
+            let ids = materials[mi.to_u64()]
+            if ids[0] == 28 {
+                continue
+            }
+            if vi.to_u64() >= visuals.len() {
+                fail packs.err("shaded geometry visual index")
+            }
+            let (vs, indices) = visual(ctx, visuals[vi.to_u64()])?
+            has_geometry = true
+            let base = vertices.len().to_i32()
+            for k in 0..vs.len() {
+                let x = vs[k][0]
+                let y = vs[k][1]
+                let z = vs[k][2]
+                vertices.push([
+                    ((y * 0.0 + x * 1.0) + z * 0.0) + 0.0,
+                    ((x * 0.0 + y * 1.0) + z * 0.0) + 0.0,
+                    ((x * 0.0 + y * 0.0) + z * 1.0) + 0.0,
+                ])
+            }
+            let tri_count = indices.len() / 3
+            for k in 0..tri_count {
+                let t0 = indices[3 * k].to_i32()
+                let t1 = indices[3 * k + 1].to_i32()
+                let t2 = indices[3 * k + 2].to_i32()
+                triangles.push(packs.surface.MeshTri {
+                    v: [base + t0, base + t1, base + t2],
+                    flags: ids,
+                    material: 0i16,
+                })
+            }
+        }
+        let surf: Option<packs.surface.SurfNode> = if has_geometry {
+            .Some(packs.surface.SurfNode {
+                kind: 7,
+                surf: packs.surface.Surf.Mesh { version: 7, vertices, triangles },
+                gameplay_main_dir: .Some([0.0, 0.0, 1.0]),
+            })
+        } else {
+            .None
+        }
+        packs.surface.Surface {
+            version: 4,
+            surf_version: 2,
+            surf,
+            materials: [],
+            material_ids: [],
+        }
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn material_ids(
+    ctx: packs.prefab.Ctx,
+    material: packs.prefab.NodeLink<u64>,
+    resolve: |str| -> [u8; 2] fails E,
+) -> [u8; 2] fails { packs.Error, E } {
+    let start: u64 = match material {
+        .External(path) => return resolve(packs.material.material_link_path(path))?,
+        .Inline(s) => s,
+        .Earlier(index) => node(ctx, index)?.start,
+        .Null => fail packs.err("null collision material"),
+    }
+    let found: Option<packs.nodes.NodeSpan> = .None
+    for i in 0..ctx.layout.nodes.len() {
+        if ctx.layout.nodes[i].start == start {
+            found = .Some(ctx.layout.nodes[i])
+            break
+        }
+    }
+    let .Some(n) = found else {
+        fail packs.err("collision material node")
+    }
+    let ids: packs.material.MaterialIds = match n.class_id {
+        0x090fd000 => {
+            let mat = packs.material.user_material(ctx.buf.view_of(), start)?
+            if mat.link is .Some(link) {
+                if mat.has_parameters && !link.starts_with("Editors") {
+                    return resolve(link)?
+                }
+            }
+            mat.ids
+        },
+        0x09079000 => {
+            let .Some(end) = n.end else {
+                fail packs.err("material end")
+            }
+            packs.material.material_ids(ctx.buf.view_of()[start..end])?
+        },
+        class => fail packs.err("collision material class $class"),
+    }
+    [ids.surface, ids.gameplay]
+}
+
+pub fn external_materials(ctx: packs.prefab.Ctx, start: u64) -> Vec<str> fails { packs.Error } {
+    let r = cursor(ctx.buf.view_of(), start)?
+    try {
+        if r.u32()? != 0x090bb000 {
+            fail packs.err("Solid2 chunk")
+        }
+        let version = r.u32()?
+        if version < 29 || version > 34 {
+            fail packs.err("Solid2 version $version")
+        }
+        skip_id(mut r)?
+        let n = r.len()?
+        let stride: u64 = if version >= 32 { 20 } else { 16 }
+        r.skip(n * stride)?
+        if r.u32()? != 10 {
+            fail packs.err("visual array version")
+        }
+        let nv = r.len()?
+        for _ in 0..nv {
+            let _ = reference(mut r, ctx)?
+        }
+        let nids = r.len()?
+        for _ in 0..nids {
+            skip_id(mut r)?
+        }
+        if r.u32()? != 0 {
+            return []
+        }
+        if r.u32()? != 10 {
+            fail packs.err("material array version")
+        }
+        let nm = r.len()?
+        let out: Vec<str> = []
+        for _ in 0..nm {
+            match ctx.noderef_skip(mut r)? {
+                .External(p) => out.push(p),
+                .Null => {},
+                _ => fail packs.err("unsupported inline Solid2 material modifier traversal"),
+            }
+        }
+        out
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn node_link(ctx: packs.prefab.Ctx, mut r: gbx.reader.Reader) -> packs.prefab.NodeLink<u64> fails { packs.Error } {
+    ctx.noderef(mut r) { c, mut r, _ =>
+        let start = r.pos()
+        c.skip_node(mut r)?
+        start
+    }?
+}
+
+fn skip_reference(ctx: packs.prefab.Ctx, mut r: gbx.reader.Reader) fails { packs.Error } {
+    let _ = ctx.noderef_skip(mut r)?
+}
+
+pub fn custom_materials(
+    ctx: packs.prefab.Ctx,
+    mut r: gbx.reader.Reader,
+    version: u32,
+    count: u64,
+) -> Vec<packs.prefab.NodeLink<u64>> fails { packs.Error } {
+    skip_skeleton(ctx, mut r, version)?
+    try {
+        let out = Vec.with_capacity<packs.prefab.NodeLink<u64>>(count)
+        for _ in 0..count {
+            let name = r.string()?
+            if name.is_empty() {
+                out.push(node_link(ctx, mut r)?)
+            } else {
+                out.push(packs.prefab.NodeLink.External(name))
+            }
+        }
+        out
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn skip_skeleton(ctx: packs.prefab.Ctx, mut r: gbx.reader.Reader, version: u32) fails { packs.Error } {
+    try {
+        skip_reference(ctx, mut r)?
+        let n1 = r.len()?
+        r.skip(n1 * 4)?
+        let _ = r.u32()?
+        if r.bool32()? {
+            let v = r.u32()?
+            r.skip(4 + 4 + 4 + 8 * 4 + 8)?
+            let n2 = r.len()?
+            r.skip(n2 * 24)?
+            if v >= 1 {
+                let n3 = r.len()?
+                r.skip(n3 * 16)?
+            }
+        }
+        r.skip(8)?
+        let _ = r.string()?
+        let _ = r.string()?
+        let _ = r.string()?
+        let n4 = r.len()?
+        for _ in 0..n4 {
+            skip_id(mut r)?
+            if r.bool32()? {
+                skip_reference(ctx, mut r)?
+            } else {
+                let _ = r.string()?
+            }
+            r.skip(48 + 6 * 4)?
+            if r.bool32()? {
+                r.skip(3 * 4)?
+            }
+        }
+        let n5 = r.len()?
+        for _ in 0..n5 {
+            skip_reference(ctx, mut r)?
+        }
+        let n6 = r.len()?
+        r.skip(n6 * 8)?
+        r.skip(3 * 4)?
+        let _ = r.string()?
+        if version >= 30 {
+            let _ = r.u32()?
+        }
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}

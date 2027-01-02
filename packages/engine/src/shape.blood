@@ -1,0 +1,404 @@
+namespace engine.shape
+
+pub fn geometry_code(geometry: engine.static_world.Geometry) -> u32 {
+    match geometry {
+        .Mesh(_) => 7,
+        .Compound(_) => 13,
+        .Convex(_) => 10,
+    }
+}
+
+@inline
+pub fn shape_code(world: engine.world.World, state: engine.world.State, r: engine.ids.ShapeId) -> u32 {
+    match r {
+        .Sphere(_) => 0,
+        .Ellipsoid(_) => 1,
+        .Box(_) => 6,
+        .Shared(id) => geometry_code(world.statics.shapes[id.index()].geometry),
+        .Owned(id) => geometry_code(state.owned_shape[id.index()].geometry),
+        .Compound(_) => 15,
+    }
+}
+
+@inline
+pub fn is_mesh(world: engine.world.World, state: engine.world.State, r: engine.ids.ShapeId) -> bool {
+    match r {
+        .Shared(id) => world.statics.shapes[id.index()].geometry is .Mesh(_),
+        .Owned(id) => state.owned_shape[id.index()].geometry is .Mesh(_),
+        _ => false,
+    }
+}
+
+fn compound_box_with_base(
+    world: engine.world.World,
+    state: engine.world.State,
+    base_id: engine.ids.ShapeId,
+    transforms: [engine.math.Iso],
+    pose: Option<engine.math.Iso>,
+) -> engine.math.Aabb {
+    match base_id {
+        .Shared(id) => match world.statics.shapes[id.index()].geometry {
+            .Compound(base) => compound_box(world, state, base, transforms, base.children.len(), pose),
+            _ => {
+                assert false
+                engine.math.AABB_EMPTY
+            },
+        },
+        .Owned(id) => match state.owned_shape[id.index()].geometry {
+            .Compound(base) => compound_box(world, state, base, transforms, base.children.len(), pose),
+            _ => {
+                assert false
+                engine.math.AABB_EMPTY
+            },
+        },
+        _ => {
+            assert false
+            engine.math.AABB_EMPTY
+        },
+    }
+}
+
+fn compound_box(
+    world: engine.world.World,
+    state: engine.world.State,
+    base: engine.static_world.Compound,
+    transforms: [engine.math.Iso],
+    limit: u64,
+    pose: Option<engine.math.Iso>,
+) -> engine.math.Aabb {
+    assert limit <= base.children.len()
+    assert limit <= transforms.len()
+    if limit == 0 {
+        return engine.math.AABB_EMPTY
+    }
+    let first_iso = match pose {
+        .Some(iso) => iso.compose(transforms[0]),
+        .None => transforms[0],
+    }
+    let acc = world_box(world, state, base.children[0], first_iso)
+    let i: u64 = 1
+    while i < limit {
+        let local = transforms[i]
+        let child_iso = match pose {
+            .Some(iso) => iso.compose(local),
+            .None => local,
+        }
+        acc = engine.tree.box_union(acc, world_box(world, state, base.children[i], child_iso))
+        i = i + 1
+    }
+    acc
+}
+
+fn geometry_local_bounds(
+    world: engine.world.World,
+    state: engine.world.State,
+    geometry: engine.static_world.Geometry,
+) -> engine.math.Aabb {
+    match geometry {
+        .Mesh(s) => {
+            if !s.cooked.is_empty() {
+                s.tree.bounds
+            } else {
+                engine.math.AABB_EMPTY
+            }
+        },
+        .Convex(s) => s.bounds,
+        .Compound(s) => {
+            let n = if s.children.len() < s.locations.len() { s.children.len() } else { s.locations.len() }
+            compound_box(world, state, s, s.locations, n, .None)
+        },
+    }
+}
+
+@inline
+pub fn local_box(world: engine.world.World, state: engine.world.State, shape: engine.ids.ShapeId) -> engine.math.Aabb {
+    match shape {
+        .Sphere(id) => {
+            let r = state.sphere_shape[id.index()].radius
+            engine.math.Aabb.new(engine.math.VEC3_ZERO, engine.math.Vec3.new(r, r, r))
+        },
+        .Ellipsoid(id) => engine.math.Aabb.new(engine.math.VEC3_ZERO, state.ellipsoid_shape[id.index()].radii),
+        .Box(id) => world.box_shape[id.index()].bounds,
+        .Shared(id) => geometry_local_bounds(world, state, world.statics.shapes[id.index()].geometry),
+        .Owned(id) => geometry_local_bounds(world, state, state.owned_shape[id.index()].geometry),
+        .Compound(id) => {
+            let base = state.compound_instance[id.index()].base
+            compound_box_with_base(world, state, base, state.compound_instance[id.index()].transforms, .None)
+        },
+    }
+}
+
+fn geometry_world_bounds(
+    world: engine.world.World,
+    state: engine.world.State,
+    geometry: engine.static_world.Geometry,
+    iso: engine.math.Iso,
+) -> engine.math.Aabb {
+    match geometry {
+        .Compound(_) => {
+            assert false
+            engine.math.AABB_EMPTY
+        },
+        _ => geometry_local_bounds(world, state, geometry).transform(iso),
+    }
+}
+
+@inline
+pub fn world_box(
+    world: engine.world.World,
+    state: engine.world.State,
+    shape: engine.ids.ShapeId,
+    iso: engine.math.Iso,
+) -> engine.math.Aabb {
+    match shape {
+        .Sphere(id) => {
+            let r = state.sphere_shape[id.index()].radius
+            engine.math.Aabb.new(iso.pos, engine.math.Vec3.new(r, r, r))
+        },
+        .Ellipsoid(id) => {
+            engine.math.Aabb.new(engine.math.VEC3_ZERO, state.ellipsoid_shape[id.index()].radii).transform(iso)
+        },
+        .Box(id) => world.box_shape[id.index()].bounds.transform(iso),
+        .Shared(id) => geometry_world_bounds(world, state, world.statics.shapes[id.index()].geometry, iso),
+        .Owned(id) => geometry_world_bounds(world, state, state.owned_shape[id.index()].geometry, iso),
+        .Compound(id) => {
+            let base = state.compound_instance[id.index()].base
+            compound_box_with_base(world, state, base, state.compound_instance[id.index()].transforms, .Some(iso))
+        },
+    }
+}
+
+pub fn entries(
+    world: engine.world.World,
+    state: engine.world.State,
+    shape: engine.ids.ShapeId,
+    iso: engine.math.Iso,
+    item: Option<engine.ids.ItemId>,
+    tag: u64,
+) -> Vec<engine.collision.ShapeEntry> {
+    let out: Vec<engine.collision.ShapeEntry> = []
+    add_entries(world, state, shape, iso, item, tag, mut out)
+    out
+}
+
+fn add_compound_entries(
+    world: engine.world.World,
+    state: engine.world.State,
+    base: engine.static_world.Compound,
+    transforms: [engine.math.Iso],
+    has_tags: bool,
+    tags: [u64],
+    limit: u64,
+    iso: engine.math.Iso,
+    item: Option<engine.ids.ItemId>,
+    default_tag: u64,
+    mut out: Vec<engine.collision.ShapeEntry>,
+) {
+    let i: u64 = 0
+    while i < limit {
+        let child = base.children[i]
+        let local = transforms[i]
+        let child_tag = if has_tags { tags[i] } else { default_tag }
+        add_entries(world, state, child, iso.compose(local), item, child_tag, mut out)
+        i = i + 1
+    }
+}
+
+fn add_compound_instance_entries(
+    world: engine.world.World,
+    state: engine.world.State,
+    base_id: engine.ids.ShapeId,
+    transforms: [engine.math.Iso],
+    tags: [u64],
+    iso: engine.math.Iso,
+    item: Option<engine.ids.ItemId>,
+    default_tag: u64,
+    mut out: Vec<engine.collision.ShapeEntry>,
+) {
+    let limit = tags.len()
+    match base_id {
+        .Shared(id) => match world.statics.shapes[id.index()].geometry {
+            .Compound(base) => add_compound_entries(world, state, base, transforms, true, tags, limit, iso, item, default_tag, mut out),
+            _ => { assert false },
+        },
+        .Owned(id) => match state.owned_shape[id.index()].geometry {
+            .Compound(base) => add_compound_entries(world, state, base, transforms, true, tags, limit, iso, item, default_tag, mut out),
+            _ => { assert false },
+        },
+        _ => { assert false },
+    }
+}
+
+pub fn add_entries(
+    world: engine.world.World,
+    state: engine.world.State,
+    shape: engine.ids.ShapeId,
+    iso: engine.math.Iso,
+    item: Option<engine.ids.ItemId>,
+    tag: u64,
+    mut out: Vec<engine.collision.ShapeEntry>,
+) {
+    match shape {
+        .Shared(id) => match world.statics.shapes[id.index()].geometry {
+            .Compound(s) => {
+                let n = if s.children.len() < s.locations.len() { s.children.len() } else { s.locations.len() }
+                let empty_tags: [u64; 0] = []
+                add_compound_entries(world, state, s, s.locations, false, empty_tags, n, iso, item, tag, mut out)
+            },
+            _ => {
+                out.push(engine.collision.ShapeEntry {
+                    shape,
+                    iso,
+                    item,
+                    tag,
+                    bounds: world_box(world, state, shape, iso),
+                })
+            },
+        },
+        .Owned(id) => match state.owned_shape[id.index()].geometry {
+            .Compound(s) => {
+                let n = if s.children.len() < s.locations.len() { s.children.len() } else { s.locations.len() }
+                let empty_tags: [u64; 0] = []
+                add_compound_entries(world, state, s, s.locations, false, empty_tags, n, iso, item, tag, mut out)
+            },
+            _ => {
+                out.push(engine.collision.ShapeEntry {
+                    shape,
+                    iso,
+                    item,
+                    tag,
+                    bounds: world_box(world, state, shape, iso),
+                })
+            },
+        },
+        .Compound(id) => {
+            let base = state.compound_instance[id.index()].base
+            add_compound_instance_entries(
+                world,
+                state,
+                base,
+                state.compound_instance[id.index()].transforms,
+                state.compound_instance[id.index()].tags,
+                iso,
+                item,
+                tag,
+                mut out,
+            )
+        },
+        _ => {
+            out.push(engine.collision.ShapeEntry {
+                shape,
+                iso,
+                item,
+                tag,
+                bounds: world_box(world, state, shape, iso),
+            })
+        },
+    }
+}
+
+fn place_compound_shapes(
+    world: engine.world.World,
+    state: engine.world.State,
+    base: engine.static_world.Compound,
+    transforms: [engine.math.Iso],
+    limit: u64,
+    mut entries: Vec<engine.collision.ShapeEntry>,
+    index: u32,
+    iso: engine.math.Iso,
+) {
+    let i: u64 = 0
+    while i < limit {
+        place_shapes(
+            world,
+            state,
+            mut entries,
+            engine.numeric.wrap_add_u32(index, i.to_u32()),
+            base.children[i],
+            iso.compose(transforms[i]),
+        )
+        i = i + 1
+    }
+}
+
+fn place_compound_instance_shapes(
+    world: engine.world.World,
+    state: engine.world.State,
+    base_id: engine.ids.ShapeId,
+    transforms: [engine.math.Iso],
+    limit: u64,
+    mut entries: Vec<engine.collision.ShapeEntry>,
+    index: u32,
+    iso: engine.math.Iso,
+) {
+    match base_id {
+        .Shared(id) => match world.statics.shapes[id.index()].geometry {
+            .Compound(base) => place_compound_shapes(world, state, base, transforms, limit, mut entries, index, iso),
+            _ => { assert false },
+        },
+        .Owned(id) => match state.owned_shape[id.index()].geometry {
+            .Compound(base) => place_compound_shapes(world, state, base, transforms, limit, mut entries, index, iso),
+            _ => { assert false },
+        },
+        _ => { assert false },
+    }
+}
+
+pub fn place_shapes(
+    world: engine.world.World,
+    state: engine.world.State,
+    mut entries: Vec<engine.collision.ShapeEntry>,
+    index: u32,
+    shape: engine.ids.ShapeId,
+    iso: engine.math.Iso,
+) {
+    match shape {
+        .Shared(id) => match world.statics.shapes[id.index()].geometry {
+            .Compound(s) => {
+                let n = if s.children.len() < s.locations.len() { s.children.len() } else { s.locations.len() }
+                place_compound_shapes(world, state, s, s.locations, n, mut entries, index, iso)
+            },
+            _ => {
+                let idx = index.to_u64()
+                let entry = entries[idx]
+                entry.iso = iso
+                entry.bounds = world_box(world, state, entry.shape, iso)
+                entries[idx] = entry
+            },
+        },
+        .Owned(id) => match state.owned_shape[id.index()].geometry {
+            .Compound(s) => {
+                let n = if s.children.len() < s.locations.len() { s.children.len() } else { s.locations.len() }
+                place_compound_shapes(world, state, s, s.locations, n, mut entries, index, iso)
+            },
+            _ => {
+                let idx = index.to_u64()
+                let entry = entries[idx]
+                entry.iso = iso
+                entry.bounds = world_box(world, state, entry.shape, iso)
+                entries[idx] = entry
+            },
+        },
+        .Compound(id) => {
+            let base = state.compound_instance[id.index()].base
+            let limit = state.compound_instance[id.index()].tags.len()
+            place_compound_instance_shapes(
+                world,
+                state,
+                base,
+                state.compound_instance[id.index()].transforms,
+                limit,
+                mut entries,
+                index,
+                iso,
+            )
+        },
+        _ => {
+            let idx = index.to_u64()
+            let entry = entries[idx]
+            entry.iso = iso
+            entry.bounds = world_box(world, state, entry.shape, iso)
+            entries[idx] = entry
+        },
+    }
+}

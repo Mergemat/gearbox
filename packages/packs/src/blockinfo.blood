@@ -1,0 +1,766 @@
+namespace packs.blockinfo
+
+@derive(Eq)
+pub struct Mobil {
+    pub index: u32,
+    pub solid_frequency: u32,
+    pub geom_translation: Option<[f32; 3]>,
+    pub geom_rotation: Option<[f32; 3]>,
+    pub prefab: Option<str>,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum VariantKind {
+    Ground,
+    Air,
+}
+
+@derive(Eq)
+pub struct UnitClips {
+    pub faces: [Vec<Option<str>>; 6],
+    pub directions: [u16; 2],
+}
+
+pub fn UnitClips.default() -> UnitClips {
+    UnitClips {
+        faces: [[], [], [], [], [], []],
+        directions: [0u16, 0u16],
+    }
+}
+
+@derive(Eq)
+pub struct AutoTerrain {
+    pub coord: [i32; 3],
+    pub steps: Vec<Option<str>>,
+    pub index: u32,
+    pub dir: u32,
+    pub target: Option<str>,
+}
+
+@derive(Eq)
+pub struct Variant {
+    pub kind: VariantKind,
+    pub index: u64,
+    pub mobils: Vec<Vec<Mobil>>,
+    pub units: Vec<[i32; 3]>,
+    pub unit_clips: Vec<Vec<str>>,
+    pub clip_faces: Vec<UnitClips>,
+    pub ground_archive: Option<u64>,
+    pub waypoint_trigger: Option<str>,
+    pub legacy_waypoint_trigger: Option<u64>,
+}
+
+@derive(Eq)
+pub struct BlockInfo {
+    pub name: Option<str>,
+    pub class_id: u32,
+    pub waypoint: Option<str>,
+    pub no_respawn: bool,
+    pub variants: Vec<Variant>,
+    pub material_modifier: Option<str>,
+    pub material_modifier2: Option<str>,
+    pub clip_type: u32,
+    pub symmetrical_clip: Option<str>,
+}
+
+pub fn waypoint_tag(kind: u32) -> Option<str> {
+    match kind {
+        0 => .Some("Spawn"),
+        1 => .Some("Goal"),
+        2 => .Some("Checkpoint"),
+        4 => .Some("StartFinish"),
+        _ => .None,
+    }
+}
+
+pub fn is_clip(class_id: u32) -> bool {
+    class_id == 0x03053000 || class_id == 0x03340000 || class_id == 0x0335b000
+}
+
+pub fn is_block_info(class_id: u32) -> bool {
+    let hi = class_id >> 12
+    hi == 0x0304f
+        || hi == 0x03050
+        || hi == 0x0314c
+        || hi == 0x03051
+        || hi == 0x03052
+        || hi == 0x03053
+        || hi == 0x03054
+        || hi == 0x03340
+        || hi == 0x0335a
+        || hi == 0x0335b
+}
+
+fn u32_at(b: [u8], p: u64) -> Option<u32> {
+    if p > b.len() || b.len() - p < 4 {
+        return .None
+    }
+    let v = b[p].to_u32()
+        | (b[p + 1].to_u32() << 8)
+        | (b[p + 2].to_u32() << 16)
+        | (b[p + 3].to_u32() << 24)
+    .Some(v)
+}
+
+fn symmetrical_clip(b: [u8], p: u64) -> Option<str> {
+    if u32_at(b, p + 4) != .Some(gbx.reader.SKIP) {
+        return .None
+    }
+    let q = p + 16
+    let .Some(first) = u32_at(b, q) else { return .None }
+    q = q + 4
+    if first != std.u32.MAX && (first & 0xc000_0000) != 0 && (first & 0x3fff_ffff) == 0 {
+        let .Some(skip_n) = u32_at(b, q) else { return .None }
+        q = q + 4 + skip_n.to_u64()
+    }
+    let .Some(id) = u32_at(b, q) else { return .None }
+    if id == std.u32.MAX || (id & 0xc000_0000) == 0 || (id & 0x3fff_ffff) != 0 {
+        return .None
+    }
+    let .Some(n_u32) = u32_at(b, q + 4) else { return .None }
+    let n = n_u32.to_u64()
+    if q + 8 > b.len() || n > b.len() - (q + 8) {
+        return .None
+    }
+    .Some(b[q + 8..q + 8 + n].to_vec().into_str_lossy())
+}
+
+fn find_all(b: [u8], from: u64, word: u32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if from > b.len() || b.len() - from < 4 {
+        return out
+    }
+    let b0 = (word & 0xFF).to_u8()
+    let b1 = ((word >> 8) & 0xFF).to_u8()
+    let b2 = ((word >> 16) & 0xFF).to_u8()
+    let b3 = ((word >> 24) & 0xFF).to_u8()
+    let limit = b.len() - 4
+    let p = from
+    while p <= limit {
+        if b[p] == b0 && b[p + 1] == b1 && b[p + 2] == b2 && b[p + 3] == b3 {
+            out.push(p)
+        }
+        p = p + 1
+    }
+    out
+}
+
+fn path_of(r: packs.prefab.NodeLink<u8>) -> Option<str> {
+    match r {
+        .External(p) => .Some(p.clone()),
+        _ => .None,
+    }
+}
+
+fn mobil(ctx: packs.prefab.Ctx, index: u32, start: u64, end: u64) -> Mobil fails { packs.Error } {
+    let b = ctx.buf.view_of()
+    let lim = if end < b.len() { end } else { b.len() }
+    let hits = find_all(b[0..lim], start, 0x03122003u32)
+    let m = Mobil {
+        index,
+        solid_frequency: 0,
+        geom_translation: .None,
+        geom_rotation: .None,
+        prefab: .None,
+    }
+    if hits.is_empty() {
+        return m
+    }
+    let at = hits[0]
+    try {
+        let r = gbx.reader.Reader.new(b)
+        r.skip(at + 4)?
+        let version = r.u32()?
+        if version < 14 || version >= 64 {
+            fail packs.err("mobil chunk version $version")
+        }
+        m.solid_frequency = r.u32()?
+        if r.u8()? != 0 {
+            m.geom_translation = .Some(r.vec3()?)
+            m.geom_rotation = .Some(r.vec3()?)
+        }
+        let solid = ctx.noderef_skip(mut r)?
+        if solid is .Null {
+            let _ = ctx.noderef_skip(mut r)?
+        }
+        m.prefab = path_of(ctx.noderef_skip(mut r)?)
+        m
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn ref_span(ctx: packs.prefab.Ctx, mut r: gbx.reader.Reader) -> Option<(u64, u32)> fails { packs.Error } {
+    let link = ctx.noderef(mut r) { c, mut r, class =>
+        let start = r.pos()
+        c.skip_node(mut r)?
+        (start, class)
+    }?
+    match link {
+        .Inline(span) => .Some(span),
+        .Earlier(index) => {
+            for i in 0..ctx.layout.nodes.len() {
+                if ctx.layout.nodes[i].index == index {
+                    return .Some((ctx.layout.nodes[i].start, ctx.layout.nodes[i].class_id))
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+pub struct DefinedIds {
+    pub entries: Vec<(u64, str)>,
+}
+
+pub fn DefinedIds.scan(buf: [u8], from: u64) -> DefinedIds {
+    let entries: Vec<(u64, str)> = []
+    let p = from
+    while p < buf.len() {
+        match packs.unpack.new_id_at(buf, p) {
+            .Some((id, end)) => {
+                entries.push((p, id))
+                p = end
+            },
+            .None => {
+                p = p + 1
+            },
+        }
+    }
+    DefinedIds { entries }
+}
+
+pub fn DefinedIds.read(d: DefinedIds, mut r: gbx.reader.Reader) -> Option<str> fails { packs.Error } {
+    try {
+        let at = r.pos()
+        let id = r.u32()?
+        if id == std.u32.MAX || (id & 0xc000_0000) == 0 {
+            return .None
+        }
+        let n = (id & 0x3fff_ffff).to_u64()
+        if n == 0 {
+            return .Some(r.string()?)
+        }
+        let idx = n - 1
+        if idx < d.entries.len() && d.entries[idx].0 < at {
+            .Some(d.entries[idx].1.clone())
+        } else {
+            .None
+        }
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+}
+
+pub fn auto_terrain(
+    buf: [u8],
+    layout: packs.nodes.Layout,
+    path: str,
+    at: u64,
+) -> (Vec<AutoTerrain>, i32) fails { packs.Error } {
+    let body_start = layout.head.body_start
+    let ctx = packs.prefab.Ctx.new(buf, layout, path)
+    let ids = DefinedIds.scan(buf, body_start)
+    try {
+        let r = gbx.reader.Reader.new(buf)
+        r.skip(at + 4)?
+        if r.u32()? != 2 {
+            fail packs.err("unsupported ground variant archive version")
+        }
+        if r.u32()? != 10 {
+            fail packs.err("unsupported automatic terrain array version")
+        }
+        let n = r.u32()?
+        if n >= 65536 {
+            fail packs.err("automatic terrain count $n")
+        }
+        let out: Vec<AutoTerrain> = []
+        for _ in 0..n.to_u64() {
+            let span = ref_span(ctx, mut r)?
+            let .Some((p, cls)) = span else {
+                fail packs.err("automatic terrain node not decoded")
+            }
+            if cls != 0x03120000 {
+                fail packs.err("automatic terrain node not decoded")
+            }
+            let a = gbx.reader.Reader.new(buf)
+            a.skip(p)?
+            if a.u32()? != 0x03120001 {
+                fail packs.err("unsupported automatic terrain archive")
+            }
+            let c0 = a.i32()?
+            let c1 = a.i32()?
+            let c2 = a.i32()?
+            let coord: [i32; 3] = [c0, c1, c2]
+            let gspan = ref_span(ctx, mut a)?
+            let .Some((gp, gcls)) = gspan else {
+                fail packs.err("automatic terrain genealogy not decoded")
+            }
+            if gcls != 0x0311d000 {
+                fail packs.err("automatic terrain genealogy not decoded")
+            }
+            let g = gbx.reader.Reader.new(buf)
+            g.skip(gp)?
+            if g.u32()? != 0x0311d002 {
+                fail packs.err("unsupported zone genealogy archive")
+            }
+            let count = g.u32()?
+            if count >= 256 {
+                fail packs.err("zone genealogy length $count")
+            }
+            let steps = Vec.with_capacity<Option<str>>(count.to_u64())
+            for _ in 0..count.to_u64() {
+                steps.push(ids.read(mut g)?)
+            }
+            let index = g.u32()?
+            let dir = g.u32()?
+            let target = ids.read(mut g)?
+            out.push(AutoTerrain { coord, steps, index, dir, target })
+        }
+        let offset = r.i32()?
+        (out, offset)
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn is_own(nested: [(u64, u64)], p: u64) -> bool {
+    for i in 0..nested.len() {
+        let (s, e) = nested[i]
+        if s <= p && p < e {
+            return false
+        }
+    }
+    true
+}
+
+fn variant(
+    ctx: packs.prefab.Ctx,
+    kind: VariantKind,
+    index: u64,
+    start: u64,
+    end: u64,
+    mobils: Map<u32, Mobil>,
+    nested: [(u64, u64)],
+) -> Variant fails { packs.Error } {
+    let buf = ctx.buf.view_of()
+    let unit_nodes: Vec<packs.nodes.NodeSpan> = []
+    for i in 0..ctx.layout.nodes.len() {
+        let n = ctx.layout.nodes[i]
+        if n.class_id == 0x03036000
+            && n.start > start
+            && n.start < end
+            && is_own(nested, n.start)
+            && u32_at(buf, n.start) == .Some(0x03036000)
+        {
+            unit_nodes.push(n)
+        }
+    }
+    let units = Vec.with_capacity<[i32; 3]>(unit_nodes.len())
+    for i in 0..unit_nodes.len() {
+        let ns = unit_nodes[i].start
+        let u0 = (u32_at(buf, ns + 16) ?? 0u32).to_i32()
+        let u1 = (u32_at(buf, ns + 20) ?? 0u32).to_i32()
+        let u2 = (u32_at(buf, ns + 24) ?? 0u32).to_i32()
+        units.push([u0, u1, u2])
+    }
+    let clip_faces: Vec<UnitClips> = []
+    try {
+        for i in 0..unit_nodes.len() {
+            let n = unit_nodes[i]
+            let clips = UnitClips.default()
+            let r = gbx.reader.Reader.new(buf)
+            r.skip(n.start + 28)?
+            let k = r.u32()?
+            if k != 0 && k != 4 {
+                fail packs.err("$k legacy unit clips")
+            }
+            for face in 0..k.to_u64() {
+                clips.faces[face].push(path_of(ctx.noderef_skip(mut r)?))
+            }
+            let n_end = match n.end {
+                .Some(e) => if e < end { e } else { end },
+                .None => end,
+            }
+            let lim = if n_end < buf.len() { n_end } else { buf.len() }
+            let hits_0b = find_all(buf[0..lim], n.start, 0x0303600bu32)
+            if !hits_0b.is_empty() {
+                let p = hits_0b[0]
+                let r2 = gbx.reader.Reader.new(buf)
+                r2.skip(p + 8)?
+                let face_order: [u64; 2] = [5, 4]
+                for fi in 0..2u64 {
+                    let face = face_order[fi]
+                    clips.faces[face] = [path_of(ctx.noderef_skip(mut r2)?)]
+                }
+                let bottom = (r2.u32()? & 0xFFFF).to_u16()
+                let top = (r2.u32()? & 0xFFFF).to_u16()
+                clips.directions = [top, bottom]
+            }
+            let hits_0c = find_all(buf[0..lim], n.start, 0x0303600cu32)
+            if !hits_0c.is_empty() {
+                let p = hits_0c[0]
+                let r2 = gbx.reader.Reader.new(buf)
+                r2.skip(p + 4)?
+                let version = r2.u32()?
+                if version != 2 {
+                    fail packs.err("unit clips chunk version $version")
+                }
+                let counts = r2.u32()?
+                for face in 0..6u64 {
+                    clips.faces[face] = []
+                    let cnt = (counts >> (3 * face.to_u32())) & 7
+                    for _ in 0..cnt.to_u64() {
+                        clips.faces[face].push(path_of(ctx.noderef_skip(mut r2)?))
+                    }
+                }
+                let bottom = r2.u16()?
+                let top = r2.u16()?
+                clips.directions = [top, bottom]
+            }
+            clip_faces.push(move clips)
+        }
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+    let unit_clips = Vec.with_capacity<Vec<str>>(clip_faces.len())
+    for i in 0..clip_faces.len() {
+        let flat: Vec<str> = []
+        for f in 0..6u64 {
+            let face_list = clip_faces[i].faces[f]
+            for j in 0..face_list.len() {
+                if face_list[j] is .Some(s) {
+                    flat.push(s.clone())
+                }
+            }
+        }
+        unit_clips.push(move flat)
+    }
+    let groups: Vec<Vec<Mobil>> = []
+    let q = start + 8
+    let ngroups = (u32_at(buf, q) ?? 0u32).to_u64()
+    q = q + 4
+    if ngroups >= 64 {
+        fail packs.err("$ngroups mobil groups")
+    }
+    for _ in 0..ngroups {
+        let .Some(n_u32) = u32_at(buf, q) else {
+            fail packs.err("mobil count")
+        }
+        let n = n_u32.to_u64()
+        if n >= 1024 {
+            fail packs.err("$n mobils")
+        }
+        q = q + 4
+        let list: Vec<Mobil> = []
+        for _ in 0..n {
+            let .Some(idx) = u32_at(buf, q) else {
+                fail packs.err("mobil ref")
+            }
+            let advanced = false
+            if ctx.layout.by_start.lookup(q + 8) is .Some(ni) {
+                let nd = ctx.layout.nodes[ni]
+                if nd.index == idx {
+                    let .Some(nd_end) = nd.end else {
+                        fail packs.err("mobil node without end")
+                    }
+                    q = nd_end
+                    advanced = true
+                }
+            }
+            if !advanced {
+                q = q + 4
+            }
+            if idx != std.u32.MAX {
+                let .Some(m) = mobils.lookup(idx) else {
+                    fail packs.err("mobil node $idx")
+                }
+                list.push(m)
+            }
+        }
+        groups.push(move list)
+    }
+    let waypoint_trigger: Option<str> = .None
+    let legacy_waypoint_trigger: Option<u64> = .None
+    let end_lim = if end < buf.len() { end } else { buf.len() }
+    let hits_06 = find_all(buf[0..end_lim], start, 0x0315b006u32)
+    let own_06: Option<u64> = .None
+    for i in 0..hits_06.len() {
+        if is_own(nested, hits_06[i]) {
+            own_06 = .Some(hits_06[i])
+            break
+        }
+    }
+    if own_06 is .Some(p) {
+        try {
+            let r = gbx.reader.Reader.new(buf)
+            r.skip(p + 4)?
+            let version = r.u32()?
+            if version < 9 || version > 11 {
+                fail packs.err("variant trigger chunk version $version")
+            }
+            let ref_count: u64 = if version >= 11 { 4 } else { 2 }
+            let refs: Vec<packs.prefab.NodeLink<(u32, u64)>> = []
+            for _ in 0..ref_count {
+                refs.push(ctx.noderef(mut r) { c, mut r, class =>
+                    let s = r.pos()
+                    c.skip_node(mut r)?
+                    (class, s)
+                }?)
+            }
+            legacy_waypoint_trigger = match refs[1] {
+                .Null => .None,
+                .Inline((cls, s)) => {
+                    if cls != 0x09005000 {
+                        fail packs.err("legacy trigger solid reference not decoded")
+                    }
+                    .Some(s)
+                },
+                .Earlier(idx) => {
+                    let found: Option<packs.nodes.NodeSpan> = .None
+                    for ni in 0..ctx.layout.nodes.len() {
+                        if ctx.layout.nodes[ni].index == idx {
+                            found = .Some(ctx.layout.nodes[ni])
+                            break
+                        }
+                    }
+                    let .Some(nd) = found else {
+                        fail packs.err("legacy trigger node")
+                    }
+                    if nd.class_id != 0x09005000 {
+                        fail packs.err("legacy trigger solid class ${nd.class_id}")
+                    }
+                    .Some(nd.start)
+                },
+                _ => fail packs.err("legacy trigger solid reference not decoded"),
+            }
+            if refs.len() > 3 {
+                if refs[3] is .External(ep) {
+                    waypoint_trigger = .Some(ep.clone())
+                }
+            }
+        } catch {
+            gbx.Error { msg } => fail packs.err(msg),
+            _ => ?,
+        }
+    }
+    let hits_gc = find_all(buf[0..end_lim], start, 0x0315c001u32)
+    let ground_chunk: Option<u64> = .None
+    for i in 0..hits_gc.len() {
+        if is_own(nested, hits_gc[i]) {
+            ground_chunk = .Some(hits_gc[i])
+            break
+        }
+    }
+    Variant {
+        kind,
+        index,
+        mobils: groups,
+        units,
+        unit_clips,
+        clip_faces,
+        ground_archive: ground_chunk,
+        waypoint_trigger,
+        legacy_waypoint_trigger,
+    }
+}
+
+pub fn nested_blocks(buf: [u8], layout: packs.nodes.Layout) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for i in 1..layout.nodes.len() {
+        let n = layout.nodes[i]
+        if !is_block_info(n.class_id) {
+            continue
+        }
+        let hits = find_all(buf, n.start, 0x0304e031u32)
+        if hits.is_empty() {
+            continue
+        }
+        let c = hits[0]
+        let facade_hits = find_all(buf, c, gbx.reader.FACADE)
+        if facade_hits.is_empty() {
+            continue
+        }
+        out.push((n.start, facade_hits[0] + 4))
+    }
+    out
+}
+
+fn bound_after(layout: packs.nodes.Layout, start: u64, buf_len: u64) -> u64 {
+    let best = buf_len
+    for i in 0..layout.nodes.len() {
+        let s = layout.nodes[i].start
+        if s > start && s < best {
+            best = s
+        }
+    }
+    best
+}
+
+fn count_at_chunk(buf: [u8], body: u64, nested: [(u64, u64)], chunk: u32) -> u64 {
+    let hits = find_all(buf, body, chunk)
+    for i in 0..hits.len() {
+        let p = hits[i]
+        if is_own(nested, p) {
+            let .Some(w) = u32_at(buf, p + 4) else {
+                return 0
+            }
+            if w == 10 {
+                return (u32_at(buf, p + 8) ?? 0u32).to_u64()
+            } else {
+                return w.to_u64()
+            }
+        }
+    }
+    0
+}
+
+pub fn read_block_info(buf: [u8], layout: packs.nodes.Layout, path: str) -> BlockInfo fails { packs.Error } {
+    let body = layout.head.body_start
+    let class_id = layout.head.class_id
+    let ctx = packs.prefab.Ctx.new(buf, layout, path)
+    let mobils = Map.new<u32, Mobil>()
+    for i in 0..ctx.layout.nodes.len() {
+        let n = ctx.layout.nodes[i]
+        if n.class_id == 0x03122000 {
+            let bnd = bound_after(ctx.layout, n.start, buf.len())
+            mobils.insert(n.index, mobil(ctx, n.index, n.start, bnd)?)
+        }
+    }
+    let nested = nested_blocks(buf, ctx.layout)
+    let extra_ground = count_at_chunk(buf, body, nested.view_of(), 0x0304e027u32)
+    let extra_air = count_at_chunk(buf, body, nested.view_of(), 0x0304e02cu32)
+    let kinds: Vec<(VariantKind, u64)> = [(.Ground, 0u64), (.Air, 0u64)]
+    for i in 1..(extra_ground + 1) {
+        kinds.push((.Ground, i))
+    }
+    for i in 1..(extra_air + 1) {
+        kinds.push((.Air, i))
+    }
+    let raw_v005 = find_all(buf, body, 0x0315b005u32)
+    let v005: Vec<u64> = []
+    for i in 0..raw_v005.len() {
+        if is_own(nested.view_of(), raw_v005[i]) {
+            v005.push(raw_v005[i])
+        }
+    }
+    if v005.len() != kinds.len() {
+        fail packs.err("${v005.len()} variant mobil chunks for ${kinds.len()} variants")
+    }
+    let variants = Vec.with_capacity<Variant>(kinds.len())
+    for k in 0..kinds.len() {
+        let (kind, index) = kinds[k]
+        let end = if k + 1 < v005.len() { v005[k + 1] } else { buf.len() }
+        variants.push(variant(ctx, kind, index, v005[k], end, mobils, nested.view_of())?)
+    }
+    let mm: Option<str> = .None
+    let mm2: Option<str> = .None
+    let hits_31 = find_all(buf, body, 0x0304e031u32)
+    let last_31: Option<u64> = .None
+    let idx_31 = hits_31.len()
+    while idx_31 > 0 {
+        idx_31 = idx_31 - 1
+        if is_own(nested.view_of(), hits_31[idx_31]) {
+            last_31 = .Some(hits_31[idx_31])
+            break
+        }
+    }
+    if last_31 is .Some(p) {
+        try {
+            let r = gbx.reader.Reader.new(buf)
+            r.skip(p + 4)?
+            let v = r.u32()?
+            if v <= 4 {
+                let _ = ctx.noderef_skip(mut r)?
+                mm = path_of(ctx.noderef_skip(mut r)?)
+                if v >= 1 {
+                    mm2 = path_of(ctx.noderef_skip(mut r)?)
+                }
+            }
+        } catch {
+            gbx.Error { msg } => fail packs.err(msg),
+            _ => ?,
+        }
+    }
+    let clip_type: u32 = 0
+    if is_clip(class_id) {
+        let hits = find_all(buf, body, 0x03053005u32)
+        for i in 0..hits.len() {
+            if is_own(nested.view_of(), hits[i]) {
+                clip_type = u32_at(buf, hits[i] + 4) ?? 0u32
+                break
+            }
+        }
+    }
+    let sym_clip: Option<str> = .None
+    if is_clip(class_id) {
+        let hits = find_all(buf, body, 0x03053008u32)
+        for i in 0..hits.len() {
+            if is_own(nested.view_of(), hits[i]) {
+                sym_clip = symmetrical_clip(buf, hits[i])
+                break
+            }
+        }
+    }
+    let waypoint: Option<str> = .None
+    let hits_wp = find_all(buf, body, 0x0304e026u32)
+    for i in 0..hits_wp.len() {
+        if is_own(nested.view_of(), hits_wp[i]) {
+            if u32_at(buf, hits_wp[i] + 4) is .Some(w) {
+                waypoint = waypoint_tag(w)
+            }
+            break
+        }
+    }
+    let no_respawn = false
+    let hits_nr = find_all(buf, body, 0x0304e00fu32)
+    for i in 0..hits_nr.len() {
+        if is_own(nested.view_of(), hits_nr[i]) {
+            no_respawn = u32_at(buf, hits_nr[i] + 4) == .Some(1u32)
+            break
+        }
+    }
+    let name: Option<str> = try {
+        let container = gbx.container.Container.parse(buf)?
+        if container.header_chunk(0x2e001003u32) is .Some(chunk) {
+            let r = gbx.reader.Reader.new(chunk)
+            let ident = r.ident()?
+            ident[0].clone()
+        } else {
+            .None
+        }
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+    BlockInfo {
+        name,
+        class_id,
+        waypoint,
+        no_respawn,
+        variants,
+        material_modifier: mm,
+        material_modifier2: mm2,
+        clip_type,
+        symmetrical_clip: sym_clip,
+    }
+}
+
+test "blockinfo_predicates_and_waypoint_tags" {
+    assert is_clip(0x03053000)
+    assert is_clip(0x03340000)
+    assert is_clip(0x0335b000)
+    assert !is_clip(0x03051000)
+    assert is_block_info(0x0304f000)
+    assert is_block_info(0x03051000)
+    assert is_block_info(0x0335b000)
+    assert !is_block_info(0x090bb000)
+    assert waypoint_tag(0) == .Some("Spawn")
+    assert waypoint_tag(1) == .Some("Goal")
+    assert waypoint_tag(2) == .Some("Checkpoint")
+    assert waypoint_tag(3) == .None
+    assert waypoint_tag(4) == .Some("StartFinish")
+}
