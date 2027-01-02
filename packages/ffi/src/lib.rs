@@ -365,6 +365,15 @@ pub struct GbControls {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
+pub struct GbInputState {
+    pub bits: u32,
+    pub axes: [f32; 4],
+    pub shorts: [u16; 2],
+    pub buttons: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct GbPlaceCar {
     pub rot: [f32; 9],
     pub pos: [f32; 3],
@@ -515,6 +524,20 @@ unsafe extern "C" {
     pub fn gb_session_restore(sess_h: u64, save_h: u64) -> bool;
     pub fn gb_session_step(sess_h: u64, gas: f32, brake: f32, steer: f32) -> bool;
     pub fn gb_session_step_applied(sess_h: u64, gas: f32, brake: f32, steer: f32) -> bool;
+    pub fn gb_session_step_with_input(
+        sess_h: u64,
+        gas: f32,
+        brake: f32,
+        steer: f32,
+        input: *const GbInputState,
+    ) -> bool;
+    pub fn gb_session_step_applied_with_input(
+        sess_h: u64,
+        gas: f32,
+        brake: f32,
+        steer: f32,
+        input: *const GbInputState,
+    ) -> bool;
     pub fn gb_session_respawn(sess_h: u64, standing: bool) -> bool;
     pub fn gb_session_place_car(sess_h: u64, arg: *const GbPlaceCar, reset_contacts: bool) -> bool;
     pub fn gb_session_set_seed(sess_h: u64, has_seed: bool, seed: u32) -> bool;
@@ -522,6 +545,7 @@ unsafe extern "C" {
     pub fn gb_session_race_ms(sess_h: u64) -> i32;
     pub fn gb_session_clock_now(sess_h: u64) -> u32;
     pub fn gb_session_applied(sess_h: u64, out: *mut GbControls) -> bool;
+    pub fn gb_session_input(sess_h: u64, out: *mut GbInputState) -> bool;
     pub fn gb_session_initial_pose(sess_h: u64, out: *mut GbPose12) -> bool;
     pub fn gb_session_body(sess_h: u64, out: *mut GbBody) -> bool;
     pub fn gb_session_frame(sess_h: u64, out: *mut GbFrame) -> bool;

@@ -371,3 +371,90 @@ test "batched_mesh_contacts_match_individual_queries_including_overflow" {
         }
     }
 }
+
+fn minimal_session_for_input_test() -> engine.session.Session {
+    let world = engine.world.World {}
+    let state = engine.world.State {}
+    state.scene.push(engine.arena.Scene { updates_collision: false, ..engine.arena.Scene {} })
+    state.collision_world.push(engine.collision.CollisionWorld {})
+    let dyna = engine.dyna.Dyna.default()
+    let collision = engine.collision.DynaCollision { world: move world, state: move state, manager: 0 }
+    let body_handle = dyna.register(
+        engine.dyna.BodyParams { fixed: true, ..engine.dyna.BodyParams {} },
+        engine.math.ISO_IDENTITY,
+        mut collision,
+    )
+    let model = engine.session.VehicleModel {}
+    model.assets.tuning.action_key_steer_limits = 1
+    model.assets.tuning.steer_limit_clamps = 0
+    let config = engine.session.SessionConfig {
+        models: [.Some(move model), .None, .None, .None],
+        ..engine.session.SessionConfig {}
+    }
+    let vehicle = engine.vehicle.Vehicle {
+        key: 1,
+        body: body_handle.raw,
+        steer_limit: 1.0,
+        ..engine.vehicle.Vehicle {}
+    }
+    let racer = engine.race.Racer {}
+    racer.player.override_entity = 1
+    let race = engine.race.Race {}
+    race.players.push(move racer)
+    engine.session.Session {
+        world: move collision.world,
+        config: move config,
+        state: move collision.state,
+        vehicle: move vehicle,
+        dyna: move dyna,
+        race: move race,
+        effects: engine.vehicle.spawn.EffectRing {},
+        rng: 0,
+        clock: engine.session.Clock { start: engine.race.EPOCH_MS, now: engine.race.EPOCH_MS, race_ms: 0 },
+        seed: .Some(0x12345678u32),
+        input: engine.race.InputState { bits: engine.race.INPUT_BITS_REPLAY, ..engine.race.InputState {} },
+        applied: engine.session.Controls {},
+        respawns: .None,
+    }
+}
+
+test "step_applied_with_input_preserves_recorded_input_packet_without_reapplying_action_keys" {
+    // Action key bit 10 (20% steer cap) + ancillary replay bits/shorts
+    let packet = engine.race.InputState {
+        bits: engine.race.INPUT_BITS_REPLAY,
+        axes: [1.0, 1.0, 0.0, 0.25],
+        shorts: [7, 13],
+        buttons: 1u32 << 10,
+    }
+    let controls = engine.session.Controls { gas: 1.0, brake: 0.0, steer: 0.6 }
+
+    // step_applied_with_input keeps the post-action-key controls verbatim and preserves the full input packet
+    let s_applied = minimal_session_for_input_test()
+    s_applied.step_applied_with_input(controls, packet)
+    assert s_applied.applied == controls
+    assert s_applied.input == packet
+    assert s_applied.vehicle.steer_limit == 1.0
+    assert s_applied.race.players[0].player.current_input == packet
+    assert s_applied.clock.race_ms == 10
+
+    // Subsequent step shifts previous_input and preserves the new packet
+    let packet2 = engine.race.InputState {
+        bits: engine.race.INPUT_BITS_REPLAY,
+        axes: [0.6, 1.0, 0.0, 0.5],
+        shorts: [9, 11],
+        buttons: (1u32 << 10) | (1u32 << 3),
+    }
+    s_applied.step_applied_with_input(controls, packet2)
+    assert s_applied.applied == controls
+    assert s_applied.input == packet2
+    assert s_applied.race.players[0].player.previous_input == packet
+    assert s_applied.race.players[0].player.current_input == packet2
+
+    // By contrast, step_with_input applies action-key steer limit (0.2) to controls.steer
+    let s_raw = minimal_session_for_input_test()
+    s_raw.step_with_input(controls, packet)
+    assert s_raw.vehicle.steer_limit == 0.2
+    assert s_raw.applied.steer == controls.steer * 0.2
+    assert s_raw.input == packet
+    assert s_raw.race.players[0].player.current_input == packet
+}

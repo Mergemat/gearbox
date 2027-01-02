@@ -371,6 +371,75 @@ pub mod race {
 
     pub const NO_RUN: u32 = 0xffff_ffff;
 
+    pub mod replay {
+        use crate::Controls;
+
+        const INPUT_EPSILON: f32 = 0.00001;
+
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub struct InputBits(pub u32);
+
+        impl InputBits {
+            pub const REPLAY: Self = Self(2);
+
+            pub fn packed(self, buttons: u32) -> u64 {
+                let bits = self.0;
+                let signed = (((bits << 21) as i32) >> 28) as u32;
+                let low = bits & 16
+                    | (signed & 15) << 27
+                    | (buttons & 0x3f_ffff) << 5
+                    | bits & 15
+                    | (bits >> 5) << 31;
+                let high = (((bits >> 12) & 1) * 2) | (bits >> 6) & 1;
+                (high as u64) << 32 | low as u64
+            }
+        }
+
+        #[derive(Clone, Copy, Debug, Default, PartialEq)]
+        pub struct InputState {
+            pub bits: InputBits,
+            pub axes: [f32; 4],
+            pub shorts: [u16; 2],
+            pub buttons: u32,
+        }
+
+        impl InputState {
+            pub fn from_packed_bits(packed: u64) -> Self {
+                let low = packed as u32;
+                let bits = low & 31
+                    | (low >> 26) & 32
+                    | ((packed >> 32) as u32 & 1) << 6
+                    | (low >> 20) & 0x780
+                    | ((packed >> 33) as u32 & 1) << 12;
+                Self {
+                    bits: InputBits(bits),
+                    buttons: (low >> 5) & 0x3f_ffff,
+                    ..Default::default()
+                }
+            }
+
+            pub fn same(&self, other: &Self) -> bool {
+                let maxss = |a: f32, b: f32| if a > b { a } else { b };
+                self.bits.packed(self.buttons) == other.bits.packed(other.buttons)
+                    && self.shorts == other.shorts
+                    && self.axes.iter().zip(other.axes).all(|(&left, right)| {
+                        let limit = maxss(1.0, maxss(left.abs(), right.abs())) * INPUT_EPSILON;
+                        limit >= (left - right).abs()
+                    })
+            }
+        }
+
+        impl From<Controls> for InputState {
+            fn from(c: Controls) -> Self {
+                Self {
+                    bits: InputBits::REPLAY,
+                    axes: [c.steer, c.gas, c.brake, 0.0],
+                    ..Default::default()
+                }
+            }
+        }
+    }
+
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct WaypointFlags(pub u32);
 
@@ -938,6 +1007,7 @@ pub struct Session {
     base_cache: std::sync::OnceLock<Arc<SessionHandle>>,
     pub seed: Option<u32>,
     synced_seed: Option<u32>,
+    pub input: race::replay::InputState,
     pub applied: Controls,
     pub clock: session::Clock,
     pub config: session::SessionConfig,
@@ -973,6 +1043,7 @@ impl Clone for Session {
             base_cache: std::sync::OnceLock::new(),
             seed: self.seed,
             synced_seed: self.synced_seed,
+            input: self.input,
             applied: self.applied,
             clock: self.clock,
             config: self.config.clone(),
@@ -1015,6 +1086,7 @@ impl Session {
             base_cache: std::sync::OnceLock::new(),
             seed,
             synced_seed: seed,
+            input: race::replay::InputState::default(),
             applied: Controls::default(),
             clock: session::Clock::default(),
             config: session::SessionConfig { initial_pose, active_model: session::VehicleModel::default() },
@@ -1061,6 +1133,14 @@ impl Session {
         let mut app = ffi::GbControls::default();
         unsafe { ffi::gb_session_applied(self.handle, &mut app) };
         self.applied = Controls { gas: app.gas, brake: app.brake, steer: app.steer };
+        let mut inp = ffi::GbInputState::default();
+        unsafe { ffi::gb_session_input(self.handle, &mut inp) };
+        self.input = race::replay::InputState {
+            bits: race::replay::InputBits(inp.bits),
+            axes: inp.axes,
+            shorts: inp.shorts,
+            buttons: inp.buttons,
+        };
         self.frame_cache = fr;
         self.clock.now = ns.clock_now;
         self.clock.race_ms = ns.race_ms;
@@ -1243,11 +1323,58 @@ impl Session {
     }
 
     pub fn step_applied(&mut self, controls: Controls) {
+        self.step_applied_with_input(controls, controls.into());
+    }
+
+    pub fn step_with_input(&mut self, controls: Controls, input: race::replay::InputState) {
         self.sync_seed_to_blood();
         ffi::ensure_thread();
         let prev_wp = self.frame_cache.waypoints;
         let prev_fin = self.frame_cache.has_finish;
-        unsafe { ffi::gb_session_step_applied(self.handle, controls.gas, controls.brake, controls.steer) };
+        let raw = ffi::GbInputState {
+            bits: input.bits.0,
+            axes: input.axes,
+            shorts: input.shorts,
+            buttons: input.buttons,
+        };
+        unsafe {
+            ffi::gb_session_step_with_input(
+                self.handle,
+                controls.gas,
+                controls.brake,
+                controls.steer,
+                &raw,
+            )
+        };
+        self.refresh_state();
+        if self.frame_cache.waypoints != prev_wp || self.frame_cache.has_finish != prev_fin {
+            self.refresh_race();
+        }
+    }
+
+    /// Step with post-action-key controls and the corresponding input history.
+    /// Replay buttons can change the timing of seeded start adjustments even
+    /// when the three applied axes stay constant.
+    pub fn step_applied_with_input(&mut self, controls: Controls, input: race::replay::InputState) {
+        self.sync_seed_to_blood();
+        ffi::ensure_thread();
+        let prev_wp = self.frame_cache.waypoints;
+        let prev_fin = self.frame_cache.has_finish;
+        let raw = ffi::GbInputState {
+            bits: input.bits.0,
+            axes: input.axes,
+            shorts: input.shorts,
+            buttons: input.buttons,
+        };
+        unsafe {
+            ffi::gb_session_step_applied_with_input(
+                self.handle,
+                controls.gas,
+                controls.brake,
+                controls.steer,
+                &raw,
+            )
+        };
         self.refresh_state();
         if self.frame_cache.waypoints != prev_wp || self.frame_cache.has_finish != prev_fin {
             self.refresh_race();
@@ -1598,5 +1725,40 @@ impl ReplayCache {
         let end_state = Arc::new(session.save());
         self.marks.push((n, end_state.clone()));
         end_state
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::race::replay::{InputBits, InputState};
+
+    #[test]
+    fn input_state_packed_bits_and_controls_conversion_match_blood() {
+        let c = Controls { gas: 1.0, brake: 0.25, steer: -0.5 };
+        let from_c = InputState::from(c);
+        assert_eq!(from_c.bits, InputBits::REPLAY);
+        assert_eq!(from_c.axes, [-0.5, 1.0, 0.25, 0.0]);
+        assert_eq!(from_c.shorts, [0, 0]);
+        assert_eq!(from_c.buttons, 0);
+
+        let buttons = (1u32 << 10) | (1u32 << 3);
+        let packed = InputBits::REPLAY.packed(buttons);
+        let decoded = InputState::from_packed_bits(packed);
+        assert_eq!(decoded.bits, InputBits::REPLAY);
+        assert_eq!(decoded.buttons, buttons);
+
+        let mut a = InputState {
+            bits: InputBits::REPLAY,
+            axes: [0.6, 1.0, 0.0, 0.25],
+            shorts: [7, 13],
+            buttons,
+        };
+        let b = a;
+        assert!(a.same(&b));
+        a.buttons ^= 1u32 << 10;
+        assert!(!a.same(&b));
+
+        assert_eq!(std::mem::size_of::<ffi::GbInputState>(), 28);
     }
 }

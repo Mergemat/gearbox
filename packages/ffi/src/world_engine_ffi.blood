@@ -203,6 +203,58 @@ pub fn gb_session_step_applied(sess_h: u64, gas: f32, brake: f32, steer: f32) ->
     ok ?? false
 }
 
+fn input_state_from_gb(g: GbInputState) -> engine.race.InputState {
+    engine.race.InputState {
+        bits: engine.race.InputBits { raw: g.bits },
+        axes: g.axes,
+        shorts: g.shorts,
+        buttons: g.buttons,
+    }
+}
+
+fn input_state_to_gb(i: engine.race.InputState) -> GbInputState {
+    GbInputState {
+        bits: i.bits.raw,
+        axes: i.axes,
+        shorts: i.shorts,
+        buttons: i.buttons,
+    }
+}
+
+@export("gb_session_step_with_input")
+pub fn gb_session_step_with_input(
+    sess_h: u64,
+    gas: f32,
+    brake: f32,
+    steer: f32,
+    input: GbInputState,
+) -> bool {
+    let c = engine.session.Controls { gas, brake, steer }
+    let inp = input_state_from_gb(input)
+    let ok = std.hot.try_with_box_mut<engine.session.Session, bool>(sess_h, |mut s| {
+        s.step_with_input(c, inp)
+        true
+    })
+    ok ?? false
+}
+
+@export("gb_session_step_applied_with_input")
+pub fn gb_session_step_applied_with_input(
+    sess_h: u64,
+    gas: f32,
+    brake: f32,
+    steer: f32,
+    input: GbInputState,
+) -> bool {
+    let c = engine.session.Controls { gas, brake, steer }
+    let inp = input_state_from_gb(input)
+    let ok = std.hot.try_with_box_mut<engine.session.Session, bool>(sess_h, |mut s| {
+        s.step_applied_with_input(c, inp)
+        true
+    })
+    ok ?? false
+}
+
 @export("gb_session_respawn")
 pub fn gb_session_respawn(sess_h: u64, standing: bool) -> bool {
     let ok = std.hot.try_with_box_mut<engine.session.Session, bool>(sess_h, |mut s| s.respawn(standing))
@@ -271,6 +323,18 @@ pub fn gb_session_applied(sess_h: u64, mut out: GbControls) -> bool {
     match res {
         .Some(c) => {
             out = GbControls { gas: c.gas, brake: c.brake, steer: c.steer }
+            true
+        },
+        .None => false,
+    }
+}
+
+@export("gb_session_input")
+pub fn gb_session_input(sess_h: u64, mut out: GbInputState) -> bool {
+    let res = std.hot.try_with_box<engine.session.Session, engine.race.InputState>(sess_h, |s| s.input)
+    match res {
+        .Some(inp) => {
+            out = input_state_to_gb(inp)
             true
         },
         .None => false,

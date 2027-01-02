@@ -136,7 +136,7 @@ pub fn Session.step(mut s: Session, controls: Controls) {
 }
 
 pub fn Session.step_applied(mut s: Session, controls: Controls) {
-    s.advance(controls, controls.to_input_state())
+    s.step_applied_with_input(controls, controls.to_input_state())
 }
 
 pub fn Session.step_applied_observed(
@@ -187,10 +187,17 @@ pub fn Session.step_with_input(mut s: Session, controls_in: Controls, input: eng
             controls.steer = clamp_f32(controls.steer, -limit, limit)
         }
     }
-    s.advance(controls, input)
+    s.step_applied_with_input(controls, input)
 }
 
-fn Session.advance(mut s: Session, controls: Controls, input: engine.race.InputState) {
+// Step with post-action-key controls and the corresponding input history.
+// Replay buttons can change the timing of seeded start adjustments even
+// when the three applied axes stay constant.
+pub fn Session.step_applied_with_input(
+    mut s: Session,
+    controls: Controls,
+    input: engine.race.InputState,
+) {
     s.advance_observed(
         controls,
         input,

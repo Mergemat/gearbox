@@ -322,6 +322,15 @@ pub struct GbControls {
 
 @repr(C)
 @derive(Copy)
+pub struct GbInputState {
+    pub bits: u32,
+    pub axes: [f32; 4],
+    pub shorts: [u16; 2],
+    pub buttons: u32,
+}
+
+@repr(C)
+@derive(Copy)
 pub struct GbPlaceCar {
     pub rot: [f32; 9],
     pub pos: [f32; 3],
