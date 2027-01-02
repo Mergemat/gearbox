@@ -1,0 +1,115 @@
+namespace engine.ghost
+
+fn d(bits: u64) -> f64 {
+    std.f64.from_bits(bits)
+}
+
+pub fn acos(x: f32) -> f32 {
+    let ax = std.f32.abs(x)
+    if ax < std.f32.from_bits(0x32800000) {
+        return std.f32.from_bits(0x3fc90fdb)
+    }
+    if ax >= 1.0 || std.f32.is_nan(x) {
+        return if x == 1.0 {
+            0.0
+        } else if x == -1.0 {
+            std.f32.from_bits(0x40490fdb)
+        } else {
+            std.f32.NAN
+        }
+    }
+    let z = if ax >= 0.5 { (1.0 - ax) * 0.5 } else { ax * ax }
+    let numerator =
+        (std.f32.from_bits(0xbc5b3fe1) - z * std.f32.from_bits(0x3b81ce6b)) * z - std.f32.from_bits(0x3d678bdd)
+    let numerator2 = (numerator * z + std.f32.from_bits(0x3e3c94dc)) * z
+    let denominator = std.f32.from_bits(0x3f8d6fa5) - z * std.f32.from_bits(0x3f561f0d)
+    let r = numerator2 / denominator
+    let tail = d(0x3c91a62633145c07)
+    if ax < 0.5 {
+        (d(0x3ff921fb54442d18) - (x.to_f64() - (tail - (r * x).to_f64()))).to_f32()
+    } else {
+        let s = std.f32.sqrt(z)
+        if x < 0.0 {
+            let correction = ((r * s).to_f64() - tail) + s.to_f64()
+            (d(0x400921fb54442d18) - (correction + correction)).to_f32()
+        } else {
+            let head = std.f32.from_bits(std.f32.to_bits(s) & 0xffff0000u32)
+            let correction = (z - head * head) / (head + s)
+            ((s + s) * r + (correction + correction)) + head * 2.0
+        }
+    }
+}
+
+fn sine(x: f64) -> f64 {
+    let z = x * x
+    let z2 = z * z
+    let a = d(0x3ec71de3a556c734) * z + d(0xbf2a01a01a01a01a)
+    let b = d(0x3f81111111111111) * z + d(0xbfc5555555555555)
+    (a * z2 + b) * (x * z) + x
+}
+
+fn cosine(x: f64) -> f64 {
+    let z = x * x
+    let z2 = z * z
+    let a = d(0xbe927e4fb7789f5c) * z + d(0x3efa01a01a01a019)
+    let b = d(0xbf56c16c16c16c16) * z + d(0x3fa5555555555555)
+    (d(0xbfe0000000000000) * z + 1.0) + (a * z2 + b) * z2
+}
+
+pub fn sin_cos(angle: f32) -> (f32, f32) {
+    let x = angle.to_f64()
+    let ax = std.f64.abs(x)
+    if ax <= d(0x3fe921fb54442d18) {
+        let sin_val = if ax < d(0x3f20000000000000) {
+            x
+        } else if ax < d(0x3f80000000000000) {
+            x - ((x * x) * x) * d(0x3fc5555555555555)
+        } else {
+            sine(x)
+        }
+        return (sin_val.to_f32(), cosine(x).to_f32())
+    }
+    let quadrant = (ax * d(0x3fe45f306dc9c883) + 0.5).to_i32()
+    let q = quadrant.to_f64()
+    let head = ax - d(0x3ff921fb54400000) * q
+    let r = head - d(0x3dd0b4611a626331) * q
+    let exponent = (std.f64.to_bits(r) >> 52) & 0x7ffu64
+    if ((std.f64.to_bits(ax) >> 52) & 0x7ffu64).to_i32() - exponent.to_i32() > 15 {
+        let previous = head
+        let correction = d(0x3dd0b4611a600000) * q
+        head = head - correction
+        let tail = d(0x3ba3198a2e037073) * q - ((previous - head) - correction)
+        r = head - tail
+    }
+    let (s0, c0): (f64, f64) = if exponent < 0x3f2 {
+        if exponent <= 0x3de {
+            (r, 1.0)
+        } else {
+            let z = r * r
+            (r - (d(0x3fc5555555555555) * r) * z, 1.0 - z * 0.5)
+        }
+    } else {
+        (sine(r), cosine(r))
+    }
+    let (s, c) = match quadrant & 3 {
+        0 => (s0, c0),
+        1 => (c0, -s0),
+        2 => (-s0, -c0),
+        _ => (-c0, s0),
+    }
+    ((if angle < 0.0 { -s } else { s }).to_f32(), c.to_f32())
+}
+
+test "small_rotation_angles" {
+    assert std.f32.to_bits(acos(0.9995362)) == 0x3cf98150
+    assert std.f32.to_bits(acos(0.9994528)) == 0x3d078158
+}
+
+test "compressed_rotation_angles" {
+    let (s0, c0) = sin_cos(std.f32.from_bits(0x3f4ba463))
+    assert std.f32.to_bits(s0) == 0x3f36d5a8 && std.f32.to_bits(c0) == 0x3f332f8a
+    let (s1, c1) = sin_cos(std.f32.from_bits(0xbfca22c1))
+    assert std.f32.to_bits(s1) == 0xbf7ffdb2 && std.f32.to_bits(c1) == 0xbc0972c5
+    let (s2, c2) = sin_cos(std.f32.from_bits(0xbbd41061))
+    assert std.f32.to_bits(s2) == 0xbbd41000 && std.f32.to_bits(c2) == 0x3f7ffea1
+}

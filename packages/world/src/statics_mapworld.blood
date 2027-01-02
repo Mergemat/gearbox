@@ -1,0 +1,69 @@
+namespace world.statics.mapworld
+
+pub const FLAG_MATERIAL14_ALIAS: u32 = 1 << 1
+
+pub enum Placed {
+    Items(Vec<world.statics.items.ItemSpec>),
+    UnknownModel(str),
+    Hidden,
+}
+
+pub fn blocks(
+    map: gbx.map.Map,
+    assets: packs.assets.Assets,
+    mut src: world.statics.packs.PackSource,
+) -> Vec<Placed> fails { world.Error } {
+    let out: Vec<Placed> = Vec.with_capacity(map.blocks.len() + map.baked_blocks.len())
+    let (h0, h1) = world.statics.instancing.hidden_terrain(map, src.catalog)?
+    let grid = world.statics.instancing.Grid.new(map, src.catalog)?
+    for list in 0..2u64 {
+        let count = if list == 0 { map.blocks.len() } else { map.baked_blocks.len() }
+        for i in 0..count {
+            let is_hidden = if list == 0 { h0[i] } else { h1[i] }
+            let bref = world.statics.instancing.BlockRef { list, index: i }
+            let block = world.statics.instancing.grid_block(map, bref)
+            if is_hidden || src.null_block(assets, block) {
+                out.push(Placed.Hidden)
+                continue
+            }
+            let model_res = try src.block_model_at(assets, map, grid, bref)
+            let model = match move model_res {
+                .Ok(m) => m,
+                .Err(e) => {
+                    out.push(Placed.UnknownModel(e.message))
+                    continue
+                },
+            }
+            let iso = world.statics.model.block_iso_with(block, model.geometry)
+            let items: Vec<world.statics.items.ItemSpec> = Vec.with_capacity(model.parts.len())
+            for p in model.parts {
+                let raw = match p.location {
+                    .Block => packs.placement.transform_matrix(world.statics.model.block_location_with(block, model.geometry)),
+                    .Local(local) => packs.placement.transform(packs.placement.compose(iso, local)),
+                    .World(pose) => packs.placement.transform(pose),
+                }
+                let arr: [f32; 12] = [0.0f32; 12]
+                for k in 0..12u64 {
+                    arr[k] = std.f32.from_bits(raw[k])
+                }
+                items.push(world.statics.items.ItemSpec {
+                    kind: p.kind,
+                    shape: p.shape,
+                    transform: engine.math.Iso.from_array(arr),
+                })
+            }
+            out.push(Placed.Items(move items))
+        }
+    }
+    out
+}
+
+pub fn runtime_flags(map: gbx.map.Map) -> u32 {
+    let flags = map.flags ?? 5u32
+    if map.build_version is .Some(v) {
+        if !v.is_empty() && v < "date=2023-10-15" {
+            flags = flags | FLAG_MATERIAL14_ALIAS
+        }
+    }
+    flags
+}

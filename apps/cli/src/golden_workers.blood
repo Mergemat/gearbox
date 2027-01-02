@@ -1,0 +1,124 @@
+namespace gearbox_cli.golden
+
+pub const RESULT_PREFIX: str = "GOLDEN\t"
+
+pub struct Report {
+    pub id: str = "",
+    pub line: str = "",
+    pub success: bool = false,
+}
+
+fn run_child(program: str, move args: Vec<str>, timeout_secs: u64) -> (bool, str) needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    cmd.timeout_ns = timeout_secs * 1_000_000_000
+    let ok = true
+    let out_str = ""
+    let err_str = ""
+    try {
+        let out = std.sys.Process.run(cmd)?
+        out_str = out.stdout
+        err_str = out.stderr
+    } catch {
+        std.sys.Nonzero { output, .. } => {
+            ok = false
+            out_str = output.stdout
+            err_str = output.stderr
+        },
+        std.sys.IoError { .. } => {
+            return (false, "ERROR running worker (timed out or failed after $timeout_secs s)")
+        },
+    }
+    let lines = out_str.lines()
+    for ln in lines {
+        if ln.starts_with(RESULT_PREFIX) {
+            return (ok, ln[RESULT_PREFIX.len()..ln.len()].clone())
+        }
+    }
+    let err_lines = err_str.lines()
+    let why = "".clone()
+    let i = err_lines.len()
+    while i > 0 {
+        i = i - 1
+        let l = err_lines[i]
+        if l.contains("panicked") || l.contains("Error") || l.contains("error") {
+            why = l.clone()
+            break
+        }
+    }
+    if why.is_empty() && !err_lines.is_empty() {
+        why = err_lines[err_lines.len() - 1].clone()
+    }
+    if why.len() > 300 {
+        let cut = why.floor_char_boundary(300)
+        why = why[0..cut].clone()
+    }
+    (false, "ERROR: $why")
+}
+
+pub fn fan_out(
+    exe: str,
+    prefix: [str],
+    jobs: [(str, Vec<str>)],
+    opts: Workers,
+) -> Vec<Report> needs { std.tasks.Tasks, std.sys.Process, std.sys.Stdio } {
+    let total = jobs.len()
+    if total == 0 {
+        return []
+    }
+    let next = std.sync.Atomic.new(0u64)
+    let results_vec: Vec<(u64, Report)> = Vec.with_capacity(total)
+    let results = std.sync.Mutex.new(move results_vec)
+    let n_workers = if opts.jobs < total { opts.jobs } else { total }
+    if n_workers == 0 {
+        n_workers = 1
+    }
+    let timeout_secs = opts.timeout_secs
+
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..n_workers {
+            let t = fork {
+                while true {
+                    let i = next.fetch_add(1, std.sync.Ordering.Relaxed)
+                    if i >= total {
+                        break
+                    }
+                    let (id, job_args) = jobs[i]
+                    let full_args: Vec<str> = []
+                    for p in prefix {
+                        full_args.push(p.clone())
+                    }
+                    for a in job_args {
+                        full_args.push(a.clone())
+                    }
+                    if opts.packs is .Some(pk) {
+                        full_args.push("--packs")
+                        full_args.push(pk.clone())
+                    }
+                    let (success, line) = run_child(exe, move full_args, timeout_secs)
+                    let done_n = results.with(|mut rs| {
+                        rs.push((i, Report { id: id.clone(), success, line: line.clone() }))
+                        rs.len()
+                    })
+                    gearbox_cli.println("[$done_n/$total] $id\t$line")
+                }
+            }
+            tasks.push(move t)
+        }
+        for t in move tasks {
+            let _ = std.tasks.Task.join(move t)
+        }
+    }
+
+    let _ = std.sync.Atomic.into_inner(move next)
+    let final_vec = std.sync.Mutex.into_inner(move results)
+    final_vec.sort_by(|a, b| {
+        if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else { std.Ordering.Equal }
+    })
+    let out: Vec<Report> = Vec.with_capacity(final_vec.len())
+    for (_, rep) in move final_vec {
+        out.push(move rep)
+    }
+    out
+}

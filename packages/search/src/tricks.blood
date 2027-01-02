@@ -1,0 +1,122 @@
+namespace search.tricks
+
+const DEG_TO_RAD_64: f64 = std.f64.PI / 180.0
+const DEG_TO_RAD_32: f32 = std.f32.PI / 180.0
+
+@derive(Copy, Eq, Show)
+pub struct Events {
+    pub bugslide_ticks: u32 = 0,
+    pub nosebug_ticks: u32 = 0,
+    pub uberbug_ticks: u32 = 0,
+}
+
+pub fn Events.total(e: Events) -> u32 {
+    e.bugslide_ticks + e.nosebug_ticks + e.uberbug_ticks
+}
+
+@derive(Copy, Eq, Show)
+pub enum TrickKind {
+    Nosebug,
+    Bugslide,
+    Uberbug,
+    Any,
+}
+
+pub fn Events.ticks(e: Events, kind: TrickKind) -> u32 {
+    match kind {
+        .Nosebug => e.nosebug_ticks,
+        .Bugslide => e.bugslide_ticks,
+        .Uberbug => e.uberbug_ticks,
+        .Any => e.total(),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Observation {
+    pub speed: f64 = 0.0,
+    pub slip: f64 = 0.0,
+    pub pitch: f32 = 0.0,
+    pub wheels: [bool; 4] = [false, false, false, false],
+    pub body_contact: bool = false,
+    pub wall_contact: bool = false,
+}
+
+fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn Observation.read(native: engine.session.Session, body: search.Body) -> Observation {
+    let v = body.local_velocity()
+    let speed = std.f64.sqrt(
+        v[0].to_f64() * v[0].to_f64() + v[1].to_f64() * v[1].to_f64() + v[2].to_f64() * v[2].to_f64(),
+    )
+    let heading = std.f64.atan2(body.values[2].to_f64(), body.values[8].to_f64())
+    let travel = std.f64.atan2(v[0].to_f64(), v[2].to_f64())
+    let diff = travel - heading
+    let slip = std.f64.abs(std.f64.atan2(std.f64.sin(diff), std.f64.cos(diff)))
+    let car = native.vehicle
+    let wheels: [bool; 4] = [
+        car.wheels[0].contact != 0,
+        car.wheels[1].contact != 0,
+        car.wheels[2].contact != 0,
+        car.wheels[3].contact != 0,
+    ]
+    let body_contact = (car.flags & 0x200u32) != 0
+    let normal = car.contact_normal.to_array()
+    let norm = std.f32.sqrt(normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2])
+    let wall_contact = body_contact && std.f32.abs(normal[1]) < norm * 0.5
+    Observation {
+        speed,
+        slip,
+        wall_contact,
+        pitch: std.f32.asin(clamp_f32(body.values[5], -1.0, 1.0)),
+        wheels,
+        body_contact,
+    }
+}
+
+pub fn Observation.sliding(o: Observation) -> bool {
+    o.speed > 15.0
+        && o.slip > 40.0 * DEG_TO_RAD_64
+        && (o.wheels[0] || o.wheels[1] || o.wheels[2] || o.wheels[3])
+}
+
+@derive(Copy, Eq, Show)
+pub struct Detector {
+    pub previous: Option<Observation> = .None,
+    pub sliding_ticks: u32 = 0,
+    pub slide_start_speed: f64 = 0.0,
+    pub events: Events = Events {},
+}
+
+pub fn Detector.observe(mut d: Detector, now: Observation) {
+    if d.previous is .Some(prev) {
+        if now.sliding() {
+            if d.sliding_ticks == 0 {
+                d.slide_start_speed = prev.speed
+            }
+            d.sliding_ticks = d.sliding_ticks + 1
+            if d.sliding_ticks >= 10 && now.speed >= d.slide_start_speed * 0.98 {
+                d.events.bugslide_ticks = d.events.bugslide_ticks + 1
+            }
+        } else {
+            d.sliding_ticks = 0
+        }
+        if now.pitch < -35.0 * DEG_TO_RAD_32
+            && (now.wheels[0] || now.wheels[1])
+            && !now.wheels[2]
+            && !now.wheels[3]
+            && now.speed > 5.0
+        {
+            d.events.nosebug_ticks = d.events.nosebug_ticks + 1
+        }
+        let any_wheel = now.wheels[0] || now.wheels[1] || now.wheels[2] || now.wheels[3]
+        if (now.body_contact || any_wheel)
+            && now.speed - prev.speed > 5.0
+            && now.speed > prev.speed * 1.10
+        {
+            d.events.uberbug_ticks = d.events.uberbug_ticks + 1
+        }
+    }
+    d.previous = .Some(now)
+}

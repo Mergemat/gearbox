@@ -1,0 +1,259 @@
+namespace world.statics.instancing
+
+@derive(Copy, Eq, Hash)
+struct Coord3 {
+    x: i32,
+    y: i32,
+    z: i32,
+}
+
+fn c3(a: [i32; 3]) -> Coord3 {
+    Coord3 { x: a[0], y: a[1], z: a[2] }
+}
+
+pub fn unit_coord(coord: [i32; 3], unit: [i32; 3], dir: u8, size: [u32; 3]) -> [i32; 3] fails { world.Error } {
+    let x = unit[0]
+    let y = unit[1]
+    let z = unit[2]
+    let sx = size[0].to_i32()
+    let sz = size[2].to_i32()
+    let rx: i32 = 0
+    let rz: i32 = 0
+    if dir == 0 {
+        rx = x
+        rz = z
+    } else if dir == 1 {
+        rx = sz - 1 - z
+        rz = x
+    } else if dir == 2 {
+        rx = sx - 1 - x
+        rz = sz - 1 - z
+    } else if dir == 3 {
+        rx = z
+        rz = sx - 1 - x
+    } else {
+        fail world.Error.new("non-cardinal block direction $dir")
+    }
+    [coord[0] + rx, coord[1] + y, coord[2] + rz]
+}
+
+pub fn hidden_terrain(
+    map: gbx.map.Map,
+    src: world.statics.model.Catalog,
+) -> (Vec<bool>, Vec<bool>) fails { world.Error } {
+    let columns: Map<Coord3, Vec<(u64, [i32; 3], bool)>> = Map.new()
+    for bi in 0..map.blocks.len() {
+        let block = map.blocks[bi]
+        if block.free.is_some() || !block.is_ground() {
+            continue
+        }
+        let .Some(geometry) = src.geometry(world.statics.model.BlockKey.of(block)) else { continue }
+        let is_terr = geometry.terrain()
+        for unit in geometry.units {
+            let coord = unit_coord(block.coord, unit, block.dir, geometry.size)?
+            if coord[0] < 0 || coord[0] >= map.size[0]
+                || coord[1] < 0 || coord[1] >= map.size[1]
+                || coord[2] < 0 || coord[2] >= map.size[2]
+            {
+                continue
+            }
+            let key = c3(coord)
+            columns.push_entry(key, (bi, unit, is_terr))
+        }
+    }
+    let h0 = compute_hidden(map, map.blocks.view_of(), src, columns, false)?
+    let h1 = compute_hidden(map, map.baked_blocks.view_of(), src, columns, true)?
+    (h0, h1)
+}
+
+fn compute_hidden(
+    map: gbx.map.Map,
+    blocks: [gbx.map.Block],
+    src: world.statics.model.Catalog,
+    columns: Map<Coord3, Vec<(u64, [i32; 3], bool)>>,
+    by_terrain: bool,
+) -> Vec<bool> fails { world.Error } {
+    let out: Vec<bool> = Vec.with_capacity(blocks.len())
+    for block in blocks {
+        let is_terr = match src.geometry(world.statics.model.BlockKey.of(block)) {
+            .Some(g) => g.terrain(),
+            .None => false,
+        }
+        if block.free.is_some() || !is_terr {
+            out.push(false)
+            continue
+        }
+        let hidden = false
+        if columns.get_view(c3(block.coord)) is .Some(covers) {
+            for ci in 0..covers.len() {
+                let (cover_idx, unit, terrain) = covers[ci]
+                if !terrain || by_terrain {
+                    if src.covers_terrain(map.blocks[cover_idx], unit, block)? {
+                        hidden = true
+                        break
+                    }
+                }
+            }
+        }
+        out.push(hidden)
+    }
+    out
+}
+
+pub fn neighbour(c: [i32; 3], dir: u32) -> [i32; 3] {
+    let x = c[0]
+    let y = c[1]
+    let z = c[2]
+    if dir == 0 {
+        [x, y, z + 1]
+    } else if dir == 1 {
+        [x - 1, y, z]
+    } else if dir == 2 {
+        [x, y, z - 1]
+    } else if dir == 3 {
+        [x + 1, y, z]
+    } else if dir == 4 {
+        [x, y + 1, z]
+    } else if dir == 5 {
+        [x, y - 1, z]
+    } else {
+        c
+    }
+}
+
+@derive(Copy, Eq, Hash)
+pub struct BlockRef {
+    pub list: u64 = 0,
+    pub index: u64 = 0,
+}
+
+pub struct Grid {
+    cells: Map<Coord3, Vec<BlockRef>> = Map.new(),
+    free_parents: Map<u64, (u64, u64)> = Map.new(),
+    geometry: Map<BlockRef, world.statics.model.Geometry> = Map.new(),
+}
+
+pub fn Grid.new(
+    map: gbx.map.Map,
+    src: world.statics.model.Catalog,
+) -> Grid fails { world.Error } {
+    let cells: Map<Coord3, Vec<BlockRef>> = Map.new()
+    let block_geometry: Map<BlockRef, world.statics.model.Geometry> = Map.new()
+    for list in 0..2u64 {
+        let count = if list == 0 { map.blocks.len() } else { map.baked_blocks.len() }
+        for i in 0..count {
+            let block = if list == 0 { map.blocks[i] } else { map.baked_blocks[i] }
+            let .Some(geometry) = src.geometry(world.statics.model.BlockKey.of(block)) else { continue }
+            if geometry.kind == world.statics.model.GeometrySource.Clip {
+                continue
+            }
+            if block.free.is_some() {
+                continue
+            }
+            let bref = BlockRef { list, index: i }
+            for unit in geometry.units {
+                let c = c3(unit_coord(block.coord, unit, block.dir, geometry.size)?)
+                cells.push_entry(c, bref)
+            }
+            block_geometry.insert(bref, move geometry)
+        }
+    }
+    let fp = free_parents(map, src)?
+    Grid { cells, free_parents: fp, geometry: block_geometry }
+}
+
+pub fn grid_block(map: gbx.map.Map, bref: BlockRef) -> view gbx.map.Block from { map } {
+    if bref.list == 0 { map.blocks[bref.index] } else { map.baked_blocks[bref.index] }
+}
+
+fn Grid.first_upright(g: Grid, map: gbx.map.Map, cell: [BlockRef]) -> Option<BlockRef> {
+    for i in 0..cell.len() {
+        let key = cell[i]
+        let block = grid_block(map, key)
+        if !block.is_ghost() {
+            if g.geometry.get_view(key) is .Some(geom) {
+                if !geom.terrain() {
+                    return .Some(key)
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn clip_parent(
+    map: gbx.map.Map,
+    grid: Grid,
+    bref: BlockRef,
+    geometry: world.statics.model.Geometry,
+) -> Option<BlockRef> fails { world.Error } {
+    if geometry.kind != world.statics.model.GeometrySource.Clip || geometry.clip_type == 0 {
+        return .None
+    }
+    let block = grid_block(map, bref)
+    if block.free.is_some() {
+        if bref.list == 1 {
+            if grid.free_parents.lookup(bref.index) is .Some((pl, pi)) {
+                return .Some(BlockRef { list: pl, index: pi })
+            }
+        }
+        return .None
+    }
+    let dir: u32 = if geometry.clip_type == 2 {
+        5
+    } else if geometry.clip_type == 3 {
+        4
+    } else {
+        block.dir.to_u32()
+    }
+    let c = neighbour(block.coord, dir)
+    let .Some(cell) = grid.cells.get_view(c3(c)) else { return .None }
+    if block.is_ghost() {
+        let face: u32 = if geometry.clip_type == 2 {
+            4
+        } else if geometry.clip_type == 3 {
+            5
+        } else {
+            (block.dir.to_u32() + 2) & 3
+        }
+        for ci in 0..cell.len() {
+            let k = cell[ci]
+            let parent = grid_block(map, k)
+            if !parent.is_ghost() {
+                continue
+            }
+            let .Some(parent_geometry) = grid.geometry.get_view(k) else { continue }
+            let local_face: u32 = if face < 4 { (face + 4 - parent.dir.to_u32()) & 3 } else { face }
+            let n_u = if parent_geometry.units.len() < parent_geometry.clip_faces.len() {
+                parent_geometry.units.len()
+            } else {
+                parent_geometry.clip_faces.len()
+            }
+            for ui in 0..n_u {
+                let unit = parent_geometry.units[ui]
+                let clips = parent_geometry.clip_faces[ui]
+                if unit_coord(parent.coord, unit, parent.dir, parent_geometry.size)? != c {
+                    continue
+                }
+                let fnames = clips.faces[local_face.to_u64()]
+                for j in 0..fnames.len() {
+                    let .Some(name) = fnames[j] else { continue }
+                    let name_s = name.clone()
+                    if !std.text.eq_ignore_ascii_case(packs.assets.block_name(name_s), block.name) {
+                        continue
+                    }
+                    let d: u32 = if local_face < 4 {
+                        (local_face + 2) & 3
+                    } else {
+                        (clips.directions[(local_face - 4).to_u64()].to_u32() >> (j.to_u32() * 2)) & 3
+                    }
+                    if ((d + parent.dir.to_u32()) & 3) == block.dir.to_u32() {
+                        return .Some(k)
+                    }
+                }
+            }
+        }
+        return .None
+    }
+    grid.first_upright(map, cell.view_of())
+}

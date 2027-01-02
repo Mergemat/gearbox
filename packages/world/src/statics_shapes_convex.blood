@@ -1,0 +1,146 @@
+namespace world.statics.shapes
+
+fn dot_v3(a: engine.math.Vec3, b: engine.math.Vec3) -> f32 {
+    (a.y * b.y + a.x * b.x) + a.z * b.z
+}
+
+fn axis_id(mut axes: Vec<engine.math.Vec3>, n: engine.math.Vec3) -> u32 {
+    for i in 0..axes.len() {
+        let delta = std.f32.abs(1.0 - std.f32.abs(dot_v3(n, axes[i])))
+        if std.f32.is_nan(delta) || delta < 0.00001 {
+            return i.to_u32()
+        }
+    }
+    axes.push(n)
+    (axes.len() - 1).to_u32()
+}
+
+pub fn convex_bounds(mut hull: engine.static_world.Convex) {
+    let lo = hull.vertices[0]
+    let hi = lo
+    for i in 1..hull.vertices.len() {
+        let v = hull.vertices[i]
+        lo = engine.math.Vec3.new(
+            engine.math.minss(v.x, lo.x),
+            engine.math.minss(v.y, lo.y),
+            engine.math.minss(v.z, lo.z),
+        )
+        hi = engine.math.Vec3.new(
+            engine.math.maxss(v.x, hi.x),
+            engine.math.maxss(v.y, hi.y),
+            engine.math.maxss(v.z, hi.z),
+        )
+    }
+    hull.bounds = engine.math.Aabb.new(hi.add(lo).scale(0.5), hi.sub(lo).scale(0.5))
+}
+
+fn r_u32(mut r: gbx.reader.Reader) -> u32 fails { world.Error } {
+    match try r.u32() {
+        .Ok(v) => v,
+        .Err(e) => fail world.Error.new(e.msg),
+    }
+}
+
+fn r_vec3(mut r: gbx.reader.Reader) -> [f32; 3] fails { world.Error } {
+    match try r.vec3() {
+        .Ok(v) => v,
+        .Err(e) => fail world.Error.new(e.msg),
+    }
+}
+
+pub fn convex_read(raw: [u8], material: u16) -> engine.static_world.Convex fails { world.Error } {
+    let r = gbx.reader.Reader.new(raw)
+    if r_u32(mut r)? != 0 {
+        fail world.Error.new("unsupported convex archive version")
+    }
+    if r_u32(mut r)? != 0 {
+        fail world.Error.new("unsupported procedural convex archive")
+    }
+    let center = engine.math.Vec3.from_array(r_vec3(mut r)?)
+    let half = engine.math.Vec3.from_array(r_vec3(mut r)?)
+    let nv = r_u32(mut r)?.to_u64()
+    let vertices: Vec<engine.math.Vec3> = Vec.with_capacity(nv)
+    for _ in 0..nv {
+        vertices.push(engine.math.Vec3.from_array(r_vec3(mut r)?))
+    }
+    if vertices.is_empty() {
+        fail world.Error.new("unsupported empty convex hull")
+    }
+    let ni = r_u32(mut r)?.to_u64()
+    let indices: Vec<u32> = Vec.with_capacity(ni)
+    for _ in 0..ni {
+        indices.push(r_u32(mut r)?)
+    }
+    let nr = r_u32(mut r)?.to_u64()
+    let ranges: Vec<(u32, u32)> = Vec.with_capacity(nr)
+    for _ in 0..nr {
+        let a = r_u32(mut r)?
+        let b = r_u32(mut r)?
+        ranges.push((a, b))
+    }
+    for idx in indices {
+        if idx.to_u64() >= vertices.len() {
+            fail world.Error.new("convex vertex index out of bounds")
+        }
+    }
+    let hull = engine.static_world.Convex {
+        material,
+        vertices,
+        indices,
+        faces: [],
+        edges: [],
+        normals: [],
+        directions: [],
+        bounds: engine.math.Aabb.new(center, half),
+    }
+    for (start, count) in ranges {
+        if count < 3 || start.to_u64() + count.to_u64() > hull.indices.len() {
+            fail world.Error.new("convex face range out of bounds")
+        }
+        let s = start.to_u64()
+        let c = count.to_u64()
+        let v0 = hull.vertices[hull.indices[s].to_u64()]
+        let v1 = hull.vertices[hull.indices[s + 1].to_u64()]
+        let v2 = hull.vertices[hull.indices[s + 2].to_u64()]
+        let normal = cross_v3(v1.sub(v0), v2.sub(v0))
+        let length = (normal.x * normal.x + normal.y * normal.y) + normal.z * normal.z
+        if length > 1.00000005e-20 {
+            let inv = 1.0 / std.f32.sqrt(length)
+            normal = normal.scale(inv)
+        }
+        let id = axis_id(mut hull.normals, normal)
+        hull.faces.push(engine.static_world.Face {
+            normal,
+            offset: ((-normal.x * v0.x) - normal.y * v0.y) - normal.z * v0.z,
+            axis: id,
+            positive: dot_v3(normal, hull.normals[id.to_u64()]) > 0.0,
+            start,
+            count,
+        })
+        for k in 0..c {
+            let a = hull.indices[s + k]
+            let b = hull.indices[s + ((k + 1) % c)]
+            let found = false
+            for e in hull.edges {
+                if (e[0] == a && e[1] == b) || (e[0] == b && e[1] == a) {
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                hull.edges.push([a, b, 0u32])
+            }
+        }
+    }
+    for i in 0..hull.edges.len() {
+        let e0 = hull.edges[i][0]
+        let e1 = hull.edges[i][1]
+        let d = hull.vertices[e1.to_u64()].sub(hull.vertices[e0.to_u64()])
+        let length = dot_v3(d, d)
+        if length > 1.0e-10 && std.f32.MAX > length {
+            d = d.scale(1.0 / std.f32.sqrt(length))
+        }
+        hull.edges[i][2] = axis_id(mut hull.directions, d)
+    }
+    hull
+}

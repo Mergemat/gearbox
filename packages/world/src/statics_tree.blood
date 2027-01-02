@@ -1,0 +1,170 @@
+namespace world.statics.tree
+
+@derive(Copy)
+pub struct Leaf {
+    pub bounds: engine.math.Aabb = engine.math.AABB_EMPTY,
+    pub index: u32 = 0,
+}
+
+@overflow(wrap)
+fn split_axis(boxes: [Leaf], start: u64, end: u64) -> (u64, engine.math.Vec3) {
+    let sum = engine.math.VEC3_ZERO
+    for i in start..end {
+        sum = sum.add(boxes[i].bounds.center)
+    }
+    let count = (end - start).to_u32().to_u64().to_f32()
+    let mean = sum.scale(1.0 / count)
+    let vx: f32 = 0.0
+    let vy: f32 = 0.0
+    let vz: f32 = 0.0
+    for i in start..end {
+        let d = boxes[i].bounds.center.sub(mean)
+        vx = vx + d.x * d.x
+        vy = vy + d.y * d.y
+        vz = vz + d.z * d.z
+    }
+    let axis: u64 = if vy > vx {
+        if vz > vy { 2 } else { 1 }
+    } else if vz > vx {
+        2
+    } else {
+        0
+    }
+    (axis, mean)
+}
+
+@overflow(wrap)
+fn partition(mut boxes: Vec<Leaf>, start: u64, end: u64) -> u64 {
+    let (axis, mean) = split_axis(boxes.view_of(), start, end)
+    let split = start
+    if axis == 0 {
+        let mean_a = mean.x
+        for i in start..end {
+            if boxes[i].bounds.center.x > mean_a {
+                let tmp = boxes[i]
+                boxes[i] = boxes[split]
+                boxes[split] = tmp
+                split = split + 1
+            }
+        }
+    } else if axis == 1 {
+        let mean_a = mean.y
+        for i in start..end {
+            if boxes[i].bounds.center.y > mean_a {
+                let tmp = boxes[i]
+                boxes[i] = boxes[split]
+                boxes[split] = tmp
+                split = split + 1
+            }
+        }
+    } else {
+        let mean_a = mean.z
+        for i in start..end {
+            if boxes[i].bounds.center.z > mean_a {
+                let tmp = boxes[i]
+                boxes[i] = boxes[split]
+                boxes[split] = tmp
+                split = split + 1
+            }
+        }
+    }
+    let len = end - start
+    let rel_split = split - start
+    let third = len / 3
+    let upper = len - third - 1
+    if third < rel_split && rel_split < upper {
+        rel_split
+    } else {
+        len >> 1
+    }
+}
+
+fn union_aabb(a: engine.math.Aabb, b: engine.math.Aabb) -> engine.math.Aabb {
+    if a.half.x < 0.0 {
+        return b
+    }
+    if !(0.0 <= b.half.x) {
+        return a
+    }
+    let lo = engine.math.Vec3.new(
+        engine.math.minss(b.center.x - b.half.x, a.center.x - a.half.x),
+        engine.math.minss(b.center.y - b.half.y, a.center.y - a.half.y),
+        engine.math.minss(b.center.z - b.half.z, a.center.z - a.half.z),
+    )
+    let hi = engine.math.Vec3.new(
+        engine.math.maxss(b.half.x + b.center.x, a.half.x + a.center.x),
+        engine.math.maxss(b.half.y + b.center.y, a.half.y + a.center.y),
+        engine.math.maxss(b.half.z + b.center.z, a.half.z + a.center.z),
+    )
+    engine.math.Aabb.new(hi.add(lo).scale(0.5), hi.sub(lo).scale(0.5))
+}
+
+@overflow(wrap)
+fn build_range(mut tree: engine.static_world.Tree, mut boxes: Vec<Leaf>, start: u64, end: u64, depth: u32) {
+    if depth + 1 > tree.depth {
+        tree.depth = depth + 1
+    }
+    let len = end - start
+    if len <= tree.leaf_size.to_u64() {
+        for i in start..end {
+            let leaf = boxes[i]
+            tree.nodes.push(engine.arrays.TreeNode {
+                bounds: leaf.bounds,
+                link: engine.numeric.wrap_mul_u32(leaf.index, 2) | 1,
+            })
+        }
+        return
+    }
+    let split = partition(mut boxes, start, end)
+    let first = boxes[start].bounds
+    let lo = first.center.sub(first.half)
+    let hi = first.half.add(first.center)
+    for i in (start + 1)..end {
+        let b = boxes[i].bounds
+        lo = engine.math.Vec3.new(
+            engine.math.minss(b.center.x - b.half.x, lo.x),
+            engine.math.minss(b.center.y - b.half.y, lo.y),
+            engine.math.minss(b.center.z - b.half.z, lo.z),
+        )
+        hi = engine.math.Vec3.new(
+            engine.math.maxss(b.half.x + b.center.x, hi.x),
+            engine.math.maxss(b.half.y + b.center.y, hi.y),
+            engine.math.maxss(b.half.z + b.center.z, hi.z),
+        )
+    }
+    let bounds = if lo.x <= hi.x {
+        engine.math.Aabb.new(hi.add(lo).scale(0.5), hi.sub(lo).scale(0.5))
+    } else {
+        engine.static_world.Tree {}.bounds
+    }
+    let index = tree.nodes.len()
+    tree.nodes.push(engine.arrays.TreeNode { bounds, link: 0 })
+    build_range(mut tree, mut boxes, start, start + split, depth + 1)
+    build_range(mut tree, mut boxes, start + split, end, depth + 1)
+    tree.nodes[index].link = engine.numeric.wrap_mul_u32((tree.nodes.len() - index).to_u32(), 2)
+}
+
+@overflow(wrap)
+pub fn build(mut boxes: Vec<Leaf>, leaf_size: u32) -> engine.static_world.Tree {
+    let tree = engine.static_world.Tree {
+        leaf_size,
+        leaves: boxes.len().to_u32(),
+        nodes: Vec.with_capacity(boxes.len() * 2),
+        ..engine.static_world.Tree {}
+    }
+    if boxes.is_empty() {
+        return tree
+    }
+    let len = boxes.len()
+    build_range(mut tree, mut boxes, 0, len, 0)
+    tree.bounds = tree.nodes[0].bounds
+    let first_link = tree.nodes[0].link
+    let i: u64 = if (first_link & 1) != 0 { 1 } else { (first_link >> 1).to_u64() }
+    while i < tree.nodes.len() {
+        tree.bounds = union_aabb(tree.bounds, tree.nodes[i].bounds)
+        let w = tree.nodes[i].link
+        let step: u64 = if (w & 1) != 0 { 1 } else { (w >> 1).to_u64() }
+        i = i + step
+    }
+    tree
+}

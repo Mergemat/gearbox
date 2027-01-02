@@ -1,0 +1,199 @@
+namespace gbx.map
+
+pub struct EmbeddedItemModel {
+    pub ident: [Option<str>; 3],
+    pub item_type: i32,
+}
+
+pub struct EmbeddedFile {
+    pub path: str,
+    pub data: Vec<u8>,
+    pub item_model: Option<EmbeddedItemModel>,
+}
+
+pub struct EmbeddedData {
+    pub models: Vec<[Option<str>; 3]> = [],
+    pub files: Vec<EmbeddedFile> = [],
+    pub textures: Vec<str> = [],
+}
+
+pub fn EmbeddedData.default() -> EmbeddedData {
+    EmbeddedData {}
+}
+
+fn is_namespace_root(s: str) -> bool {
+    std.text.eq_ignore_ascii_case(s, "Items")
+        || std.text.eq_ignore_ascii_case(s, "Blocks")
+        || std.text.eq_ignore_ascii_case(s, "ClubItems")
+}
+
+fn is_tm_root(s: str) -> bool {
+    std.text.eq_ignore_ascii_case(s, "Trackmania")
+        || std.text.eq_ignore_ascii_case(s, "Trackmania2020")
+}
+
+fn starts_with_ignore_case(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    if !s.is_char_boundary(prefix.len()) {
+        return false
+    }
+    std.text.eq_ignore_ascii_case(s[0..prefix.len()], prefix)
+}
+
+pub fn EmbeddedFile.model_path(f: EmbeddedFile) -> Option<str> {
+    if f.item_model is .None {
+        return .None
+    }
+    let path = f.path.replace("/", "\\")
+    let parts = path.split("\\")
+    if parts.len() > 0 && !is_namespace_root(parts[0]) {
+        for i in 0..parts.len() {
+            if i + 1 < parts.len() && is_tm_root(parts[i]) && is_namespace_root(parts[i + 1]) {
+                let tail: Vec<str> = []
+                for j in (i + 1)..parts.len() {
+                    tail.push(parts[j].clone())
+                }
+                path = std.text.join(tail, "\\")
+                break
+            }
+        }
+    }
+    if starts_with_ignore_case(path, "Items\\") {
+        return .Some(path[6..path.len()].clone())
+    }
+    if starts_with_ignore_case(path, "Blocks\\") {
+        return .Some(path[7..path.len()].clone())
+    }
+    if starts_with_ignore_case(path, "ClubItems\\") {
+        return .Some("club:${path[10..path.len()]}")
+    }
+    .Some(path)
+}
+
+fn file_matches(f: EmbeddedFile, name: str, ignore_case: bool) -> bool {
+    if f.model_path() is .Some(key) {
+        if ignore_case {
+            if std.text.eq_ignore_ascii_case(key, name) { return true }
+        } else {
+            if key == name { return true }
+        }
+    }
+    if f.item_model is .Some(m) {
+        if m.ident[0] is .Some(ident) {
+            if ignore_case {
+                if std.text.eq_ignore_ascii_case(ident, name) { return true }
+            } else {
+                if ident == name { return true }
+            }
+        }
+    }
+    false
+}
+
+pub fn EmbeddedData.item_file_index(ed: EmbeddedData, model: str) -> u64 fails { gbx.Error } {
+    let name = model.replace("/", "\\")
+    let exact: Vec<u64> = []
+    for i in 0..ed.files.len() {
+        if file_matches(ed.files[i], name, false) {
+            exact.push(i)
+        }
+    }
+    let candidates = if exact.is_empty() {
+        let ci: Vec<u64> = []
+        for i in 0..ed.files.len() {
+            if file_matches(ed.files[i], name, true) {
+                ci.push(i)
+            }
+        }
+        ci
+    } else {
+        exact
+    }
+    if candidates.len() > 1 {
+        fail gbx.err("ambiguous embedded item $model")
+    }
+    if candidates.is_empty() {
+        fail gbx.err("missing embedded item $model")
+    }
+    candidates[0]
+}
+
+pub fn read_embedded(mut r: gbx.reader.Reader) -> EmbeddedData fails { gbx.Error } {
+    let version = r.u32()?
+    if version > 1 {
+        fail gbx.err("embedded objects version $version")
+    }
+    let e = r.encapsulated()?
+    let embedded = EmbeddedData.default()
+    let model_count = e.len()?
+    for _ in 0..model_count {
+        embedded.models.push(e.ident()?)
+    }
+    let zip_bytes = e.data_vec()?
+    if !zip_bytes.is_empty() {
+        let opts = zip.Options { validate_paths: false, ..zip.Options.default() }
+        let archive = try {
+            zip.Archive.from_bytes_with(zip_bytes, opts)?
+        } catch {
+            err => fail gbx.err("embedded ZIP: $err"),
+        }
+        let scratch = zip.DecodeScratch.new()
+        let entry_count = archive.entries().len()
+        for i in 0..entry_count {
+            let entry_path = archive.entries()[i].path.clone()
+            if entry_path.ends_with("/") || entry_path.ends_with("\\") {
+                continue
+            }
+            let path = entry_path.replace("/", "\\")
+            let data: Vec<u8> = []
+            try {
+                archive.bytes_at_into(i, opts, mut scratch, mut data)?
+            } catch {
+                err => fail gbx.err("embedded file $path: $err"),
+            }
+            let lower = std.text.ascii_lower_str(path)
+            let item_model: Option<EmbeddedItemModel> = if lower.ends_with(".gbx") {
+                let (class_id, header_chunks) = gbx.container.Container.header(data)?
+                if class_id == 0x2E002000 {
+                    let desc1_opt: Option<u64> = .None
+                    let desc2_opt: Option<u64> = .None
+                    for hi in 0..header_chunks.len() {
+                        if header_chunks[hi].id == 0x2E001003 && desc1_opt.is_none() {
+                            desc1_opt = .Some(hi)
+                        } else if header_chunks[hi].id == 0x2E002000 && desc2_opt.is_none() {
+                            desc2_opt = .Some(hi)
+                        }
+                    }
+                    let .Some(i1) = desc1_opt else {
+                        fail gbx.err("item model without collector header")
+                    }
+                    let r1 = gbx.reader.Reader.new(header_chunks[i1].data.view_of())
+                    let ident = r1.ident()?
+                    let .Some(i2) = desc2_opt else {
+                        fail gbx.err("item model without type header")
+                    }
+                    let r2 = gbx.reader.Reader.new(header_chunks[i2].data.view_of())
+                    let item_type = r2.i32()?
+                    .Some(EmbeddedItemModel { ident, item_type })
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            embedded.files.push(EmbeddedFile { path, data, item_model })
+        }
+    }
+    if version >= 1 {
+        let tex_count = e.len()?
+        for _ in 0..tex_count {
+            embedded.textures.push(e.string()?)
+        }
+    }
+    if e.remaining() != 0 {
+        fail gbx.err("unread embedded objects data")
+    }
+    embedded
+}

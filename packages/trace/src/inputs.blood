@@ -1,0 +1,121 @@
+namespace trace
+
+pub fn start_ms(t0: i32) -> i32 {
+    if t0 < -20 { t0 } else { -20 }
+}
+
+pub fn step_count(t0: i32, ticks: u64) -> u64 fails { Error } {
+    if ticks > ((std.i32.MAX - 20) / 10).to_u64() {
+        fail Error.new("trace exceeds i32 race time")
+    }
+    ((20i64 - start_ms(t0).to_i64()) / 10).to_u64() + ticks
+}
+
+pub fn steps(t: run.Run, ticks: u64) -> Vec<engine.session.Controls> fails { Error } {
+    let start = start_ms(t.t0).to_i64()
+    let n = step_count(t.t0, ticks)?
+    let out = Vec.with_capacity<engine.session.Controls>(n)
+    for k in 0..n {
+        out.push(t.at((start + 10 * k.to_i64()).to_i32()))
+    }
+    out
+}
+
+struct SplitMixRng {
+    state: u64,
+}
+
+@overflow(wrap)
+fn SplitMixRng.next(mut r: SplitMixRng) -> u64 {
+    r.state = r.state + 0x9e3779b97f4a7c15u64
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebu64
+    z ^ (z >> 31)
+}
+
+fn SplitMixRng.unit(mut r: SplitMixRng) -> f64 {
+    (r.next() >> 11).to_f64() / (1u64 << 53).to_f64()
+}
+
+fn SplitMixRng.below(mut r: SplitMixRng, n: u64) -> u64 {
+    r.next() % n
+}
+
+fn clamp_steer(x: f32) -> f32 {
+    if x < -1.0 { -1.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+pub fn random_controls(seed: u64, n: u64) -> Vec<engine.session.Controls> {
+    let r = SplitMixRng { state: seed }
+    let out = Vec.with_capacity<engine.session.Controls>(n)
+    let steer: f32 = 0.0
+    let discrete: [f32; 5] = [-1.0, -0.5, 0.0, 0.5, 1.0]
+    while out.len() < n {
+        let len = 3 + r.below(58)
+        let gas: f32 = if r.unit() < 0.85 { 1.0 } else { 0.0 }
+        let brake: f32 = if r.unit() < 0.08 { 1.0 } else { 0.0 }
+        let x = r.unit()
+        let target: f32 = if x < 0.4 {
+            discrete[r.below(5)]
+        } else if x < 0.75 {
+            (r.below(255).to_i32() - 127).to_f32() / 127.0
+        } else {
+            clamp_steer(steer + (r.below(21).to_i32() - 10).to_f32() / 100.0)
+        }
+        let ramp = r.unit() < 0.3
+        for k in 0..len {
+            let s = if ramp {
+                steer + (target - steer) * (k + 1).to_f32() / len.to_f32()
+            } else {
+                target
+            }
+            out.push(engine.session.Controls { gas, brake, steer: clamp_steer(s) })
+        }
+        steer = target
+    }
+    out.truncate(n)
+    out
+}
+
+test "steps_cover_the_countdown_then_ticks_after_20_ms" {
+    let t = run.Run.parse("T0 -40 7\n1 0 0\n0 1 0.5\n")?
+    assert t.seed == .Some(7u32)
+    let s = steps(t, 2)?
+    assert s.len() == 8
+    assert s[0].gas == 1.0
+    assert s[1].steer == 0.5
+    assert s[2] == engine.session.Controls {}
+    let late = run.Run.parse("T0 0\n1 0 0\n")?
+    let s2 = steps(late, 0)?
+    assert start_ms(0) == -20
+    assert s2.len() == 4
+    assert s2[1].gas == 0.0
+    assert s2[2].gas == 1.0
+    assert (try run.Run.parse("T0 -15\n")) is .Err(_)
+    assert (try run.Run.parse("T0 0\n2 0 0\n")) is .Err(_)
+}
+
+test "random_driving_is_stable_and_search_like" {
+    let a = random_controls(1, 3000)
+    assert a == random_controls(1, 3000)
+    assert a != random_controls(2, 3000)
+    let changes: u64 = 0
+    let gas: u64 = 0
+    let any_brake = false
+    for i in 0..a.len() {
+        if i > 0 && a[i] != a[i - 1] {
+            changes = changes + 1
+        }
+        if a[i].gas == 1.0 {
+            gas = gas + 1
+        }
+        if a[i].brake == 1.0 {
+            any_brake = true
+        }
+        assert a[i].steer >= -1.0 && a[i].steer <= 1.0
+    }
+    assert changes > 50
+    assert gas > 2000 && gas < 3000
+    assert any_brake
+}

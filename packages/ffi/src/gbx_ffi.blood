@@ -1,0 +1,230 @@
+namespace ffi
+
+@export("gb_map_parse")
+pub fn gb_map_parse(data: [u8], mut err_out: u64) -> u64 {
+    err_out = 0u64
+    match try gbx.map.Map.parse(data) {
+        .Ok(map) => box_shared(move map),
+        .Err(e) => {
+            err_out = box_str(e.msg)
+            0u64
+        },
+    }
+}
+
+@export("gb_map_drop")
+pub fn gb_map_drop(handle: u64) {
+    if handle != 0 {
+        let _ = std.hot.try_box_drop<gbx.map.Map>(handle)
+    }
+}
+
+@export("gb_map_info_bin")
+pub fn gb_map_info_bin(handle: u64, mut err_out: u64) -> u64 {
+    err_out = 0u64
+    let res = std.hot.try_with_box<gbx.map.Map, Vec<u8>>(handle, |map| {
+        let b = std.bytes.Bytes.new()
+        write_opt_str(mut b, map.uid)
+        write_opt_str(mut b, map.name)
+        write_opt_str(mut b, map.author)
+        write_opt_str(mut b, map.player_model)
+        write_u8(mut b, if map.author_ghost.is_some() { 1u8 } else { 0u8 })
+        write_u32(mut b, map.blocks.len().to_u32())
+        for blk in map.blocks {
+            write_i32(mut b, blk.coord[0])
+            write_i32(mut b, blk.coord[1])
+            write_i32(mut b, blk.coord[2])
+            match blk.free {
+                .Some(fr) => {
+                    write_u8(mut b, 1u8)
+                    write_f32(mut b, fr.position[0])
+                    write_f32(mut b, fr.position[1])
+                    write_f32(mut b, fr.position[2])
+                    write_f32(mut b, fr.rotation[0])
+                    write_f32(mut b, fr.rotation[1])
+                    write_f32(mut b, fr.rotation[2])
+                },
+                .None => write_u8(mut b, 0u8),
+            }
+        }
+        write_u32(mut b, map.items.len().to_u32())
+        for it in map.items {
+            write_f32(mut b, it.position[0])
+            write_f32(mut b, it.position[1])
+            write_f32(mut b, it.position[2])
+        }
+        std.bytes.Bytes.into_vec(move b)
+    })
+    match res {
+        .Some(v) => box_bytes(move v),
+        .None => {
+            err_out = box_str("invalid map handle")
+            0u64
+        },
+    }
+}
+
+@export("gb_map_author_ghost_record")
+pub fn gb_map_author_ghost_record(map_handle: u64, mut err_out: u64) -> u64 {
+    err_out = 0u64
+    let res = std.hot.try_with_box<gbx.map.Map, Result<run.Record, str>>(map_handle, |map| {
+        match map.author_ghost {
+            .Some(g) => match try run.Record.from_ghost(g) {
+                .Ok(rec) => .Ok(rec),
+                .Err(e) => .Err(e.message),
+            },
+            .None => .Err("map has no author ghost"),
+        }
+    })
+    match res {
+        .Some(.Ok(rec)) => box_shared(move rec),
+        .Some(.Err(msg)) => {
+            err_out = box_str(msg)
+            0u64
+        },
+        .None => {
+            err_out = box_str("invalid map handle")
+            0u64
+        },
+    }
+}
+
+@export("gb_map_header_read_bin")
+pub fn gb_map_header_read_bin(data: [u8], mut err_out: u64) -> u64 {
+    err_out = 0u64
+    match try gbx.map.MapHeader.read(data) {
+        .Ok(h) => {
+            let b = std.bytes.Bytes.new()
+            write_opt_str(mut b, h.uid)
+            write_opt_str(mut b, h.name)
+            write_opt_str(mut b, h.author_login)
+            write_opt_str(mut b, h.author_name)
+            write_opt_str(mut b, h.environment)
+            match h.author_time_ms {
+                .Some(v) => { write_u8(mut b, 1u8); write_u32(mut b, v) },
+                .None => write_u8(mut b, 0u8),
+            }
+            match h.thumbnail {
+                .Some(thumb) => {
+                    write_u8(mut b, 1u8)
+                    write_bytes(mut b, thumb.view_of())
+                },
+                .None => write_u8(mut b, 0u8),
+            }
+            box_bytes(std.bytes.Bytes.into_vec(move b))
+        },
+        .Err(e) => {
+            err_out = box_str(e.msg)
+            0u64
+        },
+    }
+}
+
+@export("gb_replay_parse")
+pub fn gb_replay_parse(data: [u8], mut err_out: u64) -> u64 {
+    err_out = 0u64
+    match try gbx.replay.Replay.parse(data) {
+        .Ok(r) => box_shared(move r),
+        .Err(e) => {
+            err_out = box_str(e.msg)
+            0u64
+        },
+    }
+}
+
+@export("gb_replay_drop")
+pub fn gb_replay_drop(handle: u64) {
+    if handle != 0 {
+        let _ = std.hot.try_box_drop<gbx.replay.Replay>(handle)
+    }
+}
+
+@export("gb_replay_info_bin")
+pub fn gb_replay_info_bin(handle: u64, mut err_out: u64) -> u64 {
+    err_out = 0u64
+    let res = std.hot.try_with_box<gbx.replay.Replay, Vec<u8>>(handle, |rep| {
+        let b = std.bytes.Bytes.new()
+        write_opt_str(mut b, rep.map_uid)
+        write_u32(mut b, rep.ghosts.len().to_u32())
+        for g in rep.ghosts {
+            write_opt_str(mut b, g.nickname)
+            write_opt_str(mut b, g.login)
+            write_opt_str(mut b, g.exe_version)
+            match g.race_time_ms {
+                .Some(t) => { write_u8(mut b, 1u8); write_i32(mut b, t) },
+                .None => write_u8(mut b, 0u8),
+            }
+            write_u8(mut b, if !g.inputs.is_empty() { 1u8 } else { 0u8 })
+            write_u32(mut b, g.checkpoints_ms.len().to_u32())
+            for cp in g.checkpoints_ms {
+                match cp {
+                    .Some(t) => { write_u8(mut b, 1u8); write_i32(mut b, t) },
+                    .None => write_u8(mut b, 0u8),
+                }
+            }
+            match g.record {
+                .Some(rec) => {
+                    write_u8(mut b, 1u8)
+                    write_u32(mut b, rec.entities.len().to_u32())
+                    for ent in rec.entities {
+                        write_u32(mut b, ent.class_id)
+                        write_u32(mut b, ent.samples.len().to_u32())
+                        for smp in ent.samples {
+                            write_i32(mut b, smp.time_ms)
+                            match smp.vehicle {
+                                .Some(v) => {
+                                    write_u8(mut b, 1u8)
+                                    write_f32(mut b, v.position[0])
+                                    write_f32(mut b, v.position[1])
+                                    write_f32(mut b, v.position[2])
+                                    write_f32(mut b, v.rotation[0])
+                                    write_f32(mut b, v.rotation[1])
+                                    write_f32(mut b, v.rotation[2])
+                                    write_f32(mut b, v.rotation[3])
+                                    write_f32(mut b, v.speed)
+                                },
+                                .None => write_u8(mut b, 0u8),
+                            }
+                        }
+                    }
+                },
+                .None => write_u8(mut b, 0u8),
+            }
+        }
+        std.bytes.Bytes.into_vec(move b)
+    })
+    match res {
+        .Some(v) => box_bytes(move v),
+        .None => {
+            err_out = box_str("invalid replay handle")
+            0u64
+        },
+    }
+}
+
+@export("gb_unpack_parse_head")
+pub fn gb_unpack_parse_head(
+    data: [u8],
+    mut found_out: bool,
+    mut class_id_out: u32,
+    mut body_start_out: u64,
+    mut err_out: u64,
+) -> bool {
+    found_out = false
+    class_id_out = 0u32
+    body_start_out = 0u64
+    err_out = 0u64
+    match packs.unpack.parse_head(data) {
+        .Some(.Ok(h)) => {
+            found_out = true
+            class_id_out = h.class_id
+            body_start_out = h.body_start
+            true
+        },
+        .Some(.Err(e)) => {
+            err_out = box_str(e.msg)
+            false
+        },
+        .None => true,
+    }
+}

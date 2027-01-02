@@ -1,0 +1,188 @@
+namespace world.statics.packs
+
+pub fn has_embedded_models(map: gbx.map.Map) -> bool {
+    for f in map.embedded.files {
+        if f.model_path().is_some() {
+            return true
+        }
+    }
+    false
+}
+
+pub fn add_map_items(
+    mut assets: packs.assets.Assets,
+    map: gbx.map.Map,
+    ps: packs.packs.PackSet,
+) -> Vec<str> needs { std.sys.Fs } {
+    let errors = add_embedded_items(mut assets, map, ps)
+    match try add_block_triggers(mut assets, map, ps) {
+        .Ok(_) => {},
+        .Err(e) => errors.push("block triggers: ${e.message}"),
+    }
+    errors
+}
+
+fn add_embedded_items(
+    mut assets: packs.assets.Assets,
+    map: gbx.map.Map,
+    ps: packs.packs.PackSet,
+) -> Vec<str> needs { std.sys.Fs } {
+    let items: Vec<(str, str)> = []
+    for f in map.embedded.files {
+        if f.model_path() is .Some(mp) {
+            items.push((mp, f.path.clone()))
+        }
+    }
+    if items.is_empty() {
+        return []
+    }
+    let pairs: Vec<(str, Vec<u8>)> = Vec.with_capacity(map.embedded.files.len())
+    for f in map.embedded.files {
+        pairs.push((f.path.clone(), f.data.clone()))
+    }
+    let files = packs.embedded.Files.new(pairs.view_of())
+    let source = packs.embedded.Source.Embedded { files, packs: ps.clone() }
+    let catalog = packs.catalog.crawl_embedded(source, items.view_of(), assets.index, assets.surface_count())
+    for file in map.embedded.files {
+        let name_opt: Option<str> = match file.item_model {
+            .Some(m) => m.ident[0].clone(),
+            .None => .None,
+        }
+        let .Some(name) = name_opt else { continue }
+        let .Some(path) = file.model_path() else { continue }
+        if catalog.index.items.lookup(path) is .Some(it) {
+            if !catalog.index.items.contains(name) {
+                catalog.index.items.insert(name.clone(), move it)
+            }
+        }
+        let cb_path = packs.catalog.custom_block_name(path)
+        let cb_name = packs.catalog.custom_block_name(name)
+        if catalog.index.custom_blocks.lookup(cb_path) is .Some(blk) {
+            if !catalog.index.custom_blocks.contains(cb_name) {
+                catalog.index.custom_blocks.insert(cb_name, move blk)
+            }
+        }
+    }
+    custom_block_gates(mut catalog, map)
+    let errors = catalog.index.errors.clone()
+    assets.add_catalog(move catalog)
+    errors
+}
+
+fn custom_block_gates(mut catalog: packs.catalog.Catalog, map: gbx.map.Map) {
+    let prefabs: Vec<(str, packs.catalog.Prefab)> = []
+    let cb_keys = catalog.index.custom_blocks.keys_view().to_vec()
+    for ki in 0..cb_keys.len() {
+        let name = cb_keys[ki]
+        let .Some(block_opt) = catalog.index.custom_blocks.lookup(name) else { continue }
+        let .Some(block) = block_opt else { continue }
+        let map_block_opt: Option<gbx.map.Block> = .None
+        for mb in map.blocks {
+            if std.text.eq_ignore_ascii_case(mb.name, name) {
+                map_block_opt = .Some(mb.clone())
+                break
+            }
+        }
+        let .Some(map_block) = map_block_opt else { continue }
+        if map_block.waypoint.is_some() || block.waypoint.is_some() {
+            continue
+        }
+        let modified_block = block
+        let changed = false
+        for vi in 0..modified_block.variants.len() {
+            let .Some(shape) = modified_block.variants[vi].waypoint_trigger_surface else { continue }
+            modified_block.variants[vi].waypoint_trigger_surface = .None
+            modified_block.variants[vi].waypoint_trigger = .None
+            changed = true
+            let gflag = modified_block.variants[vi].ground
+            let vidx = modified_block.variants[vi].index
+            for group in 0..modified_block.variants[vi].mobils.len() {
+                for mobil in 0..modified_block.variants[vi].mobils[group].len() {
+                    let .Some(original) = modified_block.variants[vi].mobils[group][mobil].prefab else { continue }
+                    let key = "$name#gate-$gflag-$vidx-$group-$mobil"
+                    let pf = packs.catalog.Prefab {
+                        ents: [
+                            packs.catalog.Ent.identity(packs.catalog.EntModel.Prefab(original.clone())),
+                            packs.catalog.Ent.identity(packs.catalog.EntModel.BlockTrigger {
+                                waypoint: .None,
+                                shape,
+                            }),
+                        ],
+                    }
+                    prefabs.push((key.clone(), move pf))
+                    modified_block.variants[vi].mobils[group][mobil].prefab = .Some(key)
+                }
+            }
+        }
+        if changed {
+            catalog.index.custom_blocks.insert(name.clone(), .Some(move modified_block))
+        }
+    }
+    for (k, v) in move prefabs {
+        catalog.index.prefabs.insert(k, move v)
+    }
+}
+
+pub fn block_triggers_catalog(
+    assets: packs.assets.Assets,
+    map: gbx.map.Map,
+    ps: packs.packs.PackSet,
+) -> packs.catalog.Catalog needs { std.sys.Fs } fails { world.Error } {
+    let env = environment(map)?
+    let seen_names: Set<str> = Set.new()
+    let seen_paths: Set<str> = Set.new()
+    let blocks: Vec<(packs.catalog.Block, Option<u32>)> = []
+    for pass in 0..2u64 {
+        let count = if pass == 0 { map.blocks.len() } else { map.baked_blocks.len() }
+        for bi in 0..count {
+            let block = if pass == 0 { map.blocks[bi] } else { map.baked_blocks[bi] }
+            let lower = std.text.ascii_lower_str(block.name)
+            if !seen_names.insert(lower.clone()) {
+                continue
+            }
+            if assets.index.custom_blocks.contains(lower) {
+                continue
+            }
+            let .Some(info) = assets.block_in(block.name, env).block() else { continue }
+            if !seen_paths.insert(info.path.clone()) {
+                continue
+            }
+            let wp: Option<u32> = match world.gameplay.block_waypoint(block, assets, env) {
+                .Some(tag) => {
+                    if tag == "Spawn" {
+                        .Some(0u32)
+                    } else if tag == "Goal" {
+                        .Some(1u32)
+                    } else if tag == "Checkpoint" {
+                        .Some(2u32)
+                    } else if tag == "StartFinish" {
+                        .Some(4u32)
+                    } else {
+                        fail world.Error.new("legacy block waypoint $tag on ${block.name}")
+                    }
+                },
+                .None => .None,
+            }
+            blocks.push((move info, wp))
+        }
+    }
+    match try packs.block_triggers.load(ps, blocks.view_of(), assets.surface_count()) {
+        .Ok(c) => c,
+        .Err(e) => fail world.Error.new(e.msg),
+    }
+}
+
+fn add_block_triggers(
+    mut assets: packs.assets.Assets,
+    map: gbx.map.Map,
+    ps: packs.packs.PackSet,
+) needs { std.sys.Fs } fails { world.Error } {
+    let catalog = block_triggers_catalog(assets, map, ps)?
+    if !catalog.surfaces.is_empty()
+        || !catalog.index.blocks.is_empty()
+        || !catalog.index.prefabs.is_empty()
+        || !catalog.index.errors.is_empty()
+    {
+        assets.add_catalog(move catalog)
+    }
+}

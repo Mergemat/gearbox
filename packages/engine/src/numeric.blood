@@ -1,0 +1,484 @@
+namespace engine.numeric
+
+@inline
+@overflow(wrap)
+pub fn wrap_add_u32(a: u32, b: u32) -> u32 { a + b }
+@inline
+@overflow(wrap)
+pub fn wrap_sub_u32(a: u32, b: u32) -> u32 { a - b }
+@inline
+@overflow(wrap)
+pub fn wrap_mul_u32(a: u32, b: u32) -> u32 { a * b }
+@inline
+@overflow(wrap)
+pub fn wrap_add_i32(a: i32, b: i32) -> i32 { a + b }
+@inline
+@overflow(wrap)
+pub fn wrap_sub_i32(a: i32, b: i32) -> i32 { a - b }
+@inline
+@overflow(wrap)
+pub fn wrap_mul_i32(a: i32, b: i32) -> i32 { a * b }
+@inline
+@overflow(wrap)
+pub fn wrap_add_u64(a: u64, b: u64) -> u64 { a + b }
+@inline
+@overflow(wrap)
+pub fn wrap_sub_u64(a: u64, b: u64) -> u64 { a - b }
+@inline
+@overflow(wrap)
+pub fn wrap_mul_u64(a: u64, b: u64) -> u64 { a * b }
+
+fn d64(bits: u64) -> f64 { std.f64.from_bits(bits) }
+
+@overflow(wrap)
+pub fn expf(x_in: f32) -> f32 {
+    if std.f32.is_nan(x_in) {
+        return x_in + x_in
+    }
+    let x = x_in.to_f64()
+    let scaled = x * d64(0x40571547652b82fe)
+    if scaled >= 8192.0 {
+        return std.f32.INFINITY
+    }
+    if scaled < -9600.0 {
+        return 0.0
+    }
+    let n = std.f64.round_ties_even(scaled).to_i32()
+    let r = x - n.to_f64() * d64(0x3f862e42fefa39ef)
+    let q = r * r * (d64(0x3fc5555555555555) * r + 0.5) + r
+    let t = d64(EXP2_64[(n & 63).to_u64()])
+    let scale = d64((((n >> 6) + 1023).to_u64()) << 52)
+    ((q * t + t) * scale).to_f32()
+}
+
+pub fn lroundf(x: f32) -> i32 {
+    if x == 0.0 || !std.f32.is_finite(x) {
+        return 0
+    }
+    let r = std.f32.round(x)
+    if r >= -2147483648.0 && r <= 2147483648.0 {
+        engine.math.cvtt(r)
+    } else {
+        0
+    }
+}
+
+@inline
+pub fn roundf(x: f32) -> f32 {
+    std.f32.round(x)
+}
+
+@inline
+pub fn fmodf(x: f32, y: f32) -> f32 {
+    x % y
+}
+
+@overflow(wrap)
+pub fn floorf(x: f32) -> f32 {
+    let bits = std.f32.to_bits(x)
+    let a = bits & 0x7fffffff
+    let neg = bits != a
+    if a < 0x4b800000 {
+        if a < 0x3f800000 {
+            if a == 0 {
+                return x
+            } else if neg {
+                return -1.0
+            } else {
+                return 0.0
+            }
+        }
+        let shift = (0x96u32 - (bits >> 23)) & 31
+        let r = bits & (std.u32.MAX << shift)
+        let f = std.f32.from_bits(r)
+        if neg && bits != r { return f - 1.0 } else { return f }
+    }
+    if a <= 0x7f800000 { x } else { std.f32.from_bits(bits | 0x400000) }
+}
+
+@overflow(wrap)
+pub fn ceilf(x: f32) -> f32 {
+    let bits = std.f32.to_bits(x)
+    let a = bits & 0x7fffffff
+    let neg = bits != a
+    if a < 0x4b800000 {
+        if a < 0x3f800000 {
+            if a == 0 {
+                return x
+            } else if neg {
+                return -0.0
+            } else {
+                return 1.0
+            }
+        }
+        let shift = (0x96u32 - (bits >> 23)) & 31
+        let r = bits & (std.u32.MAX << shift)
+        let f = std.f32.from_bits(r)
+        if !neg && bits != r { return f + 1.0 } else { return f }
+    }
+    if a <= 0x7f800000 { x } else { std.f32.from_bits(bits | 0x400000) }
+}
+
+@inline
+pub fn isnan(x: f64) -> bool {
+    (std.f64.to_bits(x) & 0x7fffffffffffffff) > 0x7ff0000000000000
+}
+
+@inline
+pub fn finite(x: f64) -> bool {
+    (std.f64.to_bits(x) & 0x7fffffffffffffff) < 0x7ff0000000000000
+}
+
+@inline
+pub fn is_finite(x: f32) -> bool {
+    let d = x.to_f64()
+    !isnan(d) && finite(d)
+}
+
+fn cvtss2si(x: f32) -> i32 {
+    std.f32.round_ties_even(x).to_i32()
+}
+
+fn pow_sign(y: f32, ay: u32, x_sign: u32) -> Option<u32> {
+    if (ay & 0x7f800000) > 0x4b000000 {
+        return .Some(0)
+    }
+    let n = cvtss2si(y)
+    if n.to_f32() != y {
+        return .None
+    }
+    .Some(if (n & 1) != 0 { x_sign } else { 0 })
+}
+
+@overflow(wrap)
+pub fn powf(x: f32, y: f32) -> f32 {
+    let third: u64 = 0x3fd5555555555555
+    let ln2: u64 = 0x3fe62e42fefa39ef
+    let max_z: u64 = 0x40562e4300000000
+    let min_z: u64 = 0xc059d1da00000000
+    let ln2_64: u64 = 0x3f862e42fefa39ef
+    let sixth: u64 = 0x3fc5555555555555
+    let inv_ln2_64: u64 = 0x40571547652b82fe
+    let a0: u64 = 0x3f89999999bac6d4
+    let a1: u64 = 0x3f3c8034c85dfff0
+    let b0: u64 = 0x3fb55555555554e6
+    let b1: u64 = 0x3f62492307f1519f
+    let xb = std.f32.to_bits(x)
+    let yb = std.f32.to_bits(y)
+    let ax = xb & 0x7fffffff
+    let ay = yb & 0x7fffffff
+    let one: u32 = 0x3f800000
+    let inf: u32 = 0x7f800000
+    if ay >= inf {
+        if ay > inf {
+            if ax <= inf && xb == one && ay >= 0x7fc00000 {
+                return std.f32.from_bits(one)
+            }
+            assert false
+            return std.f32.NAN
+        }
+        if ax > inf {
+            assert false
+            return std.f32.NAN
+        }
+        if ax == one {
+            return std.f32.from_bits(one)
+        }
+        if (yb >> 31) != 0 {
+            if ax == 0 {
+                return std.f32.from_bits(inf)
+            }
+            return std.f32.from_bits(if ax < one { inf } else { 0u32 })
+        }
+        return std.f32.from_bits(if ax < one { 0u32 } else { inf })
+    }
+    if ay.to_i32() <= one.to_i32() {
+        if ay == 0 {
+            if ax > inf && ax < 0x7fc00000 {
+                assert false
+            }
+            return std.f32.from_bits(one)
+        }
+        if yb == one {
+            if ax > inf {
+                assert false
+            }
+            return x
+        }
+    }
+    if ax >= inf {
+        if ay == 0 {
+            return std.f32.from_bits(one)
+        }
+        if xb == inf {
+            return std.f32.from_bits(if yb.to_i32() < 0 { 0u32 } else { inf })
+        }
+        if xb == 0xff800000 {
+            let mag = if yb.to_i32() < 0 {
+                0u32
+            } else if yb.to_i32() > 0 {
+                inf
+            } else {
+                yb
+            }
+            let s = pow_sign(y, ay, 0x80000000) ?? 0u32
+            return std.f32.from_bits(s | mag)
+        }
+        assert false
+        return std.f32.NAN
+    }
+    let xd = x.to_f64()
+    let yd = y.to_f64()
+    let sign: u32 = 0
+    let near_one = false
+    if xb.to_i32() < 0x3f880000 {
+        if xb.to_i32() <= 0 {
+            if ax == 0 {
+                let mag: u32 = if yb.to_i32() < 0 {
+                    inf
+                } else if yb.to_i32() > 0 {
+                    0u32
+                } else {
+                    yb
+                }
+                let pole = yb.to_i32() < 0
+                let s = pow_sign(y, ay, xb & 0x80000000) ?? 0u32
+                if pole {
+                    assert false
+                }
+                return std.f32.from_bits(s | mag)
+            }
+            match pow_sign(y, ay, 0x80000000) {
+                .None => { assert false },
+                .Some(s) => { sign = s },
+            }
+        }
+        near_one = (std.f64.to_bits(xd - 1.0) & 0x7fffffffffffffff) < 0x3fb0000000000000
+    }
+    let l = if near_one {
+        let u = xd - 1.0
+        let s = u / (u + 2.0)
+        let su = s * u
+        let v = s + s
+        let v2 = v * v
+        let p0 = v2 * d64(a0) + d64(b0)
+        let p1 = v2 * d64(a1) + d64(b1)
+        let v3 = v * v2
+        let v7 = v2 * v2 * v3
+        u + ((v3 * p0 + v7 * p1) - su)
+    } else {
+        let bits = std.f64.to_bits(xd)
+        let mant = bits & 0x000fffffffffffff
+        let e = ((bits & 0x7ff0000000000000) >> 52).to_i64() - 0x3ff
+        let i = (mant >> 44) + ((mant >> 43) & 1)
+        let fi = std.f64.from_bits((i | 0x3fe00) << 44)
+        let mm = std.f64.from_bits(mant | 0x3fe0000000000000)
+        let r = (fi - mm) * d64(LOG_INV[i])
+        let poly = r * r * (d64(third) * r + 0.5) + r
+        (e.to_i32().to_f64() * d64(ln2) + d64(LOG[i])) - poly
+    }
+    let z = yd * l
+    if z > d64(max_z) {
+        assert false
+    }
+    if !(z > d64(min_z)) {
+        assert false
+    }
+    let n = std.f64.round_ties_even(z * d64(inv_ln2_64)).to_i32()
+    let rr = z - n.to_f64() * d64(ln2_64)
+    let q = rr * rr * (d64(sixth) * rr + 0.5) + rr
+    let t = d64(EXP2_64[(n & 0x3f).to_u64()])
+    let p = q * t + t
+    let bits = std.f64.to_bits(p) + (((n >> 6).to_i64().to_u64()) << 52)
+    std.f32.from_bits(std.f32.to_bits(std.f64.from_bits(bits).to_f32()) | sign)
+}
+
+pub fn fmod(x: f64, y: f64) -> f64 {
+    let abs_mask: u64 = 0x7fffffffffffffff
+    let exp_mask: u64 = 0x7ff0000000000000
+    let sign_mask: u64 = 0x8000000000000000
+    let xb = std.f64.to_bits(x)
+    let yb = std.f64.to_bits(y)
+    let ax = xb & abs_mask
+    let ay = yb & abs_mask
+    if ay > exp_mask { return y }
+    if ax > exp_mask { return x }
+    if ax == exp_mask { assert false; return std.f64.NAN }
+    if ay == 0 { assert false; return std.f64.NAN }
+    if ax == ay { return std.f64.from_bits(xb & sign_mask) }
+    let axd = std.f64.from_bits(ax)
+    let ayd = std.f64.from_bits(ay)
+    if !(axd > ayd) { return x }
+    let ex = ((xb & exp_mask) >> 52).to_i64()
+    let ey = ((yb & exp_mask) >> 52).to_i64()
+    if ex == 0 || ey == 0 || ex - ey >= 52 {
+        return x % y
+    }
+    let qd = (axd / ayd).to_i64().to_f64()
+    let eq = ((std.f64.to_bits(qd) & exp_mask) >> 52).to_i64() - 0x3ff
+    if eq + (ey - 0x3ff) >= 0x3ff {
+        return x % y
+    }
+    let p = qd * ayd
+    let hy = std.f64.from_bits(std.f64.to_bits(ayd) & 0xfffffffff8000000)
+    let hq = std.f64.from_bits(std.f64.to_bits(qd) & 0xfffffffff8000000)
+    let ly = ayd - hy
+    let lq = qd - hq
+    let e = lq * ly + (((hy * hq - p) + hy * lq) + hq * ly)
+    let t1 = axd - p
+    let r = (((axd - t1) - p) - e) + t1
+    if !(r >= 0.0) {
+        r = r + ayd
+    }
+    if x > 0.0 { r } else { std.f64.from_bits(std.f64.to_bits(r) | sign_mask) }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Rand {
+    pub state: u32 = 0,
+}
+
+pub fn Rand.new(seed: u32) -> Rand {
+    Rand { state: seed }
+}
+
+@overflow(wrap)
+pub fn Rand.next(mut r: Rand) -> u32 {
+    r.state = r.state * 0x343fd + 0x269ec3
+    (r.state >> 16) & 0x7fff
+}
+
+@overflow(wrap)
+pub fn Rand.range(mut r: Rand, lo: u32, hi: u32) -> u32 {
+    let rnd = r.next().to_u64()
+    let n = (hi - lo + 1u32).to_u64()
+    ((rnd * n) >> 15).to_u32() + lo
+}
+
+@overflow(wrap)
+pub fn next_random(mut seed: u32) -> u32 {
+    seed = seed * 214013u32 + 2531011u32
+    (seed >> 16) & 32767u32
+}
+
+@overflow(wrap)
+pub fn random_range(mut seed: u32, low: u32, high: u32) -> u32 {
+    let random = next_random(mut seed).to_u64()
+    let width = (high - low + 1u32).to_u64()
+    ((random * width) >> 15).to_u32() + low
+}
+
+@overflow(wrap)
+pub fn quicksort<T>(mut v: Vec<T>, cmp: |T, T| -> i32) {
+    if v.len() < 2 {
+        return
+    }
+    let stack: [(i64, i64); 64] = [(0i64, 0i64); 64]
+    let sp: u64 = 0
+    let lo: i64 = 0
+    let hi: i64 = v.len().to_i64() - 1
+    while true {
+        let size = hi - lo + 1
+        if size <= 8 {
+            let h = hi
+            while lo < h {
+                let max_i = lo
+                let p = lo + 1
+                while p <= h {
+                    if cmp(v[p.to_u64()], v[max_i.to_u64()]) > 0 {
+                        max_i = p
+                    }
+                    p = p + 1
+                }
+                v.swap(max_i.to_u64(), h.to_u64())
+                h = h - 1
+            }
+        } else {
+            let mid = lo + size / 2
+            if cmp(v[lo.to_u64()], v[mid.to_u64()]) > 0 {
+                v.swap(lo.to_u64(), mid.to_u64())
+            }
+            if cmp(v[lo.to_u64()], v[hi.to_u64()]) > 0 {
+                v.swap(lo.to_u64(), hi.to_u64())
+            }
+            if cmp(v[mid.to_u64()], v[hi.to_u64()]) > 0 {
+                v.swap(mid.to_u64(), hi.to_u64())
+            }
+            let loguy = lo
+            let higuy = hi
+            while true {
+                if mid > loguy {
+                    while true {
+                        loguy = loguy + 1
+                        if !(loguy < mid && cmp(v[loguy.to_u64()], v[mid.to_u64()]) <= 0) {
+                            break
+                        }
+                    }
+                }
+                if mid <= loguy {
+                    while true {
+                        loguy = loguy + 1
+                        if !(loguy <= hi && cmp(v[loguy.to_u64()], v[mid.to_u64()]) <= 0) {
+                            break
+                        }
+                    }
+                }
+                while true {
+                    higuy = higuy - 1
+                    if !(higuy > mid && cmp(v[higuy.to_u64()], v[mid.to_u64()]) > 0) {
+                        break
+                    }
+                }
+                if higuy < loguy {
+                    break
+                }
+                v.swap(loguy.to_u64(), higuy.to_u64())
+                if mid == higuy {
+                    mid = loguy
+                }
+            }
+            higuy = higuy + 1
+            if mid < higuy {
+                while true {
+                    higuy = higuy - 1
+                    if !(higuy > mid && cmp(v[higuy.to_u64()], v[mid.to_u64()]) == 0) {
+                        break
+                    }
+                }
+            }
+            if mid >= higuy {
+                while true {
+                    higuy = higuy - 1
+                    if !(higuy > lo && cmp(v[higuy.to_u64()], v[mid.to_u64()]) == 0) {
+                        break
+                    }
+                }
+            }
+            if higuy - lo >= hi - loguy {
+                if lo < higuy {
+                    stack[sp] = (lo, higuy)
+                    sp = sp + 1
+                }
+                if loguy < hi {
+                    lo = loguy
+                    continue
+                }
+            } else {
+                if loguy < hi {
+                    stack[sp] = (loguy, hi)
+                    sp = sp + 1
+                }
+                if lo < higuy {
+                    hi = higuy
+                    continue
+                }
+            }
+        }
+        if sp == 0 {
+            return
+        }
+        sp = sp - 1
+        lo = stack[sp].0
+        hi = stack[sp].1
+    }
+}

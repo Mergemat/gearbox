@@ -1,0 +1,190 @@
+namespace gbx.map
+
+const CLASS_ITEM: u32 = 0x03101000
+
+pub struct Item {
+    pub model: Option<str>,
+    pub collection: Option<str>,
+    pub author: Option<str>,
+    pub yaw_pitch_roll: [f32; 3],
+    pub block_coord: [u8; 3],
+    pub position: [f32; 3],
+    pub pivot: [f32; 3],
+    pub scale: f32,
+    pub flags: u16,
+    pub anim_phase: u8,
+    pub waypoint: Option<Waypoint>,
+    pub placed_on_item: Option<u64>,
+    pub snapped_on_block: Option<u64>,
+    pub snapped_on_item: Option<u64>,
+    pub snapped_on_group: Option<i32>,
+}
+
+fn check_index(value: i32, count: u64) -> Option<u64> fails { gbx.Error } {
+    if value < 0 {
+        return .None
+    }
+    let idx = value.to_u64()
+    if idx >= count {
+        fail gbx.err("item reference $idx outside $count entries")
+    }
+    .Some(idx)
+}
+
+fn read_indices(mut r: gbx.reader.Reader, count: u64) -> Vec<Option<u64>> fails { gbx.Error } {
+    let n = r.len()?
+    let out = Vec.with_capacity<Option<u64>>(n)
+    for _ in 0..n {
+        out.push(check_index(r.i32()?, count)?)
+    }
+    out
+}
+
+fn read_ints(mut r: gbx.reader.Reader) -> Vec<i32> fails { gbx.Error } {
+    let n = r.len()?
+    let out = Vec.with_capacity<i32>(n)
+    for _ in 0..n {
+        out.push(r.i32()?)
+    }
+    out
+}
+
+pub fn read_items(mut r: gbx.reader.Reader, block_count: u64) -> Vec<Item> fails { gbx.Error } {
+    let version = r.u32()?
+    if version > 8 {
+        fail gbx.err("items chunk version $version")
+    }
+    let e = r.encapsulated()?
+    if e.u32()? != 10 {
+        fail gbx.err("unexpected item list version")
+    }
+    let count = e.len()?
+    let items = Vec.with_capacity<Item>(count)
+    for _ in 0..count {
+        let cls = e.u32()?
+        if cls != CLASS_ITEM {
+            fail gbx.err("item class $cls")
+        }
+        items.push(anchored_object(mut e)?)
+    }
+    if version >= 1 && version != 5 && version < 8 {
+        let n = e.len()?
+        for _ in 0..n {
+            let parent = check_index(e.i32()?, items.len())?
+            let .Some(child) = check_index(e.i32()?, items.len())? else {
+                fail gbx.err("null placed item")
+            }
+            items[child].placed_on_item = parent
+        }
+    }
+    if version >= 5 {
+        let blocks = read_indices(mut e, block_count)?
+        let early_groups: Option<Vec<i32>> = if version < 7 {
+            .Some(read_ints(mut e)?)
+        } else {
+            .None
+        }
+        let parents: Option<Vec<Option<u64>>> = if version >= 6 {
+            .Some(read_indices(mut e, items.len())?)
+        } else {
+            .None
+        }
+        let groups = match move early_groups {
+            .Some(g) => g,
+            .None => read_ints(mut e)?,
+        }
+        if version != 6 {
+            let reserved = read_ints(mut e)?
+            for x in reserved {
+                if x != -1 {
+                    fail gbx.err("unsupported item snap metadata")
+                }
+            }
+        }
+        let snapped = read_indices(mut e, blocks.len())?
+        if snapped.len() != items.len() {
+            fail gbx.err("item snapping count differs from item count")
+        }
+        if groups.len() != blocks.len() {
+            fail gbx.err("item snap group count differs from block count")
+        }
+        if parents is .Some(p) {
+            if p.len() != blocks.len() {
+                fail gbx.err("item snap parent count differs from block count")
+            }
+        }
+        for i in 0..items.len() {
+            if snapped[i] is .Some(snap) {
+                items[i].snapped_on_block = blocks[snap]
+                if parents is .Some(p) {
+                    items[i].snapped_on_item = p[snap]
+                }
+                items[i].snapped_on_group = .Some(groups[snap])
+            }
+        }
+    }
+    if e.remaining() != 0 {
+        fail gbx.err("unread items data: ${e.remaining()} bytes")
+    }
+    items
+}
+
+fn anchored_object(mut r: gbx.reader.Reader) -> Item fails { gbx.Error } {
+    let item: Option<Item> = .None
+    r.chunks("CGameCtnAnchoredObject") { mut r, id, _ =>
+        if id != 0x03101002 {
+            return false
+        }
+        let version = r.u32()?
+        if version < 4 || version > 8 {
+            fail gbx.err("item version $version")
+        }
+        let ident = r.ident()?
+        let yaw_pitch_roll = r.vec3()?
+        let b0 = r.u8()?
+        let b1 = r.u8()?
+        let b2 = r.u8()?
+        let _ = r.id()?
+        let position = r.vec3()?
+        let wp_cls = r.u32()?
+        let waypoint: Option<Waypoint> = if wp_cls == std.u32.MAX {
+            .None
+        } else if wp_cls == CLASS_WAYPOINT {
+            .Some(waypoint_property(mut r)?)
+        } else {
+            fail gbx.err("item waypoint class $wp_cls")
+        }
+        let flags = r.u16()?
+        let pivot = if version >= 5 { r.vec3()? } else { [0.0f32, 0.0, 0.0] }
+        let scale = if version >= 6 { r.f32()? } else { 1.0 }
+        if version >= 7 && (flags & 4) != 0 {
+            let _ = r.pack_desc()?
+        }
+        if version >= 8 {
+            let _ = r.vec3()?
+            let _ = r.vec3()?
+        }
+        item = .Some(Item {
+            model: ident[0].clone(),
+            collection: ident[1].clone(),
+            author: ident[2].clone(),
+            yaw_pitch_roll,
+            block_coord: [b0, b1, b2],
+            position,
+            pivot,
+            scale,
+            flags,
+            anim_phase: 0,
+            waypoint,
+            placed_on_item: .None,
+            snapped_on_block: .None,
+            snapped_on_item: .None,
+            snapped_on_group: .None,
+        })
+        true
+    }?
+    match move item {
+        .Some(v) => v,
+        .None => fail gbx.err("item without chunk 0x03101002"),
+    }
+}

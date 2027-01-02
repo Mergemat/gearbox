@@ -1,0 +1,279 @@
+namespace engine.dyna
+
+const HANDLE_RECORD_BYTES: u32 = 12
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct BodyHandle {
+    pub raw: u32 = 0,
+}
+
+@inline
+pub fn BodyHandle.new(raw: u32) -> BodyHandle {
+    BodyHandle { raw }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ForceModels {
+    None,
+    Vehicle,
+}
+
+@inline
+pub fn ForceModels.default() -> ForceModels {
+    ForceModels.None
+}
+
+@derive(Eq, Show)
+pub struct Handles {
+    pub slots: Vec<u32> = [],
+    pub reverse: Vec<u32> = [],
+    pub next: Vec<u32> = [],
+    pub head: u32 = engine.dyna.constants.NULL_INDEX,
+    pub used: u32 = 0,
+}
+
+@inline
+pub fn Handles.default() -> Handles {
+    Handles {
+        slots: [],
+        reverse: [],
+        next: [],
+        head: engine.dyna.constants.NULL_INDEX,
+        used: 0,
+    }
+}
+
+@inline
+pub fn Handles.slot(handles: Handles, handle: BodyHandle) -> u32 {
+    assert handles.next[handle.raw.to_u64()] == engine.dyna.constants.ACTIVE_HANDLE
+    handles.slots[handle.raw.to_u64()]
+}
+
+pub fn Handles.free(mut handles: Handles, handle: BodyHandle) {
+    let h = handle.raw.to_u64()
+    let slot = handles.slots[h]
+    let last = handles.used - 1u32
+    if slot < last {
+        let moved = handles.reverse[last.to_u64()]
+        handles.slots[h] = last
+        handles.reverse[slot.to_u64()] = moved
+        handles.slots[moved.to_u64()] = slot
+        handles.reverse[last.to_u64()] = handle.raw
+    }
+    handles.next[h] = handles.head
+    handles.head = handle.raw
+    handles.used = handles.used - 1u32
+}
+
+pub fn Handles.take(mut handles: Handles) -> BodyHandle {
+    if handles.head == engine.dyna.constants.NULL_INDEX {
+        let old = handles.slots.len().to_u32()
+        let capacity = grow_capacity(old, old + 1u32, HANDLE_RECORD_BYTES)
+        let i = old
+        while i < capacity {
+            handles.slots.push(i)
+            handles.reverse.push(i)
+            handles.next.push(if i + 1u32 < capacity { i + 1u32 } else { engine.dyna.constants.NULL_INDEX })
+            i = i + 1u32
+        }
+        handles.head = old
+    }
+    let h = handles.head
+    handles.head = handles.next[h.to_u64()]
+    handles.next[h.to_u64()] = engine.dyna.constants.ACTIVE_HANDLE
+    handles.used = handles.used + 1u32
+    BodyHandle { raw: h }
+}
+
+@overflow(wrap)
+pub fn grow_capacity(current: u32, wanted: u32, element_size: u32) -> u32 {
+    let bytes = current * element_size
+    let step = if bytes < 0x1000001u32 {
+        if bytes > 0x400000u32 { current >> 2u32 } else { current >> 1u32 }
+    } else {
+        current >> 3u32
+    }
+    if (wanted - current).to_i32() <= step.to_i32() { current + step } else { wanted }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Body {
+    pub model: DynaModel = DYNA_MODEL_DEFAULT,
+    pub record: DynaBody = DYNA_BODY_DEFAULT,
+    pub flags: BodyOptions = BODY_OPTIONS_EMPTY,
+    pub item: Option<engine.ids.DynamicItemId> = Option<engine.ids.DynamicItemId>.None,
+    pub owner_item: Option<engine.ids.DynamicItemId> = Option<engine.ids.DynamicItemId>.None,
+    pub state: BodyState = BODY_STATE_DEFAULT,
+    pub inertia: BodyInertia = BODY_INERTIA_DEFAULT,
+    pub index: BodyIndex = BODY_INDEX_DEFAULT,
+    pub acc: ForceAcc = FORCE_ACC_DEFAULT,
+    pub forces: ForceModels = ForceModels.None,
+}
+
+@inline
+pub fn Body.default() -> Body {
+    Body {
+        model: DYNA_MODEL_DEFAULT,
+        record: DYNA_BODY_DEFAULT,
+        flags: BODY_OPTIONS_EMPTY,
+        item: .None,
+        owner_item: .None,
+        state: BODY_STATE_DEFAULT,
+        inertia: BODY_INERTIA_DEFAULT,
+        index: BODY_INDEX_DEFAULT,
+        acc: FORCE_ACC_DEFAULT,
+        forces: ForceModels.None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct BodyParams {
+    pub model: DynaModel = DYNA_MODEL_DEFAULT,
+    pub item: Option<engine.ids.DynamicItemId> = Option<engine.ids.DynamicItemId>.None,
+    pub owner_item: Option<engine.ids.DynamicItemId> = Option<engine.ids.DynamicItemId>.None,
+    pub has_pre_collision_callback: bool = false,
+    pub forces: ForceModels = ForceModels.None,
+    pub fixed: bool = false,
+    pub kinematic: bool = false,
+    pub special: bool = false,
+    pub parent: Option<BodyHandle> = Option<BodyHandle>.None,
+}
+
+@inline
+pub fn BodyParams.default() -> BodyParams {
+    BodyParams {
+        model: DYNA_MODEL_DEFAULT,
+        item: .None,
+        owner_item: .None,
+        has_pre_collision_callback: false,
+        forces: ForceModels.None,
+        fixed: false,
+        kinematic: false,
+        special: false,
+        parent: .None,
+    }
+}
+
+@inline
+pub fn DynaModel.is_externally_simulated(m: DynaModel) -> bool {
+    m.externally_simulated != 0u32
+}
+
+@inline
+pub fn DynaModel.center(m: DynaModel) -> engine.math.Vec3 {
+    engine.math.Vec3.new(m.center_x, m.center_y, m.center_z)
+}
+
+@inline
+pub fn DynaModel.inverse_inertia(m: DynaModel) -> engine.math.Vec3 {
+    let matrix = m.inverse_inertia_matrix
+    engine.math.Vec3.new(matrix.rows[0].x, matrix.rows[1].y, matrix.rows[2].z)
+}
+
+@inline
+pub fn BodyState.pose(s: BodyState) -> engine.math.Iso {
+    engine.math.Iso.new(s.rot, s.pos)
+}
+
+pub fn BodyState.set_pose(mut s: BodyState, pose: engine.math.Iso) {
+    s.quat = engine.math.Quat.from_mat3(pose.rot)
+    s.rot = pose.rot
+    s.pos = pose.pos
+}
+
+pub fn BodyState.kinematic(current: engine.math.Iso, past: engine.math.Iso, dt: f32) -> BodyState {
+    let a = engine.math.Quat.from_mat3(past.rot)
+    let b = engine.math.Quat.from_mat3(current.rot)
+    let s = BodyState {
+        rot: current.rot,
+        quat: b,
+        ang_vel: a.angular_velocity_to(b, dt),
+        ..BODY_STATE_DEFAULT
+    }
+    s.translated(current.pos, past.pos, dt)
+}
+
+@inline
+pub fn BodyState.translated(s: BodyState, current: engine.math.Vec3, past: engine.math.Vec3, dt: f32) -> BodyState {
+    let inv = 1.0 / dt
+    BodyState {
+        pos: current,
+        vel: engine.math.Vec3.new(
+            inv * (current.x - past.x),
+            inv * (current.y - past.y),
+            inv * (current.z - past.z),
+        ),
+        ..s
+    }
+}
+
+@inline
+pub fn BodyState.point_velocity(s: BodyState, p: engine.math.Vec3) -> engine.math.Vec3 {
+    let r = p.sub(s.pos)
+    let w = s.ang_vel
+    engine.math.Vec3.new(
+        (w.y * r.z - w.z * r.y) + s.vel.x,
+        (w.z * r.x - w.x * r.z) + s.vel.y,
+        (w.x * r.y - w.y * r.x) + s.vel.z,
+    )
+}
+
+pub fn BodyState.clamp_angular_velocity(mut s: BodyState, max: f32) {
+    if engine.dyna.constants.SOLVER_EPSILON < max {
+        let w = s.ang_vel
+        let len2 = w.x * w.x + w.y * w.y + w.z * w.z
+        if max * max < len2 {
+            let k = max / std.f32.sqrt(len2)
+            s.ang_vel = engine.math.Vec3.new(w.x * k, k * w.y, k * w.z)
+        }
+    }
+}
+
+@inline
+pub fn Body.center_of_mass(b: Body) -> engine.math.Vec3 {
+    b.state.pose().transform_y_first(b.model.center())
+}
+
+@inline
+pub fn Body.velocity_at(b: Body, point: engine.math.Vec3) -> engine.math.Vec3 {
+    let r = point.sub(b.center_of_mass())
+    let w = b.state.ang_vel
+    engine.math.Vec3.new(
+        (r.z * w.y - r.y * w.z) + b.state.vel.x,
+        (r.x * w.z - r.z * w.x) + b.state.vel.y,
+        (r.y * w.x - r.x * w.y) + b.state.vel.z,
+    )
+}
+
+pub fn Body.place_at_center(mut b: Body, negative: bool) {
+    let center = b.model.center()
+    if negative {
+        center = center.neg()
+    }
+    b.state.pos = b.state.pose().transform_y_first(center)
+}
+
+@inline
+pub fn Body.wake(b: Body) {
+    if b.index.index == std.u16.MAX && b.index.wake_disabled != 1u8 {
+        // todo!("waking a sleeping body")
+        assert false
+    }
+}
+
+@inline
+pub fn local(r: engine.math.Mat3, v: engine.math.Vec3) -> engine.math.Vec3 {
+    let a = r.rows[0]
+    let b = r.rows[1]
+    let c = r.rows[2]
+    engine.math.Vec3.new(
+        b.x * v.y + v.x * a.x + c.x * v.z,
+        a.y * v.x + b.y * v.y + c.y * v.z,
+        a.z * v.x + b.z * v.y + c.z * v.z,
+    )
+}
+
+@inline
+pub fn add_velocity(a: engine.math.Vec3, b: engine.math.Vec3) -> engine.math.Vec3 {
+    engine.math.Vec3.new(a.x + b.x, b.y + a.y, b.z + a.z)
+}

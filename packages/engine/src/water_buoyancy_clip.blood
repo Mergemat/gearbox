@@ -1,0 +1,145 @@
+namespace engine.water.buoyancy
+
+const NO_WATER: f32 = std.f32.MIN
+const TRIANGLE_LIMIT: u64 = 80
+
+@derive(Copy, Eq, Show)
+pub struct BoxFace {
+    pub vertices: [u64; 4],
+    pub normal: engine.math.Vec3,
+}
+
+pub const BOX_TOPOLOGY: [BoxFace; 6] = [
+    BoxFace { vertices: [0, 2, 3, 1], normal: engine.math.Vec3 { x: 0.0, y: 0.0, z: -1.0 } },
+    BoxFace { vertices: [0, 4, 6, 2], normal: engine.math.Vec3 { x: -1.0, y: 0.0, z: 0.0 } },
+    BoxFace { vertices: [0, 1, 5, 4], normal: engine.math.Vec3 { x: 0.0, y: -1.0, z: 0.0 } },
+    BoxFace { vertices: [1, 3, 7, 5], normal: engine.math.Vec3 { x: 1.0, y: 0.0, z: 0.0 } },
+    BoxFace { vertices: [2, 6, 7, 3], normal: engine.math.Vec3 { x: 0.0, y: 1.0, z: 0.0 } },
+    BoxFace { vertices: [4, 5, 7, 6], normal: engine.math.Vec3 { x: 0.0, y: 0.0, z: 1.0 } },
+]
+
+@derive(Copy)
+struct FaceClip {
+    count: u64,
+    start: u64,
+    first: engine.math.Vec3,
+    apex: engine.math.Vec3,
+    skip_first: bool,
+}
+
+fn clip_face<G: Geometry>(
+    vertices: [engine.math.Vec3; 4],
+    grid: engine.water.surface.SurfaceGrid,
+    mut geometry: G,
+) -> Option<FaceClip> {
+    let down: Option<u64> = .None
+    let up: Option<u64> = .None
+    let touches_missing = false
+    for edge in 0..4u64 {
+        let first = vertices[edge]
+        let second = vertices[(edge + 1) % 4]
+        let first_height = geometry.height(grid, first)
+        if first_height == NO_WATER {
+            touches_missing = true
+        }
+        let second_height = geometry.height(grid, second)
+        if (first.y > first_height) != (second.y > second_height) {
+            if first.y > first_height {
+                down = .Some(edge)
+            } else {
+                up = .Some((edge + 1) % 4)
+            }
+        }
+    }
+    let first_v = vertices[0]
+    let height = geometry.height(grid, first_v)
+    let has_crossings = down.is_some() && up.is_some()
+    if (!has_crossings && first_v.y >= height) || touches_missing {
+        return .None
+    }
+    if !has_crossings {
+        return .Some(FaceClip { count: 2, start: 1, first: vertices[1], apex: first_v, skip_first: false })
+    }
+    let d_idx = down ?? 0
+    let u_idx = up ?? 0
+    let down_from = vertices[d_idx]
+    let up_from = vertices[u_idx]
+    let down_to = vertices[(d_idx + 1) % 4]
+    let up_to = vertices[(3 + u_idx) % 4]
+    let down_depth = down_from.y - geometry.height(grid, down_from)
+    let up_depth = up_from.y - geometry.height(grid, up_from)
+    let down_end_depth = down_to.y - geometry.height(grid, down_to)
+    let down_ratio = down_depth / (down_depth - down_end_depth)
+    let up_end_depth = up_to.y - geometry.height(grid, up_to)
+    let up_ratio = up_depth / (up_depth - up_end_depth)
+    let first = down_from.add(down_to.sub(down_from).scale(down_ratio))
+    let apex = up_from.add(up_to.sub(up_from).scale(up_ratio))
+    if geometry.height(grid, apex) == NO_WATER {
+        return .None
+    }
+    let skip_first = geometry.height(grid, first) == NO_WATER
+    let count = if u_idx < d_idx {
+        u_idx + 3 - d_idx
+    } else if u_idx == d_idx {
+        3
+    } else {
+        u_idx - d_idx - 1
+    }
+    .Some(FaceClip { count, start: d_idx, first, apex, skip_first })
+}
+
+pub fn submerged_triangles<G: Geometry>(
+    bounds: engine.math.Aabb,
+    pose: engine.math.Iso,
+    grid: engine.water.surface.SurfaceGrid,
+    mut geometry: G,
+) -> Vec<Triangle> {
+    let corners = bounds.corners()
+    let rows = pose.rot.rows
+    let vertices: [engine.math.Vec3; 8] = [
+        engine.math.VEC3_ZERO, engine.math.VEC3_ZERO, engine.math.VEC3_ZERO, engine.math.VEC3_ZERO,
+        engine.math.VEC3_ZERO, engine.math.VEC3_ZERO, engine.math.VEC3_ZERO, engine.math.VEC3_ZERO,
+    ]
+    for i in 0..8u64 {
+        let p = corners[i]
+        vertices[i] = engine.math.Vec3.new(
+            p.y * rows[0].y + rows[0].x * p.x + p.z * rows[0].z,
+            p.y * rows[1].y + rows[1].x * p.x + p.z * rows[1].z,
+            p.y * rows[2].y + rows[2].x * p.x + p.z * rows[2].z,
+        ).add(pose.pos)
+    }
+    let triangles: Vec<Triangle> = []
+    for f_idx in 0..6u64 {
+        let face = BOX_TOPOLOGY[f_idx]
+        let fv: [engine.math.Vec3; 4] = [
+            vertices[face.vertices[0]],
+            vertices[face.vertices[1]],
+            vertices[face.vertices[2]],
+            vertices[face.vertices[3]],
+        ]
+        let .Some(clip) = clip_face(fv, grid, mut geometry) else {
+            continue
+        }
+        let normal = pose.rot.transform_y_first(face.normal)
+        let start_i: u64 = if clip.skip_first { 1 } else { 0 }
+        for index in start_i..clip.count {
+            if triangles.len() >= TRIANGLE_LIMIT {
+                break
+            }
+            let first = if index == 0 { clip.first } else { fv[(index + clip.start) % 4] }
+            let second = fv[(clip.start + 1 + index) % 4]
+            let tri = Triangle { vertices: [first, second, clip.apex], normal }
+            let (added, added_len) = geometry.split_horizontal(tri, TRIANGLE_LIMIT - triangles.len())
+            assert added_len <= TRIANGLE_LIMIT - triangles.len()
+            if added_len > 1 && geometry.height(grid, added[added_len - 1].vertices[0]) == NO_WATER {
+                continue
+            }
+            let ai: u64 = 0
+            while ai < added_len {
+                triangles.push(added[ai])
+                ai = ai + 1
+            }
+        }
+    }
+    triangles
+}

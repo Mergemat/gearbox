@@ -1,0 +1,787 @@
+namespace search.track
+
+pub const CLIMB_COST: f32 = 8.0
+const CLIMBABLE_NY: f32 = 0.33
+
+@derive(Copy, Eq, Hash, Show)
+pub struct CellKey {
+    pub x: i32 = 0,
+    pub y: i32 = 0,
+    pub z: i32 = 0,
+}
+
+@derive(Eq)
+pub struct Cells {
+    pub id: u64 = 0,
+    pub cell: f32 = 1.0,
+    pub lo: [i32; 3] = [0, 0, 0],
+    pub dims: [i32; 3] = [0, 0, 0],
+    pub grid: Vec<u32> = [],
+    pub keys: Vec<[i32; 3]> = [],
+    pub climb: Vec<bool> = [],
+}
+
+fn clamp_u64(x: u64, lo: u64, hi: u64) -> u64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+@inline
+fn key_of(p: [f32; 3], cell: f32) -> [i32; 3] {
+    [
+        std.f32.floor(p[0] / cell).to_i32(),
+        std.f32.floor(p[1] / cell).to_i32(),
+        std.f32.floor(p[2] / cell).to_i32(),
+    ]
+}
+
+fn vec3_len(e: [f32; 3]) -> f32 {
+    std.f32.sqrt(e[0] * e[0] + e[1] * e[1] + e[2] * e[2])
+}
+
+@overflow(wrap)
+pub fn Cells.build(tris: [[[f32; 3]; 3]], cell: f32, clearance: i32) -> Cells {
+    if tris.is_empty() {
+        return Cells { id: std.sync.next_unique_id(), cell, ..Cells {} }
+    }
+    // Pass 1: find conservative vertex cell-coordinate bounds (+-1 margin for float rounding)
+    let vlo0: i32 = std.i32.MAX
+    let vlo1: i32 = std.i32.MAX
+    let vlo2: i32 = std.i32.MAX
+    let vhi0: i32 = std.i32.MIN
+    let vhi1: i32 = std.i32.MIN
+    let vhi2: i32 = std.i32.MIN
+    for t in tris {
+        for vi in 0..3u64 {
+            let p = t[vi]
+            let kx = std.f32.floor(p[0] / cell).to_i32()
+            let ky = std.f32.floor(p[1] / cell).to_i32()
+            let kz = std.f32.floor(p[2] / cell).to_i32()
+            if kx < vlo0 { vlo0 = kx }
+            if ky < vlo1 { vlo1 = ky }
+            if kz < vlo2 { vlo2 = kz }
+            if kx > vhi0 { vhi0 = kx }
+            if ky > vhi1 { vhi1 = ky }
+            if kz > vhi2 { vhi2 = kz }
+        }
+    }
+    let wlo0 = vlo0 - 1
+    let wlo1 = vlo1 - 1
+    let wlo2 = vlo2 - 1
+    let wd0 = (vhi0 - vlo0 + 3).to_i64()
+    let wd1 = (vhi1 - vlo1 + 3).to_i64()
+    let wd2 = (vhi2 - vlo2 + 3).to_i64()
+    let wlen = (wd0 * wd1 * wd2).to_u64()
+    // 0 = empty, 1 = surface (not climbable), 2 = surface (climbable)
+    let surf = Vec.filled<u8>(wlen, 0u8)
+
+    let lo0: i32 = std.i32.MAX
+    let lo1: i32 = std.i32.MAX
+    let lo2: i32 = std.i32.MAX
+    let hi0: i32 = std.i32.MIN
+    let hi1: i32 = std.i32.MIN
+    let hi2: i32 = std.i32.MIN
+    let surf_count: u64 = 0
+
+    // Pass 2: rasterize triangles directly into flat byte grid (zero HashMap, zero quicksort)
+    let half_cell = cell * 0.5
+    for t in tris {
+        let t0x = t[0][0]
+        let t0y = t[0][1]
+        let t0z = t[0][2]
+        let e1x = t[1][0] - t0x
+        let e1y = t[1][1] - t0y
+        let e1z = t[1][2] - t0z
+        let e2x = t[2][0] - t0x
+        let e2y = t[2][1] - t0y
+        let e2z = t[2][2] - t0z
+        let nx = e1y * e2z - e1z * e2y
+        let ny = e1z * e2x - e1x * e2z
+        let nz = e1x * e2y - e1y * e2x
+        let nlen = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+        let flag: u8 = if nlen > 0.0 && std.f32.abs(ny / nlen) >= CLIMBABLE_NY { 2u8 } else { 1u8 }
+        let l1 = std.f32.sqrt(e1x * e1x + e1y * e1y + e1z * e1z)
+        let l2 = std.f32.sqrt(e2x * e2x + e2y * e2y + e2z * e2z)
+        let max_e = if l1 > l2 { l1 } else { l2 }
+        let steps_n = clamp_u64(std.f32.ceil(max_e / half_cell).to_u64(), 1, 400)
+        let nf = steps_n.to_f32()
+        let has_prev = false
+        let px: i32 = 0
+        let py: i32 = 0
+        let pz: i32 = 0
+        for i in 0..steps_n + 1 {
+            let a = i.to_f32() / nf
+            let bx = t0x + a * e1x
+            let by = t0y + a * e1y
+            let bz = t0z + a * e1z
+            let j_end = (steps_n - i) + 1
+            for j in 0..j_end {
+                let b = j.to_f32() / nf
+                let kx = std.f32.floor((bx + b * e2x) / cell).to_i32()
+                let ky = std.f32.floor((by + b * e2y) / cell).to_i32()
+                let kz = std.f32.floor((bz + b * e2z) / cell).to_i32()
+                if !has_prev || kx != px || ky != py || kz != pz {
+                    has_prev = true
+                    px = kx
+                    py = ky
+                    pz = kz
+                    let sidx = (((kx - wlo0).to_i64() * wd1 + (ky - wlo1).to_i64()) * wd2 + (kz - wlo2).to_i64()).to_u64()
+                    let cur = surf[sidx]
+                    if cur < flag {
+                        if cur == 0u8 {
+                            surf_count = surf_count + 1
+                            if kx < lo0 { lo0 = kx }
+                            if ky < lo1 { lo1 = ky }
+                            if kz < lo2 { lo2 = kz }
+                            if kx > hi0 { hi0 = kx }
+                            if ky + clearance > hi1 { hi1 = ky + clearance }
+                            if kz > hi2 { hi2 = kz }
+                        }
+                        surf[sidx] = flag
+                    }
+                }
+            }
+        }
+    }
+    if surf_count == 0 {
+        return Cells { id: std.sync.next_unique_id(), cell, ..Cells {} }
+    }
+    let lo: [i32; 3] = [lo0, lo1, lo2]
+    let d0 = hi0 - lo0 + 1
+    let d1 = hi1 - lo1 + 1
+    let d2 = hi2 - lo2 + 1
+    let dims: [i32; 3] = [d0, d1, d2]
+    let d1_64 = d1.to_i64()
+    let d2_64 = d2.to_i64()
+    let grid_len = (d0.to_i64() * d1_64 * d2_64).to_u64()
+    let grid = Vec.filled<u32>(grid_len, 0u32)
+    let cap_est = surf_count * (clearance.to_u64() + 1)
+    let cap = if cap_est < grid_len { cap_est } else { grid_len }
+    let keys = Vec.with_capacity<[i32; 3]>(cap)
+    let climb = Vec.with_capacity<bool>(cap)
+
+    // Pass 3: scan flat byte grid in exact lexicographic (x, y, z) order
+    let sx0 = lo0 - wlo0
+    let sx1 = hi0 - wlo0
+    let sy0 = lo1 - wlo1
+    let sy1 = (hi1 - clearance) - wlo1
+    let sz0 = lo2 - wlo2
+    let sz1 = hi2 - wlo2
+    let d2_u = d2_64.to_u64()
+    let clr = clearance
+    let rx = sx0
+    while rx <= sx1 {
+        let wx = wlo0 + rx
+        let gx_base = (wx - lo0).to_i64() * d1_64
+        let sx_base = rx.to_i64() * wd1
+        let ry = sy0
+        while ry <= sy1 {
+            let wy = wlo1 + ry
+            let gxy_base = (gx_base + (wy - lo1).to_i64()) * d2_64
+            let sxy_base = (sx_base + ry.to_i64()) * wd2
+            let rz = sz0
+            while rz <= sz1 {
+                let f = surf[(sxy_base + rz.to_i64()).to_u64()]
+                if f != 0u8 {
+                    let wz = wlo2 + rz
+                    let slot = (gxy_base + (wz - lo2).to_i64()).to_u64()
+                    let up: i32 = 0
+                    while up <= clr {
+                        let gval = grid[slot]
+                        if gval == 0u32 {
+                            keys.push([wx, wy + up, wz])
+                            climb.push(false)
+                            let new_id = keys.len().to_u32()
+                            grid[slot] = new_id
+                            if up == 0 {
+                                climb[(new_id - 1).to_u64()] = f == 2u8
+                            }
+                        } else if up == 0 {
+                            climb[(gval - 1).to_u64()] = f == 2u8
+                        }
+                        slot = slot + d2_u
+                        up = up + 1
+                    }
+                }
+                rz = rz + 1
+            }
+            ry = ry + 1
+        }
+        rx = rx + 1
+    }
+    Cells {
+        id: std.sync.next_unique_id(),
+        cell,
+        lo,
+        dims,
+        grid: move grid,
+        keys: move keys,
+        climb: move climb,
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn Cells.slot(c: Cells, k: [i32; 3]) -> Option<u64> {
+    let rx = k[0] - c.lo[0]
+    let ry = k[1] - c.lo[1]
+    let rz = k[2] - c.lo[2]
+    if rx.to_u32() < c.dims[0].to_u32() && ry.to_u32() < c.dims[1].to_u32() && rz.to_u32() < c.dims[2].to_u32() {
+        .Some(((rx.to_i64() * c.dims[1].to_i64() + ry.to_i64()) * c.dims[2].to_i64() + rz.to_i64()).to_u64())
+    } else {
+        .None
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn Cells.get(c: Cells, k: [i32; 3]) -> Option<u32> {
+    let .Some(s) = c.slot(k) else { return .None }
+    let v = c.grid[s]
+    if v > 0 { .Some(v - 1) } else { .None }
+}
+
+@inline
+pub fn Cells.len(c: Cells) -> u64 {
+    c.keys.len()
+}
+
+@inline
+pub fn Cells.center(c: Cells, k: [i32; 3]) -> [f32; 3] {
+    [
+        (k[0].to_f32() + 0.5) * c.cell,
+        (k[1].to_f32() + 0.5) * c.cell,
+        (k[2].to_f32() + 0.5) * c.cell,
+    ]
+}
+
+@inline
+pub fn Cells.key(c: Cells, p: [f32; 3]) -> [i32; 3] {
+    key_of(p, c.cell)
+}
+
+fn sat_sub_i32(a: i32, b: i32) -> i32 {
+    let r = a.to_i64() - b.to_i64()
+    if r < std.i32.MIN.to_i64() { std.i32.MIN } else { r.to_i32() }
+}
+
+fn sat_add_i32(a: i32, b: i32) -> i32 {
+    let r = a.to_i64() + b.to_i64()
+    if r > std.i32.MAX.to_i64() { std.i32.MAX } else { r.to_i32() }
+}
+
+fn Cells.seeds_in(c: Cells, center: [f32; 3], half: [f32; 3], inside: |[f32; 3]| -> bool) -> Vec<u32> {
+    let lo = c.key([center[0] - half[0], center[1] - half[1], center[2] - half[2]])
+    let hi = c.key([center[0] + half[0], center[1] + half[1], center[2] + half[2]])
+    let x0 = if sat_sub_i32(lo[0], 1) > c.lo[0] { sat_sub_i32(lo[0], 1) } else { c.lo[0] }
+    let x1 = if sat_add_i32(hi[0], 2) < c.lo[0] + c.dims[0] { sat_add_i32(hi[0], 2) } else { c.lo[0] + c.dims[0] }
+    let y0 = if sat_sub_i32(lo[1], 1) > c.lo[1] { sat_sub_i32(lo[1], 1) } else { c.lo[1] }
+    let y1 = if sat_add_i32(hi[1], 2) < c.lo[1] + c.dims[1] { sat_add_i32(hi[1], 2) } else { c.lo[1] + c.dims[1] }
+    let z0 = if sat_sub_i32(lo[2], 1) > c.lo[2] { sat_sub_i32(lo[2], 1) } else { c.lo[2] }
+    let z1 = if sat_add_i32(hi[2], 2) < c.lo[2] + c.dims[2] { sat_add_i32(hi[2], 2) } else { c.lo[2] + c.dims[2] }
+    let xl = if x1 > x0 { (x1.to_i64() - x0.to_i64()).to_u64() } else { 0u64 }
+    let yl = if y1 > y0 { (y1.to_i64() - y0.to_i64()).to_u64() } else { 0u64 }
+    let zl = if z1 > z0 { (z1.to_i64() - z0.to_i64()).to_u64() } else { 0u64 }
+    let seeds: Vec<u32> = []
+    let vol_overflow = xl > 0 && yl > 0 && zl > 0 && (xl > c.len() || xl * yl > c.len() || xl * yl * zl > c.len())
+    if vol_overflow {
+        for i in 0..c.keys.len() {
+            if inside(c.center(c.keys[i])) {
+                seeds.push(i.to_u32())
+            }
+        }
+    } else {
+        let i = x0
+        while i < x1 {
+            let j = y0
+            while j < y1 {
+                let k = z0
+                while k < z1 {
+                    let key: [i32; 3] = [i, j, k]
+                    if c.get(key) is .Some(id) {
+                        if inside(c.center(key)) {
+                            seeds.push(id)
+                        }
+                    }
+                    k = k + 1
+                }
+                j = j + 1
+            }
+            i = i + 1
+        }
+        engine.numeric.quicksort(mut seeds, |a: u32, b: u32| -> i32 {
+            if a < b { -1 } else if a > b { 1 } else { 0 }
+        })
+    }
+    seeds
+}
+
+@derive(Eq, Show)
+pub struct GoalField {
+    pub cells_id: u64 = 0,
+    pub dist: Vec<f32> = [],
+    pub seeds: Vec<u32> = [],
+}
+
+pub fn GoalField.build(cells: Cells, center: [f32; 3], inside: |[f32; 3]| -> bool) -> GoalField {
+    let seeds: Vec<u32> = []
+    for i in 0..cells.keys.len() {
+        if inside(cells.center(cells.keys[i])) {
+            seeds.push(i.to_u32())
+        }
+    }
+    GoalField.from_seeds(cells, center, move seeds)
+}
+
+pub fn GoalField.for_goal(cells: Cells, goal: search.goal.Goal, previous: Option<GoalField>) -> GoalField {
+    let center = goal.point()
+    let near = cells.cell * 0.5
+    let seeds: Vec<u32> = match goal {
+        .Point(_, radius) => {
+            let r = radius + near
+            cells.seeds_in(center, [r, r, r], |p: [f32; 3]| -> bool {
+                search.distance(p, center) <= r.to_f64()
+            })
+        },
+        .Pose(target) => {
+            let half: [f32; 3] = [
+                target.position_tolerance[0] + near,
+                target.position_tolerance[1] + near,
+                target.position_tolerance[2] + near,
+            ]
+            cells.seeds_in(center, half, |p: [f32; 3]| -> bool {
+                std.f32.abs(p[0] - center[0]) <= half[0]
+                    && std.f32.abs(p[1] - center[1]) <= half[1]
+                    && std.f32.abs(p[2] - center[2]) <= half[2]
+            })
+        },
+        .Box(trigger) => {
+            let radius = (trigger.half[0] + trigger.half[1] + trigger.half[2] + near) * 1.01
+            cells.seeds_in(center, [radius, radius, radius], |p: [f32; 3]| -> bool {
+                trigger.distance(p) <= near.to_f64()
+            })
+        },
+        .Gate(_, gate, _) => {
+            let half: [f32; 3] = [0.0, 0.0, 0.0]
+            for b in gate.boxes {
+                for a in 0..3u64 {
+                    half[a] = std.f32.max(half[a], std.f32.abs(b.min[a] - center[a]))
+                    half[a] = std.f32.max(half[a], std.f32.abs(b.max[a] - center[a]))
+                }
+            }
+            let h2: [f32; 3] = [half[0] + near, half[1] + near, half[2] + near]
+            cells.seeds_in(center, h2, |p: [f32; 3]| -> bool {
+                gate.distance(p) <= near.to_f64()
+            })
+        },
+    }
+    if previous is .Some(old) {
+        if old.cells_id == cells.id && !seeds.is_empty() && old.seeds == seeds {
+            return old.clone()
+        }
+    }
+    GoalField.from_seeds(cells, center, move seeds)
+}
+
+fn GoalField.from_seeds(cells: Cells, center: [f32; 3], move seeds: Vec<u32>) -> GoalField {
+    let dist = Vec.filled<f32>(cells.len(), std.f32.INFINITY)
+    let bands: Vec<Vec<(f32, u32)>> = [[]]
+    for s in seeds {
+        dist[s.to_u64()] = 0.0
+        bands[0].push((0.0, s))
+    }
+    if bands[0].is_empty() && !cells.keys.is_empty() {
+        let best_i: u64 = 0
+        let best_d = std.f32.INFINITY
+        for i in 0..cells.keys.len() {
+            let c = cells.center(cells.keys[i])
+            let d0 = c[0] - center[0]
+            let d1 = c[1] - center[1]
+            let d2 = c[2] - center[2]
+            let sq = d0 * d0 + d1 * d1 + d2 * d2
+            if sq < best_d {
+                best_d = sq
+                best_i = i
+            }
+        }
+        let d_root = std.f32.sqrt(best_d)
+        dist[best_i] = d_root
+        bands[0].push((d_root, best_i.to_u32()))
+    }
+    let base: f32 = if !bands[0].is_empty() { bands[0][0].0 } else { 0.0 }
+    let lengths: [f32; 4] = [0.0, cells.cell, cells.cell * std.f32.sqrt(2.0), cells.cell * std.f32.sqrt(3.0)]
+    let lo0 = cells.lo[0]
+    let lo1 = cells.lo[1]
+    let lo2 = cells.lo[2]
+    let d0 = cells.dims[0]
+    let d1 = cells.dims[1]
+    let d2 = cells.dims[2]
+    let d1_64 = d1.to_i64()
+    let d2_64 = d2.to_i64()
+    let cell_sz = cells.cell
+    let band: u64 = 0
+    while band < bands.len() {
+        while !bands[band].is_empty() {
+            let item = match try bands[band].pop() {
+                .Ok(p) => p,
+                .Err(_) => break,
+            }
+            let d = item.0
+            let idx = item.1.to_u64()
+            if d > dist[idx] {
+                continue
+            }
+            let k = cells.keys[idx]
+            let rx = k[0] - lo0
+            let ry = k[1] - lo1
+            let rz = k[2] - lo2
+            let climb: f32 = if cells.climb[idx] { 1.0 } else { CLIMB_COST }
+            let dx: i32 = -1
+            while dx <= 1 {
+                let nx = rx + dx
+                if nx >= 0 && nx < d0 {
+                    let x_base = nx.to_i64() * d1_64
+                    let dx2 = dx * dx
+                    let dy: i32 = -1
+                    while dy <= 1 {
+                        let ny = ry + dy
+                        if ny >= 0 && ny < d1 {
+                            let xy_base = (x_base + ny.to_i64()) * d2_64
+                            let cost: f32 = if dy < 0 { climb } else { 1.0 }
+                            let dxy2 = dx2 + dy * dy
+                            let dz: i32 = -1
+                            while dz <= 1 {
+                                let steps = dxy2 + dz * dz
+                                if steps != 0 {
+                                    let nz = rz + dz
+                                    if nz >= 0 && nz < d2 {
+                                        let gval = cells.grid[(xy_base + nz.to_i64()).to_u64()]
+                                        if gval > 0u32 {
+                                            let j = (gval - 1u32).to_u64()
+                                            let nd = d + lengths[steps.to_u64()] * cost
+                                            if nd < dist[j] {
+                                                dist[j] = nd
+                                                let slot = ((nd - base) / cell_sz).to_u64()
+                                                while slot >= bands.len() {
+                                                    bands.push([])
+                                                }
+                                                bands[slot].push((nd, gval - 1u32))
+                                            }
+                                        }
+                                    }
+                                }
+                                dz = dz + 1
+                            }
+                        }
+                        dy = dy + 1
+                    }
+                }
+                dx = dx + 1
+            }
+        }
+        bands[band] = []
+        band = band + 1
+    }
+    GoalField { cells_id: cells.id, dist: move dist, seeds: move seeds }
+}
+
+pub fn GoalField.distance(f: GoalField, cells: Cells, p: [f32; 3]) -> Option<f64> {
+    f.distance_within(cells, p, 1)
+}
+
+pub fn GoalField.distance_within(f: GoalField, cells: Cells, p: [f32; 3], reach: i32) -> Option<f64> {
+    match f.nearest(cells, p, reach) {
+        .Some(pair) => .Some(pair.1),
+        .None => .None,
+    }
+}
+
+@inline
+@overflow(wrap)
+fn abs_i32(x: i32) -> i32 {
+    if x < 0 { -x } else { x }
+}
+
+@inline
+fn max3_i32(a: i32, b: i32, c: i32) -> i32 {
+    let ab = if a > b { a } else { b }
+    if ab > c { ab } else { c }
+}
+
+@overflow(wrap)
+fn GoalField.nearest(f: GoalField, cells: Cells, p: [f32; 3], reach: i32) -> Option<(u64, f64)> {
+    let k = cells.key(p)
+    let lo0 = cells.lo[0]
+    let lo1 = cells.lo[1]
+    let lo2 = cells.lo[2]
+    let d0 = cells.dims[0]
+    let d1 = cells.dims[1]
+    let d2 = cells.dims[2]
+    let d1_64 = d1.to_i64()
+    let d2_64 = d2.to_i64()
+    let cell_sz = cells.cell
+    let rx0 = k[0] - lo0
+    let ry0 = k[1] - lo1
+    let rz0 = k[2] - lo2
+
+    // Fast path for r = 0
+    if rx0.to_u32() < d0.to_u32() && ry0.to_u32() < d1.to_u32() && rz0.to_u32() < d2.to_u32() {
+        let gval = cells.grid[((rx0.to_i64() * d1_64 + ry0.to_i64()) * d2_64 + rz0.to_i64()).to_u64()]
+        if gval > 0u32 {
+            let id = (gval - 1u32).to_u64()
+            let d = f.dist[id]
+            if std.f32.is_finite(d) {
+                let o0 = (p[0] - (k[0].to_f32() + 0.5) * cell_sz).to_f64()
+                let o1 = (p[1] - (k[1].to_f32() + 0.5) * cell_sz).to_f64()
+                let o2 = (p[2] - (k[2].to_f32() + 0.5) * cell_sz).to_f64()
+                return .Some((id, d.to_f64() + std.f64.sqrt(o0 * o0 + o1 * o1 + o2 * o2)))
+            }
+        }
+    }
+
+    let has_best = false
+    let best_id: u64 = 0
+    let best_v: f64 = std.f64.INFINITY
+    let r: i32 = 1
+    while r <= reach {
+        let dx_lo = if -r > -rx0 { -r } else { -rx0 }
+        let dx_hi = if r < d0 - 1 - rx0 { r } else { d0 - 1 - rx0 }
+        let dy_lo = if -r > -ry0 { -r } else { -ry0 }
+        let dy_hi = if r < d1 - 1 - ry0 { r } else { d1 - 1 - ry0 }
+        let dz_lo = if -r > -rz0 { -r } else { -rz0 }
+        let dz_hi = if r < d2 - 1 - rz0 { r } else { d2 - 1 - rz0 }
+        let dx = dx_lo
+        while dx <= dx_hi {
+            let nx = rx0 + dx
+            let x_base = nx.to_i64() * d1_64
+            let cx = ((k[0] + dx).to_f32() + 0.5) * cell_sz
+            let o0 = (p[0] - cx).to_f64()
+            let o0_sq = o0 * o0
+            let on_x = dx == -r || dx == r
+            let dy = dy_lo
+            while dy <= dy_hi {
+                let ny = ry0 + dy
+                let xy_base = (x_base + ny.to_i64()) * d2_64
+                let cy = ((k[1] + dy).to_f32() + 0.5) * cell_sz
+                let o1 = (p[1] - cy).to_f64()
+                let o01_sq = o0_sq + o1 * o1
+                let on_xy = on_x || dy == -r || dy == r
+                if on_xy {
+                    let dz = dz_lo
+                    while dz <= dz_hi {
+                        let gval = cells.grid[(xy_base + (rz0 + dz).to_i64()).to_u64()]
+                        if gval > 0u32 {
+                            let id = (gval - 1u32).to_u64()
+                            let d = f.dist[id]
+                            if std.f32.is_finite(d) && (!has_best || d.to_f64() < best_v) {
+                                let cz = ((k[2] + dz).to_f32() + 0.5) * cell_sz
+                                let o2 = (p[2] - cz).to_f64()
+                                let v = d.to_f64() + std.f64.sqrt(o01_sq + o2 * o2)
+                                if !has_best || v < best_v {
+                                    has_best = true
+                                    best_id = id
+                                    best_v = v
+                                }
+                            }
+                        }
+                        dz = dz + 1
+                    }
+                } else {
+                    // Only dz == -r and dz == r are on the shell
+                    for side in 0..2u64 {
+                        let dz = if side == 0 { -r } else { r }
+                        if dz >= dz_lo && dz <= dz_hi {
+                            let gval = cells.grid[(xy_base + (rz0 + dz).to_i64()).to_u64()]
+                            if gval > 0u32 {
+                                let id = (gval - 1u32).to_u64()
+                                let d = f.dist[id]
+                                if std.f32.is_finite(d) && (!has_best || d.to_f64() < best_v) {
+                                    let cz = ((k[2] + dz).to_f32() + 0.5) * cell_sz
+                                    let o2 = (p[2] - cz).to_f64()
+                                    let v = d.to_f64() + std.f64.sqrt(o01_sq + o2 * o2)
+                                    if !has_best || v < best_v {
+                                        has_best = true
+                                        best_id = id
+                                        best_v = v
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                dy = dy + 1
+            }
+            dx = dx + 1
+        }
+        if has_best {
+            return .Some((best_id, best_v))
+        }
+        r = r + 1
+    }
+    .None
+}
+
+@overflow(wrap)
+pub fn GoalField.ahead(f: GoalField, cells: Cells, p: [f32; 3], meters: f32, reach: i32) -> Option<[f32; 3]> {
+    let .Some(start) = f.nearest(cells, p, reach) else { return .None }
+    let i = start.0
+    let run: f32 = 0.0
+    let lo0 = cells.lo[0]
+    let lo1 = cells.lo[1]
+    let lo2 = cells.lo[2]
+    let d0 = cells.dims[0]
+    let d1 = cells.dims[1]
+    let d2 = cells.dims[2]
+    let d1_64 = d1.to_i64()
+    let d2_64 = d2.to_i64()
+    let step_lens: [f32; 4] = [0.0, cells.cell, cells.cell * std.f32.sqrt(2.0), cells.cell * std.f32.sqrt(3.0)]
+    while run < meters && f.dist[i] > 0.0 {
+        let k = cells.keys[i]
+        let rx = k[0] - lo0
+        let ry = k[1] - lo1
+        let rz = k[2] - lo2
+        let cur_d = f.dist[i]
+        let has_next = false
+        let best_j: u64 = 0
+        let best_d: f32 = cur_d
+        let best_steps: u64 = 0
+        let dx: i32 = -1
+        while dx <= 1 {
+            let nx = rx + dx
+            if nx >= 0 && nx < d0 {
+                let x_base = nx.to_i64() * d1_64
+                let dx2 = dx * dx
+                let dy: i32 = -1
+                while dy <= 1 {
+                    let ny = ry + dy
+                    if ny >= 0 && ny < d1 {
+                        let xy_base = (x_base + ny.to_i64()) * d2_64
+                        let dxy2 = dx2 + dy * dy
+                        let dz: i32 = -1
+                        while dz <= 1 {
+                            let steps = dxy2 + dz * dz
+                            if steps != 0 {
+                                let nz = rz + dz
+                                if nz >= 0 && nz < d2 {
+                                    let gval = cells.grid[(xy_base + nz.to_i64()).to_u64()]
+                                    if gval > 0u32 {
+                                        let j = (gval - 1u32).to_u64()
+                                        let d = f.dist[j]
+                                        if d < best_d {
+                                            has_next = true
+                                            best_j = j
+                                            best_d = d
+                                            best_steps = steps.to_u64()
+                                        }
+                                    }
+                                }
+                            }
+                            dz = dz + 1
+                        }
+                    }
+                    dy = dy + 1
+                }
+            }
+            dx = dx + 1
+        }
+        if !has_next {
+            break
+        }
+        run = run + step_lens[best_steps]
+        i = best_j
+    }
+    .Some(cells.center(cells.keys[i]))
+}
+
+pub fn GoalField.closing(f: GoalField, cells: Cells, p: [f32; 3], velocity: [f32; 3], reach: i32) -> Option<f64> {
+    let h = cells.cell
+    let grad: [f64; 3] = [0.0, 0.0, 0.0]
+    for a in 0..3u64 {
+        let lo = p
+        let hi = p
+        lo[a] = lo[a] - h
+        hi[a] = hi[a] + h
+        let .Some(d_hi) = f.distance_within(cells, hi, reach) else { return .None }
+        let .Some(d_lo) = f.distance_within(cells, lo, reach) else { return .None }
+        grad[a] = (d_hi - d_lo) / (2.0 * h).to_f64()
+    }
+    let norm = std.f64.sqrt(grad[0] * grad[0] + grad[1] * grad[1] + grad[2] * grad[2])
+    if norm > 1.0e-6 {
+        let dot = velocity[0].to_f64() * grad[0] + velocity[1].to_f64() * grad[1] + velocity[2].to_f64() * grad[2]
+        .Some(-dot / norm)
+    } else {
+        .None
+    }
+}
+
+@derive(Eq)
+pub struct TrackFields {
+    pub cells: Cells = Cells {},
+    pub goals: Vec<Option<GoalField>> = [],
+    pub reach: i32 = 1,
+}
+
+fn push_quad(mut out: Vec<[[f32; 3]; 3]>, a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3]) {
+    out.push([a, b, c])
+    out.push([a, c, d])
+}
+
+fn test_u_track() -> Vec<[[f32; 3]; 3]> {
+    let t: Vec<[[f32; 3]; 3]> = []
+    push_quad(mut t, [0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 0.0, 100.0], [0.0, 0.0, 100.0])
+    push_quad(mut t, [40.0, 0.0, 0.0], [50.0, 0.0, 0.0], [50.0, 0.0, 100.0], [40.0, 0.0, 100.0])
+    push_quad(mut t, [0.0, 0.0, 90.0], [50.0, 0.0, 90.0], [50.0, 0.0, 100.0], [0.0, 0.0, 100.0])
+    t
+}
+
+fn test_platform(ramp: bool) -> Vec<[[f32; 3]; 3]> {
+    let t: Vec<[[f32; 3]; 3]> = []
+    push_quad(mut t, [-20.0, 0.0, 0.0], [40.0, 0.0, 0.0], [40.0, 0.0, 20.0], [-20.0, 0.0, 20.0])
+    push_quad(mut t, [40.0, 10.0, 0.0], [60.0, 10.0, 0.0], [60.0, 10.0, 20.0], [40.0, 10.0, 20.0])
+    push_quad(mut t, [40.0, 0.0, 0.0], [40.0, 10.0, 0.0], [40.0, 10.0, 20.0], [40.0, 0.0, 20.0])
+    if ramp {
+        push_quad(mut t, [10.0, 0.0, 0.0], [40.0, 10.0, 0.0], [40.0, 10.0, 20.0], [10.0, 0.0, 20.0])
+    }
+    t
+}
+
+test "a_sheer_wall_cannot_be_climbed_but_a_ramp_can" {
+    let before: [f32; 3] = [5.0, 1.0, 10.0]
+    let t_walled = test_platform(false)
+    let c_walled = Cells.build(t_walled.view_of(), 2.0, 6)
+    let walled = GoalField.build(c_walled, [55.0, 11.0, 10.0], |p: [f32; 3]| -> bool { p[0] > 50.0 && p[1] > 9.0 })
+    let t_ramped = test_platform(true)
+    let c_ramped = Cells.build(t_ramped.view_of(), 2.0, 6)
+    let ramped = GoalField.build(c_ramped, [55.0, 11.0, 10.0], |p: [f32; 3]| -> bool { p[0] > 50.0 && p[1] > 9.0 })
+    let w = walled.distance(c_walled, before) ?? 0.0
+    let r = ramped.distance(c_ramped, before) ?? 0.0
+    assert r < 70.0
+    assert w > r + 40.0
+    assert (walled.distance(c_walled, [45.0, 11.0, 10.0]) ?? 999.0) < 10.0
+}
+
+test "the_driver_is_led_around_the_bend_not_across_the_gap" {
+    let tris = test_u_track()
+    let cells = Cells.build(tris.view_of(), 2.0, 2)
+    let f = GoalField.build(cells, [45.0, 0.5, 5.0], |p: [f32; 3]| -> bool {
+        p[0] >= 40.0 && p[0] <= 50.0 && p[2] < 10.0
+    })
+    let ahead = f.ahead(cells, [5.0, 0.5, 5.0], 20.0, 2) ?? [0.0, 0.0, 0.0]
+    assert ahead[0] < 12.0 && ahead[2] > 20.0
+    let corner = f.ahead(cells, [5.0, 0.5, 95.0], 30.0, 2) ?? [0.0, 0.0, 0.0]
+    assert corner[0] > 25.0
+    let v = f.closing(cells, [5.0, 0.5, 50.0], [0.0, 0.0, 30.0], 2) ?? 0.0
+    assert v > 25.0
+}
+
+test "misses_are_measured_around_the_gap_not_across_it" {
+    let tris = test_u_track()
+    let cells = Cells.build(tris.view_of(), 2.0, 2)
+    let f = GoalField.build(cells, [45.0, 0.5, 5.0], |p: [f32; 3]| -> bool {
+        p[0] >= 40.0 && p[0] <= 50.0 && p[2] < 10.0
+    })
+    let left = f.distance(cells, [5.0, 0.5, 5.0]) ?? 0.0
+    assert left > 150.0
+    assert (f.distance(cells, [25.0, 0.5, 95.0]) ?? 999.0) < left
+    assert f.distance(cells, [25.0, 0.5, 5.0]) is .None
+    assert (f.distance_within(cells, [25.0, 0.5, 5.0], 8) ?? 0.0) > 15.0
+}

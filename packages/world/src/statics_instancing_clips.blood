@@ -1,0 +1,231 @@
+namespace world.statics.instancing
+
+const CLIP_IDENTITY: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+
+pub fn clip_contact(location: ([f32; 9], [f32; 3]), clip_type: u32, cell: [f32; 3]) -> ([f32; 9], [f32; 3]) {
+    let s = cell[0]
+    let h = cell[1]
+    let p: [f32; 3] = if clip_type == 0 || clip_type == 1 {
+        [s * 0.5, h * 0.5, s]
+    } else if clip_type == 2 {
+        [s * 0.5, 0.0, s * 0.5]
+    } else if clip_type == 3 {
+        [s * 0.5, h, s * 0.5]
+    } else {
+        [0.0, 0.0, 0.0]
+    }
+    packs.placement.compose_iso((CLIP_IDENTITY, p), location)
+}
+
+pub fn clip_unit_location(
+    unit: [i32; 3],
+    clips: packs.blockinfo.UnitClips,
+    face: u64,
+    index: u64,
+    cell: [f32; 3],
+) -> ([f32; 9], [f32; 3]) {
+    let dir: u32 = if face < 4 {
+        (face.to_u32() + 2) & 3
+    } else if index < 5 {
+        (clips.directions[face - 4].to_u32() >> (index.to_u32() * 2)) & 3
+    } else {
+        0
+    }
+    let c = neighbour(unit, face.to_u32())
+    packs.placement.grid_location_cell([cell[0], cell[1], 0.0], c, dir, [1, 1, 1])
+}
+
+fn sq_dist3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let d0 = b[0] - a[0]
+    let d1 = b[1] - a[1]
+    let d2 = b[2] - a[2]
+    (d1 * d1 + d0 * d0) + d2 * d2
+}
+
+fn same_rotation(a: [f32; 9], b: [f32; 9]) -> bool {
+    for row in 0..3u64 {
+        let ra: [f32; 3] = [a[3 * row], a[3 * row + 1], a[3 * row + 2]]
+        let rb: [f32; 3] = [b[3 * row], b[3 * row + 1], b[3 * row + 2]]
+        if !(sq_dist3(ra, rb) < 1.0e-10) {
+            return false
+        }
+    }
+    true
+}
+
+struct ClipEntry {
+    baked_index: u64,
+    contact: ([f32; 9], [f32; 3]),
+    parent: Option<(u64, u64)>,
+}
+
+struct ClipBucket {
+    point: [f32; 3] = [0.0, 0.0, 0.0],
+    entries: Vec<u64> = [],
+}
+
+fn clip_cells(point: [f32; 3], width: f32) -> [[i32; 3]; 8] {
+    let inv = 1.0 / width
+    let lo: [i32; 3] = [
+        engine.math.cvtt(engine.numeric.floorf(point[0] * inv)),
+        engine.math.cvtt(engine.numeric.floorf(point[1] * inv)),
+        engine.math.cvtt(engine.numeric.floorf(point[2] * inv)),
+    ]
+    let hi: [i32; 3] = [
+        engine.math.cvtt(engine.numeric.ceilf(point[0] * inv)),
+        engine.math.cvtt(engine.numeric.ceilf(point[1] * inv)),
+        engine.math.cvtt(engine.numeric.ceilf(point[2] * inv)),
+    ]
+    let out: [[i32; 3]; 8] = [[0, 0, 0]; 8]
+    for i in 0..8u64 {
+        out[i] = [
+            if (i & 4) == 0 { lo[0] } else { hi[0] },
+            if (i & 2) == 0 { lo[1] } else { hi[1] },
+            if (i & 1) == 0 { lo[2] } else { hi[2] },
+        ]
+    }
+    out
+}
+
+fn bucket_at(
+    buckets: [ClipBucket],
+    bins: Map<Coord3, Vec<u64>>,
+    point: [f32; 3],
+    width: f32,
+    tolerance: f32,
+) -> Option<u64> {
+    let cs = clip_cells(point, width)
+    for ci in 0..8u64 {
+        if bins.get_view(c3(cs[ci])) is .Some(list) {
+            for li in 0..list.len() {
+                let idx = list[li]
+                if sq_dist3(buckets[idx].point, point) < tolerance {
+                    return .Some(idx)
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn free_parents(
+    map: gbx.map.Map,
+    src: world.statics.model.Catalog,
+) -> Map<u64, (u64, u64)> fails { world.Error } {
+    let entries: Vec<ClipEntry> = []
+    let buckets: Vec<ClipBucket> = []
+    let tolerance: f32 = 0.0
+    let width: f32 = 0.0
+    let bins: Map<Coord3, Vec<u64>> = Map.new()
+
+    for index in 0..map.baked_blocks.len() {
+        let block = map.baked_blocks[index]
+        let .Some(ft) = block.free else { continue }
+        let .Some(geometry) = src.geometry(world.statics.model.BlockKey.of(block)) else { continue }
+        if geometry.kind != world.statics.model.GeometrySource.Clip {
+            continue
+        }
+        let t = geometry.cell[0] * 0.001
+        tolerance = t * t
+        width = geometry.cell[0] * 0.5
+        let location = packs.placement.free_location_variant(ft.position, ft.rotation, packs.placement.VariantOffset {})
+        let contact = clip_contact(location, geometry.clip_type, geometry.cell)
+        let bucket = match bucket_at(buckets.view_of(), bins, contact.1, width, tolerance) {
+            .Some(i) => i,
+            .None => {
+                let i = buckets.len()
+                buckets.push(ClipBucket { point: contact.1, entries: [] })
+                let cs = clip_cells(contact.1, width)
+                for ci in 0..8u64 {
+                    let c = c3(cs[ci])
+                    if !bins.modify(c, |mut list| {
+                        if list.is_empty() || list[list.len() - 1] != i {
+                            list.push(i)
+                        }
+                    }) {
+                        bins.insert(c, [i])
+                    }
+                }
+                i
+            },
+        }
+        buckets[bucket].entries.push(entries.len())
+        entries.push(ClipEntry { baked_index: index, contact, parent: .None })
+    }
+    if entries.is_empty() {
+        return Map.new()
+    }
+    for i in 0..map.blocks.len() {
+        let block = map.blocks[i]
+        let .Some(ft) = block.free else { continue }
+        let .Some(geometry) = src.geometry(world.statics.model.BlockKey.of(block)) else { continue }
+        let parent_location = packs.placement.free_location_variant(ft.position, ft.rotation, packs.placement.VariantOffset {})
+        let count = if geometry.units.len() < geometry.clip_faces.len() {
+            geometry.units.len()
+        } else {
+            geometry.clip_faces.len()
+        }
+        for ui in 0..count {
+            let unit = geometry.units[ui]
+            let clips = geometry.clip_faces[ui]
+            for face in 0..6u64 {
+                let names = clips.faces[face]
+                if names.is_empty() {
+                    continue
+                }
+                for j in 0..names.len() {
+                    let .Some(name) = names[j] else { continue }
+                    let local = clip_unit_location(unit, clips, face, j, geometry.cell)
+                    let placed = packs.placement.compose_iso(local, parent_location)
+                    let bname = packs.assets.block_name(name)
+                    let key = world.statics.model.BlockKey {
+                        name: bname.clone(),
+                        variant: 0,
+                        sub_variant: 0,
+                        flags: 0,
+                        has_waypoint: false,
+                    }
+                    let .Some(clip_geometry) = src.geometry(key) else { continue }
+                    let expected = clip_contact(placed, clip_geometry.clip_type, geometry.cell)
+                    let .Some(bucket) = bucket_at(buckets.view_of(), bins, expected.1, width, tolerance) else {
+                        continue
+                    }
+                    let blist = buckets[bucket].entries
+                    let bi = blist.len()
+                    while bi > 0 {
+                        bi = bi - 1
+                        let k = blist[bi]
+                        let entry = entries[k]
+                        let cand = map.baked_blocks[entry.baked_index]
+                        if entry.parent.is_none()
+                            && std.text.eq_ignore_ascii_case(cand.name, bname)
+                            && same_rotation(expected.0, entry.contact.0)
+                        {
+                            let is_g = false
+                            for (cell_xy, gr) in geometry.ground {
+                                if cell_xy == [unit[0], unit[2]] {
+                                    is_g = match try gr.contains(unit[1], face) {
+                                        .Ok(v) => v,
+                                        .Err(e) => fail world.Error.new("free clip ground on ${block.name}: ${e.msg}"),
+                                    }
+                                    break
+                                }
+                            }
+                            if cand.is_ground() == is_g {
+                                entries[k].parent = .Some((0u64, i))
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let out: Map<u64, (u64, u64)> = Map.new()
+    for e in entries {
+        if e.parent is .Some(p) {
+            out.insert(e.baked_index, p)
+        }
+    }
+    out
+}

@@ -1,0 +1,379 @@
+namespace gearbox_cli.gbx_cmd
+
+pub const USAGE: str = "usage:\n  gearbox replay <file.Replay.Gbx>...           summary of each replay\n  gearbox replay-json <file.Replay.Gbx> <out>   inputs + car samples as JSON\n  gearbox map <file.Map.Gbx|file.Replay.Gbx>    blocks, items and waypoints of a map\n  gearbox map-json <file> <out>                 the map as JSON\n  gearbox input-states <file.Replay.Gbx>        full input state words (debug)\n  gearbox replay-inputs <file.Replay.Gbx> <out> [map]   first ghost's applied controls as an inputs file\n  gearbox body <file.Gbx> <out>                 write the decompressed body"
+
+fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { gearbox_cli.Error } {
+    match try std.sys.Fs.read(path) {
+        .Ok(b) => b,
+        .Err(_) => fail gearbox_cli.Error.new("reading $path"),
+    }
+}
+
+fn write_bytes(path: str, data: Vec<u8>) needs { std.sys.Fs } fails { gearbox_cli.Error } {
+    match try std.sys.Fs.write(path, data) {
+        .Ok(_) => {},
+        .Err(_) => fail gearbox_cli.Error.new("writing $path"),
+    }
+}
+
+fn load_replay(path: str) -> gbx.replay.Replay needs { std.sys.Fs } fails { gearbox_cli.Error } {
+    let bytes = read_bytes(path)?
+    match try gbx.replay.Replay.parse(bytes.view_of()) {
+        .Ok(r) => r,
+        .Err(e) => fail gearbox_cli.Error.new(e.msg),
+    }
+}
+
+fn load_map(path: str) -> gbx.map.Map needs { std.sys.Fs } fails { gearbox_cli.Error } {
+    let bytes = read_bytes(path)?
+    let cont = match try gbx.container.Container.parse(bytes.view_of()) {
+        .Ok(c) => c,
+        .Err(e) => fail gearbox_cli.Error.new(e.msg),
+    }
+    if cont.class_id == gbx.map.CLASS_MAP {
+        match try gbx.map.Map.parse(bytes.view_of()) {
+            .Ok(m) => return m,
+            .Err(e) => fail gearbox_cli.Error.new(e.msg),
+        }
+    }
+    let replay = match try gbx.replay.Replay.parse(bytes.view_of()) {
+        .Ok(r) => r,
+        .Err(e) => fail gearbox_cli.Error.new(e.msg),
+    }
+    match try replay.embedded_map() {
+        .Ok(m) => m,
+        .Err(e) => fail gearbox_cli.Error.new(e.msg),
+    }
+}
+
+fn opt_str(v: Option<str>, fb: str) -> str {
+    match v {
+        .Some(s) => s.clone(),
+        .None => fb.clone(),
+    }
+}
+
+fn map_summary(map: gbx.map.Map) needs { std.sys.Stdio } {
+    let name = opt_str(map.name, "?")
+    let uid = opt_str(map.uid, "?")
+    let author = opt_str(map.author, "?")
+    let coll = opt_str(map.collection, "?")
+    let deco = opt_str(map.decoration, "?")
+    let deco_coll = opt_str(map.decoration_collection, "?")
+    let car = opt_str(map.player_model, "default")
+    gearbox_cli.println("$name ($uid)  by $author  collection $coll  deco $deco ($deco_coll)  car $car  size [${map.size[0]}, ${map.size[1]}, ${map.size[2]}]")
+    let free: u64 = 0
+    let ghost: u64 = 0
+    for b in map.blocks {
+        if b.is_free() { free = free + 1 }
+        if b.is_ghost() { ghost = ghost + 1 }
+    }
+    gearbox_cli.println("  ${map.blocks.len()} blocks ($free free, $ghost ghost)  ${map.baked_blocks.len()} baked  ${map.items.len()} items")
+    for b in map.blocks {
+        if b.waypoint is .Some(w) {
+            let tag = opt_str(w.tag, "?")
+            gearbox_cli.println("  $tag #${w.order} ${b.name}  coord [${b.coord[0]}, ${b.coord[1]}, ${b.coord[2]}]")
+        }
+    }
+    for it in map.items {
+        if it.waypoint is .Some(w) {
+            let tag = opt_str(w.tag, "?")
+            let model = opt_str(it.model, "?")
+            gearbox_cli.println("  $tag #${w.order} $model  pos [${it.position[0]}, ${it.position[1]}, ${it.position[2]}]")
+        }
+    }
+}
+
+fn summary(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { gearbox_cli.Error } {
+    let replay = load_replay(path)?
+    gearbox_cli.println(path)
+    let uid = opt_str(replay.map_uid, "?")
+    let emb_len: u64 = match replay.map_gbx {
+        .Some(b) => b.len(),
+        .None => 0,
+    }
+    gearbox_cli.println("  map $uid  embedded map $emb_len bytes")
+    for g in replay.ghosts {
+        let nick = opt_str(g.nickname, "?")
+        let exe = opt_str(g.exe_version, "?")
+        gearbox_cli.println("  ghost $nick  cps ${g.checkpoints_ms.len()}  exe $exe")
+        if !g.checkpoints_ms.is_empty() {
+            let parts: Vec<str> = []
+            for c in g.checkpoints_ms {
+                match c {
+                    .Some(t) => parts.push("$t"),
+                    .None => parts.push("-"),
+                }
+            }
+            let joined = std.text.join(parts, " ")
+            gearbox_cli.println("    checkpoint times (ms): $joined")
+        }
+        for inp in g.inputs {
+            match try inp.decode() {
+                .Ok(d) => {
+                    let changes: u64 = 0
+                    let i: u64 = 1
+                    while i < d.ticks.len() {
+                        if d.ticks[i - 1] != d.ticks[i] {
+                            changes = changes + 1
+                        }
+                        i = i + 1
+                    }
+                    let analog = false
+                    for t in d.ticks {
+                        if t.steer != 0 && t.steer != 127 && t.steer != -127 {
+                            analog = true
+                            break
+                        }
+                    }
+                    let respawns: u64 = 0
+                    for e in d.events {
+                        if e.kind is .Respawn {
+                            respawns = respawns + 1
+                        }
+                    }
+                    let steer_kind = if analog { "analog steer" } else { "digital steer" }
+                    let trunc = match d.truncated_at {
+                        .Some(t) => "  (stream ends at tick $t)",
+                        .None => "",
+                    }
+                    let ms = d.ticks.len().to_i32() * gbx.inputs.TICK_MS
+                    gearbox_cli.println("    inputs v${inp.version}  ${d.ticks.len()} ticks ($ms ms)  start offset ${d.start_offset_ms} ms  $changes changes  $steer_kind  respawns $respawns$trunc")
+                },
+                .Err(e) => {
+                    gearbox_cli.println("    inputs v${inp.version}  ${inp.ticks} ticks  decode error: ${e.msg}")
+                },
+            }
+        }
+        match g.record {
+            .Some(rec) => {
+                let ents = g.record_entity_list()
+                for ent in ents {
+                    if ent.class_id != gbx.record.CLASS_VEHICLE_VIS {
+                        continue
+                    }
+                    let s = ent.samples
+                    let first_ms: i32 = if s.is_empty() { 0 } else { s[0].time_ms }
+                    let last_ms: i32 = if s.is_empty() { 0 } else { s[s.len() - 1].time_ms }
+                    let sz: u64 = if s.is_empty() { 0 } else { s[0].raw.len() }
+                    gearbox_cli.println("    record v${rec.version}  ${s.len()} car samples  $first_ms..$last_ms ms  sample size $sz bytes")
+                }
+            },
+            .None => gearbox_cli.println("    no record data"),
+        }
+    }
+    gearbox_cli.println("")
+}
+
+pub fn ghost_samples(ghost: gbx.replay.Ghost) -> Vec<gbx.record.Sample> {
+    let out: Vec<gbx.record.Sample> = []
+    let ents = ghost.record_entity_list()
+    for ent in ents {
+        if ent.class_id == gbx.record.CLASS_VEHICLE_VIS {
+            for s in ent.samples {
+                out.push(s.clone())
+            }
+        }
+    }
+    out
+}
+
+fn hex_u32(v: u32) -> str {
+    let digits = "0123456789ABCDEF"
+    let b = std.bytes.Bytes.with_capacity(8)
+    let shift: u32 = 28
+    for _ in 0..8u64 {
+        let nib = ((v >> shift) & 0xF).to_u64()
+        b.push_byte(digits.byte(nib))
+        if shift >= 4 {
+            shift = shift - 4
+        }
+    }
+    (try b.to_str()).ok() ?? "00000000"
+}
+
+fn dump_map_json(path: str, out: str) needs { std.sys.Fs } fails { gearbox_cli.Error } {
+    let map = load_map(path)?
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"name\":")
+    b.push_str(std.json.encode(map.name))
+    b.push_str(",\"uid\":")
+    b.push_str(std.json.encode(map.uid))
+    b.push_str(",\"author\":")
+    b.push_str(std.json.encode(map.author))
+    b.push_str(",\"blocks\":")
+    b.push_u64(map.blocks.len())
+    b.push_str(",\"baked_blocks\":")
+    b.push_u64(map.baked_blocks.len())
+    b.push_str(",\"items\":")
+    b.push_u64(map.items.len())
+    b.push_str("}")
+    write_bytes(out, std.bytes.Bytes.into_vec(move b))?
+}
+
+fn dump_replay_json(path: str, out: str) needs { std.sys.Fs, std.sys.Stdio } fails { gearbox_cli.Error } {
+    let replay = load_replay(path)?
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"map_uid\":")
+    b.push_str(std.json.encode(replay.map_uid))
+    b.push_str(",\"ghosts\":[")
+    for gi in 0..replay.ghosts.len() {
+        if gi > 0 { b.push_str(",") }
+        let g = replay.ghosts[gi]
+        let samples = ghost_samples(g)
+        b.push_str("{\"nickname\":")
+        b.push_str(std.json.encode(g.nickname))
+        b.push_str(",\"sample_count\":")
+        b.push_u64(samples.len())
+        b.push_str(",\"samples\":[")
+        for si in 0..samples.len() {
+            if si > 0 { b.push_str(",") }
+            b.push_str("{\"time_ms\":")
+            b.push_i64(samples[si].time_ms.to_i64())
+            b.push_str("}")
+        }
+        b.push_str("]}")
+    }
+    b.push_str("]}")
+    write_bytes(out, std.bytes.Bytes.into_vec(move b))?
+    gearbox_cli.println("wrote $out")
+}
+
+pub fn run(args: [str], game: Option<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { gearbox_cli.Error } {
+    if args.is_empty() {
+        fail gearbox_cli.Error.new(USAGE)
+    }
+    let cmd = args[0]
+    if cmd == "replay" && args.len() > 1 {
+        for i in 1..args.len() {
+            match try summary(args[i]) {
+                .Ok(_) => {},
+                .Err(e) => gearbox_cli.println("${args[i]}: error: ${e.message}\n"),
+            }
+        }
+        return
+    }
+    if cmd == "replay-json" && args.len() == 3 {
+        dump_replay_json(args[1], args[2])?
+        return
+    }
+    if cmd == "map" && args.len() == 2 {
+        map_summary(load_map(args[1])?)
+        return
+    }
+    if cmd == "map-json" && args.len() == 3 {
+        dump_map_json(args[1], args[2])?
+        return
+    }
+    if cmd == "input-states" && args.len() == 2 {
+        let replay = load_replay(args[1])?
+        for g in replay.ghosts {
+            if g.inputs.is_empty() {
+                fail gearbox_cli.Error.new("no inputs")
+            }
+            let d = match try g.inputs[0].decode() {
+                .Ok(v) => v,
+                .Err(e) => fail gearbox_cli.Error.new(e.msg),
+            }
+            for sw in d.state_words {
+                let rms = d.start_offset_ms + sw.tick.to_i32() * gbx.inputs.TICK_MS
+                let kind = (sw.word & 0xF).to_u32()
+                gearbox_cli.println("tick ${sw.tick} race $rms ms  kind $kind  bits ${sw.word}")
+            }
+            for ew in d.extra_words {
+                let rms = d.start_offset_ms + ew.tick.to_i32() * gbx.inputs.TICK_MS
+                gearbox_cli.println("tick ${ew.tick} race $rms ms  extra 0x${hex_u32(ew.word)}")
+            }
+        }
+        return
+    }
+    if cmd == "body" && args.len() == 3 {
+        let bytes = read_bytes(args[1])?
+        let c = match try gbx.container.Container.parse(bytes.view_of()) {
+            .Ok(v) => v,
+            .Err(e) => fail gearbox_cli.Error.new(e.msg),
+        }
+        let body_len = c.body.len()
+        let cid = c.class_id
+        write_bytes(args[2], c.body)?
+        gearbox_cli.println("class 0x${hex_u32(cid)}, $body_len body bytes")
+        return
+    }
+    if cmd == "replay-inputs" && (args.len() == 3 || args.len() == 4) {
+        let replay = load_replay(args[1])?
+        let map = if args.len() == 4 {
+            load_map(args[3])?
+        } else {
+            match try replay.embedded_map() {
+                .Ok(m) => m,
+                .Err(e) => fail gearbox_cli.Error.new(e.msg),
+            }
+        }
+        let g = match try packs.install.Game.locate(game) {
+            .Ok(v) => v,
+            .Err(e) => fail gearbox_cli.Error.new(e.msg),
+        }
+        let ps = match try g.open() {
+            .Ok(v) => v,
+            .Err(e) => fail gearbox_cli.Error.new(e.msg),
+        }
+        let rec = match try run.Record.from_replay(replay) {
+            .Ok(v) => v,
+            .Err(e) => fail gearbox_cli.Error.new(e.message),
+        }
+        let applied = match try rec.applied(map, ps) {
+            .Ok(v) => v,
+            .Err(e) => fail gearbox_cli.Error.new(e.message),
+        }
+        let ticks = applied.controls.len()
+        match try applied.write(args[2]) {
+            .Ok(_) => {},
+            .Err(e) => fail gearbox_cli.Error.new(e.message),
+        }
+        gearbox_cli.println("wrote ${args[2]} ($ticks ticks)")
+        return
+    }
+    fail gearbox_cli.Error.new(USAGE)
+}
+
+test "samples_follow_the_ghost_across_its_assigned_vehicles" {
+    let e0 = gbx.record.Entity {
+        class_id: gbx.record.CLASS_VEHICLE_VIS,
+        start_ms: 0,
+        end_ms: 100,
+        samples: [gbx.record.Sample { time_ms: 10, vehicle: .None, raw: [] }],
+    }
+    let e1 = gbx.record.Entity {
+        class_id: gbx.record.CLASS_VEHICLE_VIS,
+        start_ms: 0,
+        end_ms: 100,
+        samples: [gbx.record.Sample { time_ms: 20, vehicle: .None, raw: [] }],
+    }
+    let e2 = gbx.record.Entity {
+        class_id: 0,
+        start_ms: 0,
+        end_ms: 100,
+        samples: [gbx.record.Sample { time_ms: 30, vehicle: .None, raw: [] }],
+    }
+    let e3 = gbx.record.Entity {
+        class_id: gbx.record.CLASS_VEHICLE_VIS,
+        start_ms: 0,
+        end_ms: 100,
+        samples: [gbx.record.Sample { time_ms: 40, vehicle: .None, raw: [] }],
+    }
+    let ghost = gbx.replay.Ghost {
+        record: .Some(gbx.record.RecordData {
+            version: 10,
+            start_ms: 0,
+            end_ms: 100,
+            descs: [],
+            entities: [e0, e1, e2, e3],
+        }),
+        record_entity_indices: [1u32, 2, 3],
+        ..gbx.replay.Ghost {}
+    }
+    let samples = ghost_samples(ghost)
+    assert samples.len() == 2
+    assert samples[0].time_ms == 20
+    assert samples[1].time_ms == 40
+}

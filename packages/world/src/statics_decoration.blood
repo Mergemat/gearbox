@@ -1,0 +1,92 @@
+namespace world.statics.decoration
+
+pub const DECO_CELL: [f32; 3] = [256.0, 64.0, -64.0]
+
+pub fn deco_location(size: [i32; 3], deco: [i32; 3]) -> ([f32; 9], [f32; 3]) {
+    let x = (size[0].to_f32() * 32.0 - deco[0].to_f32() * 256.0) * 0.5
+    let z = (size[2].to_f32() * 32.0 - deco[2].to_f32() * 256.0) * 0.5
+    ([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], [x, -184.0, z])
+}
+
+fn make_block(entry: (str, u8, [i32; 3], u32)) -> gbx.map.Block {
+    let (name, dir, coord, flags) = entry
+    gbx.map.Block {
+        name: name.clone(),
+        dir,
+        coord,
+        flags,
+        variant: (flags & 0x3f).to_u8(),
+        sub_variant: ((flags >> 6) & 0x3f).to_u8(),
+        waypoint: .None,
+        free: .None,
+        skin: .None,
+    }
+}
+
+pub fn items(
+    map: gbx.map.Map,
+    assets: packs.assets.Assets,
+    mut src: world.statics.packs.PackSource,
+) -> Vec<world.statics.items.ItemSpec> fails { world.Error } {
+    let .Some(name) = map.decoration else {
+        fail world.Error.new("map without a decoration")
+    }
+    let .Some(deco) = world.statics.packs.decoration(assets, map) else {
+        fail world.Error.new("unknown decoration $name")
+    }
+    if deco.map.is_none() {
+        return []
+    }
+    let env = world.statics.packs.decoration_environment(map)?
+    let col_ok = match deco.collection {
+        .Some(c) => c == "25",
+        .None => false,
+    }
+    if !col_ok || env != "Stadium" {
+        fail world.Error.new("decoration $name on $env not placed yet")
+    }
+    let .Some(size) = deco.map_size else {
+        fail world.Error.new("decoration without map dimensions")
+    }
+    let location = deco_location(size, deco.size)
+    let out: Vec<world.statics.items.ItemSpec> = []
+    for entry in deco.blocks {
+        let blk = make_block(entry)
+        let key = world.statics.model.BlockKey.of(blk)
+        let model = match try src.block_model(assets, key) {
+            .Ok(m) => m,
+            .Err(e) => fail world.Error.new("decoration block ${blk.name}: ${e.message}"),
+        }
+        let geom = model.geometry
+        let iso = packs.placement.grid_iso_in(
+            DECO_CELL,
+            .Some(location),
+            blk.coord,
+            blk.dir.to_u32(),
+            geom.size,
+            geom.offset,
+        )
+        for p in model.parts {
+            let kind = match p.kind {
+                .Waypoint(_) => world.statics.items.Kind.DecorationWaypoint,
+                other => other,
+            }
+            let composed = match p.location {
+                .Local(local) => packs.placement.compose(iso, local),
+                .Block => iso,
+                .World(pose) => pose,
+            }
+            let raw = packs.placement.transform(composed)
+            let arr: [f32; 12] = [0.0f32; 12]
+            for k in 0..12u64 {
+                arr[k] = std.f32.from_bits(raw[k])
+            }
+            out.push(world.statics.items.ItemSpec {
+                kind,
+                shape: p.shape,
+                transform: engine.math.Iso.from_array(arr),
+            })
+        }
+    }
+    out
+}

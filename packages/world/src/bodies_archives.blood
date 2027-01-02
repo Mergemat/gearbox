@@ -1,0 +1,220 @@
+namespace world.bodies
+
+pub struct Archives {
+    initialized: bool,
+    embedded: packs.embedded.Files,
+    aliases: Map<str, str>,
+    prefabs: Map<str, packs.prefab.Prefab>,
+    materials: Map<(str, u64), Vec<str>>,
+}
+
+fn norm_path(path: str) -> str {
+    std.text.ascii_lower_str(path.replace("/", "\\"))
+}
+
+fn archive_path(path: str) -> str {
+    let lower = std.text.ascii_lower_str(path)
+    match try lower.find(".gbx#") {
+        .Ok(end) => path[0..(end + 4)].clone(),
+        .Err(_) => path.clone(),
+    }
+}
+
+pub fn Archives.lazy() -> Archives {
+    Archives {
+        initialized: false,
+        embedded: packs.embedded.Files.new([]),
+        aliases: Map.new(),
+        prefabs: Map.new(),
+        materials: Map.new(),
+    }
+}
+
+pub fn Archives.ensure_init(mut a: Archives, map: gbx.map.Map) {
+    if a.initialized {
+        return
+    }
+    a.initialized = true
+    if map.embedded.files.is_empty() {
+        return
+    }
+    let pairs: Vec<(str, Vec<u8>)> = Vec.with_capacity(map.embedded.files.len())
+    for f in map.embedded.files {
+        pairs.push((f.path.clone(), f.data.clone()))
+        a.aliases.insert(norm_path(f.path), f.path.clone())
+        if f.item_model is .Some(m) {
+            if m.ident[0] is .Some(nm) {
+                a.aliases.insert(norm_path(nm), f.path.clone())
+            }
+        }
+    }
+    a.embedded = packs.embedded.Files.new(pairs.view_of())
+}
+
+pub fn Archives.new(map: gbx.map.Map, _ps: packs.packs.PackSet) -> Archives {
+    let a = Archives.lazy()
+    a.ensure_init(map)
+    a
+}
+
+pub fn Archives.read(
+    mut a: Archives,
+    map: gbx.map.Map,
+    ps: packs.packs.PackSet,
+    path: str,
+) -> Vec<u8> needs { std.sys.Fs } fails { world.Error } {
+    a.ensure_init(map)
+    if a.aliases.get_view(norm_path(path)) is .Some(file) {
+        match try a.embedded.read_path(ps, file) {
+            .Ok(b) => return b,
+            .Err(e) => fail world.Error.new(e.msg),
+        }
+    }
+    match try ps.read_path(path) {
+        .Ok(b) => b,
+        .Err(e) => fail world.Error.new(e.msg),
+    }
+}
+
+pub fn Archives.visual_materials(
+    mut a: Archives,
+    map: gbx.map.Map,
+    ps: packs.packs.PackSet,
+    owner: str,
+    visual: packs.prefab.NodeLink<u64>,
+) -> Vec<str> needs { std.sys.Fs } fails { world.Error } {
+    let (path, start): (str, u64) = match visual {
+        .Null => return [],
+        .External(p) => (p.clone(), 0u64),
+        .Inline(s) => (archive_path(owner), s),
+        .Earlier(_) => fail world.Error.new("earlier dynamic visual modifier traversal: $owner"),
+    }
+    let key = (path.clone(), start)
+    if a.materials.lookup(key) is .Some(mats) {
+        return mats
+    }
+    let buf = a.read(map, ps, path)?
+    let layout = match try packs.nodes.layout(buf.view_of()) {
+        .Ok(l) => l,
+        .Err(e) => fail world.Error.new(e.msg),
+    }
+    let actual_start = if start == 0 { layout.head.body_start } else { start }
+    let ctx = packs.prefab.Ctx.from_vec(move buf, move layout, path)
+    let mats = match try packs.solid.external_materials(ctx, actual_start) {
+        .Ok(m) => m,
+        .Err(e) => fail world.Error.new("dynamic visual materials: $path: ${e.msg}"),
+    }
+    a.materials.insert(move key, mats.clone())
+    mats
+}
+
+fn Archives.store(
+    mut a: Archives,
+    path: str,
+    move prefab_in: packs.prefab.Prefab,
+    ctx: packs.prefab.Ctx,
+) fails { world.Error } {
+    let prefab = move prefab_in
+    for i in 0..prefab.ents.len() {
+        if prefab.ents[i].model is .Earlier(index) {
+            let node_opt: Option<packs.nodes.NodeSpan> = .None
+            for n in ctx.layout.nodes {
+                if n.index == index {
+                    node_opt = .Some(n)
+                    break
+                }
+            }
+            let .Some(node) = node_opt else {
+                fail world.Error.new("shared prefab model $index absent: $path")
+            }
+            let r = gbx.reader.Reader.new(ctx.buf.view_of())
+            match try r.skip(node.start) {
+                .Ok(_) => {},
+                .Err(e) => fail world.Error.new(e.msg),
+            }
+            let m = match try ctx.model(mut r, node.class_id) {
+                .Ok(v) => v,
+                .Err(e) => fail world.Error.new(e.msg),
+            }
+            prefab.ents[i].model = packs.prefab.NodeLink.Inline(move m)
+        }
+    }
+    for i in 0..prefab.ents.len() {
+        if prefab.ents[i].model is .Inline(.Prefab(child)) {
+            a.store("$path#ent$i#prefab", child.get().clone(), ctx)?
+        }
+    }
+    a.prefabs.insert(path.clone(), move prefab)
+}
+
+pub fn Archives.prefab(
+    mut a: Archives,
+    map: gbx.map.Map,
+    ps: packs.packs.PackSet,
+    path: str,
+) -> packs.prefab.Prefab needs { std.sys.Fs } fails { world.Error } {
+    if a.prefabs.lookup(path) is .Some(pf) {
+        return pf
+    }
+    let owner = archive_path(path)
+    let buf = a.read(map, ps, owner)?
+    let layout = match try packs.nodes.layout(buf.view_of()) {
+        .Ok(l) => l,
+        .Err(e) => fail world.Error.new(e.msg),
+    }
+    let head_class = layout.head.class_id
+    let ctx = packs.prefab.Ctx.from_vec(move buf, move layout, owner)
+    if head_class == 0x09145000 {
+        let pf = match try packs.prefab.read_prefab(ctx.buf.view_of(), ctx.layout, owner) {
+            .Ok(v) => v,
+            .Err(e) => fail world.Error.new(e.msg),
+        }
+        a.store(owner, move pf, ctx)?
+    } else {
+        let variant_node: Option<u64> = .None
+        for i in 0..ctx.layout.nodes.len() {
+            let n = ctx.layout.nodes[i]
+            if n.class_id == 0x2f0bc000 {
+                variant_node = .Some(n.start)
+                break
+            }
+        }
+        match variant_node {
+            .Some(vstart) => {
+                let vars = match try ctx.item_variants(vstart) {
+                    .Ok(v) => v,
+                    .Err(e) => fail world.Error.new(e.msg),
+                }
+                for i in 0..vars.len() {
+                    if vars[i] is .Inline(.Prefab(pf)) {
+                        a.store("$owner#variant$i", pf.get().clone(), ctx)?
+                    }
+                }
+            },
+            .None => {
+                let end: u64 = 0
+                for i in 0..ctx.layout.nodes.len() {
+                    let n = ctx.layout.nodes[i]
+                    if n.class_id != 0x09145000 || n.index == 0 || n.start < end {
+                        continue
+                    }
+                    let r = gbx.reader.Reader.new(ctx.buf.view_of())
+                    match try r.skip(n.start) {
+                        .Ok(_) => {},
+                        .Err(e) => fail world.Error.new(e.msg),
+                    }
+                    let p = match try ctx.prefab(mut r) {
+                        .Ok(v) => v,
+                        .Err(e) => fail world.Error.new(e.msg),
+                    }
+                    end = r.pos()
+                    a.store("$owner#prefab${n.index}", move p, ctx)?
+                }
+            },
+        }
+    }
+    match a.prefabs.lookup(path) {
+        .Some(pf) => pf,
+        .None => fail world.Error.new("dynamic prefab not found: $path"),
+    }
+}

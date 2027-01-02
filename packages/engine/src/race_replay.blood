@@ -1,0 +1,149 @@
+namespace engine.race
+
+const INPUT_EPSILON: f32 = 0.00001
+const SEED_FRACTION: f32 = 1.1920929e-7
+const PERTURBATION_BIAS: f32 = 0.1
+const PERTURBATION_SCALE: f32 = 1.1
+const DISPLACEMENT_SCALE: f32 = 0.025
+const YAW_SCALE: f32 = 0.0015
+const MIN_SPEED_SQUARED: f32 = 1.0e-10
+
+@derive(Copy, Eq, Show)
+pub struct InputBits {
+    pub raw: u32 = 0,
+}
+
+pub const INPUT_BITS_REPLAY: InputBits = InputBits { raw: 2 }
+
+@overflow(wrap)
+pub fn InputBits.packed(b: InputBits, buttons: u32) -> u64 {
+    let bits = b.raw
+    let signed = ((bits << 21).to_i32() >> 28).to_u32()
+    let low = (bits & 16)
+        | ((signed & 15) << 27)
+        | ((buttons & 0x3fffff) << 5)
+        | (bits & 15)
+        | ((bits >> 5) << 31)
+    let high = (((bits >> 12) & 1) * 2) | ((bits >> 6) & 1)
+    (high.to_u64() << 32) | low.to_u64()
+}
+
+@derive(Copy, Eq, Show)
+pub struct InputState {
+    pub bits: InputBits = InputBits {},
+    pub axes: [f32; 4] = [0.0, 0.0, 0.0, 0.0],
+    pub shorts: [u16; 2] = [0, 0],
+    pub buttons: u32 = 0,
+}
+
+pub fn InputState.from_packed_bits(packed: u64) -> InputState {
+    let low = packed.to_u32()
+    let bits = (low & 31)
+        | ((low >> 26) & 32)
+        | (((packed >> 32).to_u32() & 1) << 6)
+        | ((low >> 20) & 0x780)
+        | (((packed >> 33).to_u32() & 1) << 12)
+    InputState {
+        bits: InputBits { raw: bits },
+        buttons: (low >> 5) & 0x3fffff,
+        ..InputState {}
+    }
+}
+
+pub fn InputState.same(s: InputState, other: InputState) -> bool {
+    if s.bits.packed(s.buttons) != other.bits.packed(other.buttons) {
+        return false
+    }
+    if s.shorts[0] != other.shorts[0] || s.shorts[1] != other.shorts[1] {
+        return false
+    }
+    for i in 0..4u64 {
+        let left = s.axes[i]
+        let right = other.axes[i]
+        let limit = engine.math.maxss(1.0, engine.math.maxss(std.f32.abs(left), std.f32.abs(right))) * INPUT_EPSILON
+        if limit < std.f32.abs(left - right) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn Player.input_history(p: Player) -> [InputState; 2] {
+    [p.previous_input, p.current_input]
+}
+
+pub fn Player.replay_inputs(mut p: Player, input: InputState, seed: u32) {
+    p.replay_seed = seed
+    p.previous_input = p.current_input
+    p.current_input = input
+}
+
+@overflow(wrap)
+pub fn start_adjustment(
+    player: Player,
+    mut vehicle: engine.vehicle.Vehicle,
+    mut controller: PlayerController,
+) -> Option<u32> {
+    let speed = vehicle.vel
+    let squared = speed.x * speed.x + speed.y * speed.y + speed.z * speed.z
+    let any_contact = vehicle.wheels[0].contact != 0
+        || vehicle.wheels[1].contact != 0
+        || vehicle.wheels[2].contact != 0
+        || vehicle.wheels[3].contact != 0
+    if !(std.f32.sqrt(squared) > 1.0) || !any_contact {
+        return .None
+    }
+    let count = controller.start_adjustments
+    let next = (((count + 1u8) ^ count) & 3u8) ^ count
+    controller.start_adjustments = next
+    assert player.replay_seed != 0
+    let seed = (((next.to_u32() & 3u32) * 0xaaaaaa) - 0xaaaaaa) ^ player.replay_seed
+    let sign12: f32 = if (seed & (1u32 << 12)) != 0 { 1.0 } else { -1.0 }
+    let sign20: f32 = if (seed & (1u32 << 20)) != 0 { 1.0 } else { -1.0 }
+    let distance = ((((seed % 4999).to_f32() / 4999.0 + (seed & 0x7fffff).to_f32() * SEED_FRACTION) * 0.5
+        + PERTURBATION_BIAS)
+        * sign12)
+        / PERTURBATION_SCALE
+        * DISPLACEMENT_SCALE
+    let angle = (((seed % 47777).to_f32() / 47777.0 + PERTURBATION_BIAS) * sign20) / PERTURBATION_SCALE * YAW_SCALE
+    let q = vehicle.quat
+    let right_w = (q.z * 0.0 - q.x * 0.0) + q.w
+    let right_x = (q.x - q.y * 0.0) + q.w * 0.0
+    let right_y = (q.y * 0.0 - q.z) + q.w * 0.0
+    let right = engine.math.Vec3.new(
+        (q.z * right_y - right_x * q.x) * 2.0 + 1.0,
+        (right_x * q.y - right_w * q.z) * 2.0 + 0.0,
+        (right_w * q.x - q.y * right_y) * 2.0 + 0.0,
+    )
+    vehicle.quat = rotate_y(vehicle.quat, angle)
+    let unit_speed = if squared > MIN_SPEED_SQUARED && std.f32.MAX > squared {
+        speed.scale(1.0 / std.f32.sqrt(squared))
+    } else {
+        speed
+    }
+    let delta = engine.math.Vec3.new(
+        unit_speed.z * right.x - unit_speed.y * right.z,
+        unit_speed.x * right.z - unit_speed.z * right.y,
+        unit_speed.y * right.y - unit_speed.x * right.x,
+    )
+    vehicle.pos = engine.math.Vec3.new(
+        delta.x * distance + vehicle.pos.x,
+        delta.y * distance + vehicle.pos.y,
+        delta.z * distance + vehicle.pos.z,
+    )
+    .Some(player.replay_seed)
+}
+
+pub fn rotate_y(quat: engine.math.Quat, angle: f32) -> engine.math.Quat {
+    let (sine, cosine) = engine.math.sincos(angle * 0.5)
+    let w = quat.w
+    let x = quat.x
+    let y = quat.y
+    let z = quat.z
+    engine.math.Quat.new(
+        w * cosine - ((sine * y + x * 0.0) + 0.0 * z),
+        ((x * cosine + w * 0.0) + z * sine) - y * 0.0,
+        ((y * cosine + w * sine) + x * 0.0) - z * 0.0,
+        ((z * cosine + w * 0.0) + y * 0.0) - x * sine,
+    )
+}

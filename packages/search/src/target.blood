@@ -1,0 +1,655 @@
+namespace search.target
+
+pub const EXIT_TICKS: u64 = 300
+pub const MARK_EVERY: u64 = 25
+
+pub enum Target {
+    Route(Route),
+    Moment { aim: search.aim.Aim, at_ms: i32 },
+}
+
+pub fn Target.validate(t: Target) fails { search.Error } {
+    match t {
+        .Route(r) => r.validate()?,
+        .Moment { aim, .. } => aim.validate()?,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub from: u64 = 0,
+    pub end: u64 = 0,
+    pub until: u64 = 0,
+}
+
+pub fn Span.validate(s: Span, t0: i32) fails { search.Error } {
+    if !(s.from <= s.end && s.end <= s.until) {
+        fail search.Error.new("the edit range must end before Drive until")
+    }
+    let max_tick = (std.i32.MAX.to_i64() - t0.to_i64()) / 10
+    if max_tick < 0 || s.until > std.u64.MAX - EXIT_TICKS || s.until + EXIT_TICKS > max_tick.to_u64() {
+        fail search.Error.new("the judging span exceeds race time")
+    }
+}
+
+@derive(Copy)
+struct MomentSample {
+    best: search.aim.Verdict = search.aim.Verdict {},
+    last: search.aim.Verdict = search.aim.Verdict {},
+    body: search.Body = search.Body {},
+}
+
+pub struct MomentCarry {
+    detector: search.tricks.Detector = search.tricks.Detector {},
+    sample: Option<MomentSample> = .None,
+}
+
+pub enum Carry {
+    Route(Tracker),
+    Exit { tracker: Tracker, look: f32, driven: f64 },
+    Moment(MomentCarry),
+}
+
+pub struct Mark {
+    pub k: u64 = 0,
+    pub state: engine.session.Savestate = engine.session.Savestate {},
+    pub carry: Carry = Carry.Route(Tracker {}),
+    pub trail: u64 = 0,
+}
+
+pub fn Mark.tracker(m: Mark) -> Option<Tracker> {
+    match m.carry {
+        .Route(t) => .Some(t.clone()),
+        .Exit { tracker, .. } => .Some(tracker.clone()),
+        .Moment(_) => .None,
+    }
+}
+
+pub struct Resume {
+    pub marks: Vec<Mark> = [],
+    pub trail: Vec<[f32; 3]> = [],
+}
+
+pub struct Judged {
+    pub scored_until: u64 = 0,
+    pub score: Score = Score.Moment { held: false, value: 0.0, tie: 0.0, presses: 0 },
+    pub controls: Vec<engine.session.Controls> = [],
+    pub trail: Vec<[f32; 3]> = [],
+    pub events: search.tricks.Events = search.tricks.Events {},
+    pub end: search.Body = search.Body {},
+    pub marks: Vec<Mark> = [],
+}
+
+struct History {
+    trail: Vec<[f32; 3]> = [],
+    marks: Vec<Mark> = [],
+}
+
+fn History.resume(move resume: Option<Resume>, k: u64) -> History fails { search.Error } {
+    let .Some(r) = resume else { return History {} }
+    if r.marks.is_empty() {
+        fail search.Error.new("cannot resume without a mark")
+    }
+    let mark = r.marks[r.marks.len() - 1]
+    if mark.k != k {
+        fail search.Error.new("resume mark is on a different timeline")
+    }
+    if mark.trail > r.trail.len() {
+        fail search.Error.new("resume trail ends before the mark")
+    }
+    let trail: Vec<[f32; 3]> = Vec.with_capacity(mark.trail)
+    for i in 0..mark.trail {
+        trail.push(r.trail[i])
+    }
+    History { trail, marks: move r.marks }
+}
+
+fn History.should_mark(h: History, k: u64, span: Span) -> bool {
+    if k < span.from || (k - span.from) % MARK_EVERY != 0 {
+        return false
+    }
+    if h.marks.is_empty() {
+        return true
+    }
+    h.marks[h.marks.len() - 1].k < k
+}
+
+fn History.push_mark(mut h: History, n: engine.session.Session, k: u64, move carry: Carry) {
+    h.marks.push(Mark { k, state: n.save(), carry, trail: h.trail.len() })
+}
+
+fn History.finish(
+    move h: History,
+    move controls: Vec<engine.session.Controls>,
+    move score: Score,
+    events: search.tricks.Events,
+    end: search.Body,
+    scored_until: u64,
+) -> Judged {
+    Judged {
+        scored_until,
+        score,
+        controls,
+        trail: h.trail,
+        events,
+        end,
+        marks: h.marks,
+    }
+}
+
+pub fn pad_controls(mut controls: Vec<engine.session.Controls>, until: u64) {
+    let target_len = until + EXIT_TICKS
+    if controls.len() < target_len {
+        let last = if controls.is_empty() {
+            engine.session.Controls {}
+        } else {
+            controls[controls.len() - 1]
+        }
+        while controls.len() < target_len {
+            controls.push(last)
+        }
+    }
+}
+
+fn body_all_finite(b: search.Body) -> bool {
+    for i in 0..22u64 {
+        if !std.f32.is_finite(b.values[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn next_control(
+    mut controls: Vec<engine.session.Controls>,
+    k: u64,
+    body: search.Body,
+    goal: u64,
+    end: u64,
+    has_drive: bool,
+    drive: |u64, search.Body, u64, engine.session.Controls| -> engine.session.Controls,
+) -> engine.session.Controls {
+    if k < end && has_drive {
+        controls[k] = drive(k, body, goal, controls[k])
+    }
+    if k < controls.len() {
+        controls[k]
+    } else if !controls.is_empty() {
+        controls[controls.len() - 1]
+    } else {
+        engine.session.Controls {}
+    }
+}
+
+fn finish_drive(
+    mut n: engine.session.Session,
+    mut controls: Vec<engine.session.Controls>,
+    from: u64,
+    end: u64,
+    goal: u64,
+    has_drive: bool,
+    drive: |u64, search.Body, u64, engine.session.Controls| -> engine.session.Controls,
+) {
+    if !has_drive {
+        return
+    }
+    for k in from..end {
+        let .Some(b) = n.try_body() else { break }
+        let c = next_control(mut controls, k, search.Body.from_state(b), goal, end, has_drive, drive)
+        n.step(c)
+    }
+}
+
+fn judge_moment(
+    mut n: engine.session.Session,
+    move controls_in: Vec<engine.session.Controls>,
+    aim: search.aim.Aim,
+    k0: u64,
+    at: u64,
+    span: Span,
+    move history_in: History,
+    has_drive: bool,
+    drive: |u64, search.Body, u64, engine.session.Controls| -> engine.session.Controls,
+) -> Judged fails { search.Error } {
+    let controls = move controls_in
+    let history = move history_in
+    let moment = if !history.marks.is_empty() {
+        match history.marks[history.marks.len() - 1].carry {
+            .Moment(m) => m.clone(),
+            _ => fail search.Error.new("cannot resume a moment from a route mark"),
+        }
+    } else {
+        MomentCarry {}
+    }
+    let lost = Score.Moment {
+        held: false,
+        value: -std.f64.INFINITY,
+        tie: -std.f64.INFINITY,
+        presses: 0,
+    }
+    for k in k0..at {
+        if history.should_mark(k, span) {
+            history.push_mark(n, k, Carry.Moment(moment.clone()))
+        }
+        let control = if has_drive {
+            match n.try_body() {
+                .Some(b) => next_control(mut controls, k, search.Body.from_state(b), 0, span.end, has_drive, drive),
+                .None => controls[k],
+            }
+        } else {
+            controls[k]
+        }
+        n.step(control)
+        let .Some(state) = n.try_body() else {
+            return history.finish(move controls, lost, moment.detector.events, search.Body {}, k + 1)
+        }
+        let body = search.Body.from_state(state)
+        if k >= span.from {
+            history.trail.push(body.position())
+        }
+        let observation = search.tricks.Observation.read(n, body)
+        moment.detector.observe(observation)
+        let last = aim.judge(search.aim.State { body, observation, events: moment.detector.events })
+        let best = match moment.sample {
+            .Some(s) => if last.cmp(s.best) > 0 { last } else { s.best },
+            .None => last,
+        }
+        moment.sample = .Some(MomentSample { best, last, body })
+    }
+    let end_body = match moment.sample {
+        .Some(s) => s.body,
+        .None => match n.try_body() {
+            .Some(b) => search.Body.from_state(b),
+            .None => search.Body {},
+        },
+    }
+    let score = match moment.sample {
+        .Some(s) => {
+            let v = match aim.judged {
+                .Best => s.best,
+                .End => s.last,
+            }
+            Score.Moment { held: v.held, value: v.value, tie: v.tie, presses: 0 }
+        },
+        .None => lost,
+    }
+    finish_drive(mut n, mut controls, at, span.end, 0, has_drive, drive)
+    history.finish(move controls, score, moment.detector.events, end_body, at)
+}
+
+enum WalkStop {
+    Ran,
+    Reached(u64),
+    Lost,
+}
+
+fn walk_route(
+    mut n: engine.session.Session,
+    route: Route,
+    mut t: Tracker,
+    mut history: History,
+    span: Span,
+    from: u64,
+    mut controls: Vec<engine.session.Controls>,
+    has_drive: bool,
+    drive: |u64, search.Body, u64, engine.session.Controls| -> engine.session.Controls,
+) -> WalkStop {
+    if t.done(route) {
+        return WalkStop.Reached(from)
+    }
+    let cur_body = search.Body {}
+    if has_drive {
+        let .Some(s0) = n.try_body() else { return WalkStop.Lost }
+        cur_body = search.Body.from_state(s0)
+    } else if n.try_body().is_none() {
+        return WalkStop.Lost
+    }
+    for k in from..span.until {
+        if k < span.end && history.should_mark(k, span) {
+            history.push_mark(n, k, Carry.Route(t.clone()))
+        }
+        let c = if has_drive {
+            next_control(mut controls, k, cur_body, t.times_len(), span.end, true, drive)
+        } else if k < controls.len() {
+            controls[k]
+        } else if !controls.is_empty() {
+            controls[controls.len() - 1]
+        } else {
+            engine.session.Controls {}
+        }
+        n.step(c)
+        let .Some(state1) = n.try_body() else { return WalkStop.Lost }
+        let body = search.Body.from_state(state1)
+        if !body_all_finite(body) {
+            return WalkStop.Lost
+        }
+        cur_body = body
+        if k >= span.from {
+            history.trail.push(body.position())
+        }
+        t.observe(route, n, body)
+        if t.done(route) {
+            return WalkStop.Reached(k + 1)
+        }
+    }
+    WalkStop.Ran
+}
+
+fn run_exit_segment(
+    mut n: engine.session.Session,
+    route: Route,
+    goal: search.goal.Goal,
+    k: u64,
+    i: u64,
+    next_fn: |u64, search.Body| -> engine.session.Controls,
+) -> (f64, u64) {
+    let previous: Option<[f32; 3]> = match n.try_body() {
+        .Some(b) => .Some(search.Body.from_state(b).position()),
+        .None => .None,
+    }
+    for j in k..(k + EXIT_TICKS) {
+        let .Some(s0) = n.try_body() else { return (std.f64.INFINITY, j) }
+        n.step(next_fn(j, search.Body.from_state(s0)))
+        let .Some(s1) = n.try_body() else { return (std.f64.INFINITY, j + 1) }
+        let body = search.Body.from_state(s1)
+        if goal.touched(n, body, previous) is .Some(tm) {
+            return (tm.to_f64(), j + 1)
+        }
+        previous = .Some(body.position())
+    }
+    let eta = match n.try_body() {
+        .Some(b) => route.eta(i, n, search.Body.from_state(b)),
+        .None => std.f64.INFINITY,
+    }
+    (eta, k + EXIT_TICKS)
+}
+
+fn judge_exit(
+    mut n: engine.session.Session,
+    route: Route,
+    goal: search.goal.Goal,
+    mut controls: Vec<engine.session.Controls>,
+    end: u64,
+    k: u64,
+    look: f32,
+    t: Tracker,
+    mut marks: Vec<Mark>,
+    trail_len: u64,
+    has_drive: bool,
+    drive: |u64, search.Body, u64, engine.session.Controls| -> engine.session.Controls,
+) -> (f64, u64) {
+    let i = route.goals.len()
+    let cached_state: Option<engine.session.Savestate> = .None
+    let cached_driven: f64 = 0.0
+    if !marks.is_empty() {
+        let last_m = marks[marks.len() - 1]
+        if last_m.k == k {
+            if last_m.carry is .Exit { look: old, driven, .. } {
+                if old == look {
+                    cached_state = .Some(last_m.state.clone())
+                    cached_driven = driven
+                }
+            }
+        }
+    }
+    let crossing_state = engine.session.Savestate {}
+    let driven: f64 = 0.0
+    match move cached_state {
+        .Some(st) => {
+            crossing_state = move st
+            driven = cached_driven
+        },
+        .None => {
+            let saved = n.save()
+            let (d_val, _) = run_exit_segment(mut n, route, goal, k, i, |_, body| {
+                search.drive.steer_route(route, body, i, look)
+            })
+            n.restore(saved)
+            driven = d_val
+            crossing_state = saved.clone()
+            let crossing = Mark {
+                k,
+                state: saved,
+                carry: Carry.Exit { tracker: t.clone(), look, driven },
+                trail: trail_len,
+            }
+            if k < end {
+                if !marks.is_empty() && marks[marks.len() - 1].k == k {
+                    let _ = try marks.pop()
+                }
+                marks.push(crossing)
+            }
+        },
+    }
+    let own: f64 = std.f64.INFINITY
+    let end_tick: u64 = k + EXIT_TICKS
+    let previous: Option<[f32; 3]> = match n.try_body() {
+        .Some(b) => .Some(search.Body.from_state(b).position()),
+        .None => .None,
+    }
+    let finished_own = false
+    for j in k..(k + EXIT_TICKS) {
+        let .Some(s0) = n.try_body() else {
+            own = std.f64.INFINITY
+            end_tick = j
+            finished_own = true
+            break
+        }
+        let c = next_control(mut controls, j, search.Body.from_state(s0), i, end, has_drive, drive)
+        n.step(c)
+        let .Some(s1) = n.try_body() else {
+            own = std.f64.INFINITY
+            end_tick = j + 1
+            finished_own = true
+            break
+        }
+        let body = search.Body.from_state(s1)
+        if goal.touched(n, body, previous) is .Some(tm) {
+            own = tm.to_f64()
+            end_tick = j + 1
+            finished_own = true
+            break
+        }
+        previous = .Some(body.position())
+    }
+    if !finished_own {
+        own = match n.try_body() {
+            .Some(b) => route.eta(i, n, search.Body.from_state(b)),
+            .None => std.f64.INFINITY,
+        }
+        end_tick = k + EXIT_TICKS
+    }
+    finish_drive(mut n, mut controls, end_tick, end, i, has_drive, drive)
+    n.restore(crossing_state)
+    (std.f64.min(own, driven), end_tick)
+}
+
+fn judge_route(
+    mut n: engine.session.Session,
+    move controls_in: Vec<engine.session.Controls>,
+    route: Route,
+    span: Span,
+    k0: u64,
+    look: f32,
+    move history_in: History,
+    has_drive: bool,
+    drive: |u64, search.Body, u64, engine.session.Controls| -> engine.session.Controls,
+) -> Judged fails { search.Error } {
+    let controls = move controls_in
+    let history = move history_in
+    let t = if !history.marks.is_empty() {
+        let last_m = history.marks[history.marks.len() - 1]
+        let .Some(tr) = last_m.tracker() else {
+            fail search.Error.new("cannot resume a route from a moment mark")
+        }
+        if tr.times_len() > route.goals.len() {
+            fail search.Error.new("resume mark exceeds the route")
+        }
+        tr
+    } else {
+        let tr = Tracker {}
+        if n.try_body() is .Some(b) {
+            tr.observe(route, n, search.Body.from_state(b))
+        }
+        tr
+    }
+    let stop = walk_route(mut n, route, mut t, mut history, span, k0, mut controls, has_drive, drive)
+    let end_body = match n.try_body() {
+        .Some(b) => search.Body.from_state(b),
+        .None => search.Body {},
+    }
+    let score = match stop {
+        .Lost => route.lost(t),
+        _ => route.rank(t, n, end_body),
+    }
+    let scored_until = span.until
+    if stop is .Reached(k) {
+        match route.exit {
+            .Some(goal) => {
+                let (exit_ms, until_k) = judge_exit(
+                    mut n,
+                    route,
+                    goal,
+                    mut controls,
+                    span.end,
+                    k,
+                    look,
+                    t,
+                    mut history.marks,
+                    history.trail.len(),
+                    has_drive,
+                    drive,
+                )
+                scored_until = until_k
+                if score is .Route { times, total, eta_ms, kmh, faster, key, presses, .. } {
+                    score = Score.Route {
+                        times: times.clone(),
+                        total,
+                        eta_ms,
+                        kmh,
+                        exit_ms: .Some(exit_ms),
+                        faster: faster.clone(),
+                        key: key - eta_ms + exit_ms,
+                        presses,
+                    }
+                }
+            },
+            .None => {
+                scored_until = k
+                if has_drive {
+                    for j in k..span.end {
+                        let _ = next_control(mut controls, j, end_body, route.goals.len(), span.end, has_drive, drive)
+                    }
+                }
+            },
+        }
+    }
+    history.finish(move controls, score, search.tricks.Events {}, end_body, scored_until)
+}
+
+pub fn judge_ready_with_drive(
+    mut n: engine.session.Session,
+    move line: run.Run,
+    target: Target,
+    span: Span,
+    look: f32,
+    move resume: Option<Resume>,
+    has_drive: bool,
+    drive: |u64, search.Body, u64, engine.session.Controls| -> engine.session.Controls,
+) -> Judged fails { search.Error } {
+    let k0_res = try line.tick(n.race_ms())
+    let k0 = match k0_res {
+        .Ok(v) => v,
+        .Err(e) => fail search.Error.new(e.message),
+    }
+    if k0 > span.end {
+        fail search.Error.new("the span must lie ahead of the start state")
+    }
+    if n.try_body().is_none() {
+        fail search.Error.new("cannot judge a line without a car")
+    }
+    if has_drive && line.controls.len() < span.end {
+        fail search.Error.new("the line must cover the edit range")
+    }
+    let history = History.resume(move resume, k0)?
+    let j = match target {
+        .Moment { aim, at_ms } => {
+            let at_res = try line.tick(at_ms)
+            let at = match at_res {
+                .Ok(v) => v,
+                .Err(e) => fail search.Error.new(e.message),
+            }
+            if k0 > at {
+                fail search.Error.new("the moment precedes the start state")
+            }
+            judge_moment(mut n, move line.controls, aim, k0, at, span, move history, has_drive, drive)?
+        },
+        .Route(route) => {
+            judge_route(mut n, move line.controls, route, span, k0, look, move history, has_drive, drive)?
+        },
+    }
+    pad_controls(mut j.controls, span.until)
+    j
+}
+
+pub fn judge_ready(
+    mut n: engine.session.Session,
+    line: run.Run,
+    target: Target,
+    span: Span,
+    look: f32,
+    resume: Option<Resume>,
+) -> Judged fails { search.Error } {
+    judge_ready_with_drive(mut n, line.clone(), target, span, look, resume.clone(), false, |_, _, _, c| c)?
+}
+
+pub fn judge(
+    mut n: engine.session.Session,
+    line: run.Run,
+    target: Target,
+    span: Span,
+    look: f32,
+    resume: Option<Resume>,
+) -> Judged fails { search.Error } {
+    target.validate()?
+    span.validate(line.t0)?
+    if !std.f32.is_finite(look) || look < 0.0 {
+        fail search.Error.new("invalid look distance")
+    }
+    if resume is .Some(r) {
+        if !r.marks.is_empty() {
+            n.restore(r.marks[r.marks.len() - 1].state)
+        }
+    }
+    judge_ready(mut n, line, target, span, look, resume)?
+}
+
+test "invalid_targets_fail_before_driving" {
+    let route = Route {
+        goals: [search.goal.Goal.Point([0.0, 0.0, 0.0], 1.0)],
+        conditions: [],
+        judges: [],
+        exit: .None,
+        fields: .None,
+    }
+    assert (try route.validate()).is_ok()
+    route.judges = [Judge.Time, Judge.Speed]
+    assert (try route.validate()).is_err()
+    route.judges = [Judge.Both(std.f64.NAN)]
+    assert (try route.validate()).is_err()
+    route.judges.clear()
+    route.conditions.push(search.goal.Conditions { pitch: .Some([30.0f32, 10.0]), ..search.goal.Conditions {} })
+    assert (try route.validate()).is_err()
+    let aim = search.aim.Aim.fastest()
+    aim.conditions.push(search.aim.Condition.Inside([1.0, 1.0, 1.0], [0.0, 0.0, 0.0]))
+    assert (try Target.Moment { aim, at_ms: 50 }.validate()).is_err()
+}
+
+test "invalid_ranges_and_empty_resumes_are_errors" {
+    let valid = Span { from: 1, end: 2, until: 3 }
+    assert (try valid.validate(0)).is_ok()
+    assert (try Span { from: 3, end: 2, until: 3 }.validate(0)).is_err()
+    assert (try Span { from: 1, end: 4, until: 3 }.validate(0)).is_err()
+    assert (try Span { from: 1, end: 2, until: std.u64.MAX }.validate(0)).is_err()
+    assert (try History.resume(.Some(Resume { marks: [], trail: [] }), 0)).is_err()
+}

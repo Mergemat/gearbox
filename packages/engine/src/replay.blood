@@ -1,0 +1,86 @@
+namespace engine.replay
+
+const STRIDE: u64 = 8
+const MAX_STATES: u64 = 32
+
+pub struct CachedEntry {
+    pub tick: u64 = 0,
+    pub state: engine.session.Savestate = engine.session.Savestate {},
+}
+
+pub struct ReplayCache {
+    pub origin_id: u64 = 0,
+    pub seed: Option<u32> = .None,
+    pub controls: Vec<engine.session.Controls> = [],
+    pub states: Vec<CachedEntry> = [],
+}
+
+pub fn ReplayCache.reach(
+    mut cache: ReplayCache,
+    mut session: engine.session.Session,
+    origin: engine.session.Savestate,
+    seed: Option<u32>,
+    controls: [engine.session.Controls],
+) -> engine.session.Savestate {
+    let end = controls.len()
+    if cache.seed != seed || cache.origin_id != origin.id || origin.id == 0 {
+        cache.states.clear()
+        cache.controls.clear()
+        cache.seed = seed
+        cache.origin_id = origin.id
+    }
+
+    let common: u64 = 0
+    while common < cache.controls.len() && common < end {
+        if controls[common].bits() != cache.controls[common].bits() {
+            break
+        }
+        common = common + 1
+    }
+    while !cache.states.is_empty() && cache.states[cache.states.len() - 1].tick > common {
+        let _ = try cache.states.pop()
+    }
+    let start: u64 = 0
+    if !cache.states.is_empty() {
+        let last_idx = cache.states.len() - 1
+        start = cache.states[last_idx].tick
+        if start == end {
+            let result = cache.states[last_idx].state.clone()
+            session.restore(result)
+            return result
+        }
+        session.restore(cache.states[last_idx].state)
+    } else {
+        session.restore(origin)
+    }
+
+    session.seed = seed
+    cache.controls.truncate(common)
+    let ci = common
+    while ci < end {
+        cache.controls.push(controls[ci])
+        ci = ci + 1
+    }
+    let tick = start
+    while tick < end {
+        session.step(cache.controls[tick])
+        let next = tick + 1
+        if (next == common || (next % STRIDE) == 0)
+            && next < end
+            && (end - next) < MAX_STATES * STRIDE
+        {
+            cache.remember(next, move session.save())
+        }
+        tick = tick + 1
+    }
+    let result = session.save()
+    cache.remember(end, move result.clone())
+    result
+}
+
+fn ReplayCache.remember(mut cache: ReplayCache, tick: u64, move state: engine.session.Savestate) {
+    if cache.states.len() == MAX_STATES {
+        let _ = try cache.states.remove(0)
+    }
+    cache.states.push(CachedEntry { tick, state: move state })
+}

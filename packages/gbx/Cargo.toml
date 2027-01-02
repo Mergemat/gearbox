@@ -2,20 +2,17 @@
 name = "gearbox-gbx"
 edition.workspace = true
 version.workspace = true
-description = "Trackmania GBX files: maps, replays, ghosts and their inputs"
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
 publish = false
+description = "Thin Rust FFI bridge to Blood gbx package"
 
 [dependencies]
 anyhow = "1"
-flate2 = "1"
-lzokay-native = "0.2"
-serde = { version = "1", features = ["derive"] }
-zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+gearbox-ffi = { path = "../ffi" }
 
 [lints]
 workspace = true

@@ -1,0 +1,307 @@
+namespace engine.collision.narrow.convex
+
+const TINY: f32 = 1.0e-10
+const MAX_EDGES: u64 = 64
+
+pub fn unit(v: engine.math.Vec3) -> engine.math.Vec3 {
+    let l2 = v.y * v.y + v.x * v.x + v.z * v.z
+    if l2 > TINY && std.f32.MAX > l2 { v.scale(1.0 / std.f32.sqrt(l2)) } else { v }
+}
+
+pub fn contacts(
+    ellipsoid: engine.collision.EllipsoidShape,
+    a_ref: engine.ids.EntryId,
+    a: engine.collision.Surface,
+    shape: engine.static_world.Convex,
+    b_ref: engine.ids.EntryId,
+    b: engine.collision.Surface,
+    mut out: engine.collision.ContactList,
+) {
+    hull(ellipsoid, a_ref, a, shape, shape.material, b_ref, b, mut out)
+}
+
+@overflow(wrap)
+pub fn hull(
+    ellipsoid: engine.collision.EllipsoidShape,
+    a_ref: engine.ids.EntryId,
+    a: engine.collision.Surface,
+    shape: engine.static_world.Convex,
+    material: u16,
+    b_ref: engine.ids.EntryId,
+    b: engine.collision.Surface,
+    mut out: engine.collision.ContactList,
+) {
+    let radii = ellipsoid.radii
+    let frame = unit_frame(ellipsoid, a, b)
+    let normals = frame.0
+    let local = frame.1
+    if shape.faces.is_empty() {
+        assert false
+    }
+    let behind: u64 = 0
+    let nearest_dist: f32 = std.f32.MIN
+    let nearest_normal = engine.math.Vec3.new(1.0 / radii.z, 1.0 / radii.z, 1.0 / radii.z)
+    let edges: [[u32; 2]; 64] = [[0u32, 0u32]; 64]
+    let edge_count: u64 = 0
+    let fi: u64 = 0
+    while fi < shape.faces.len() {
+        let face = shape.faces[fi]
+        let normal = unit(normals.mul_vec(face.normal))
+        let start = face.start.to_u64()
+        let count = face.count.to_u64()
+        let previous_id = shape.indices[start]
+        let point = local.transform_point(shape.vertices[previous_id.to_u64()])
+        let distance = -normal.dot(point)
+        if distance > 1.0 {
+            fi = fi + 1
+            continue
+        }
+        if 0.0 > distance {
+            behind = behind + 1
+            if distance >= nearest_dist {
+                nearest_dist = distance
+                nearest_normal = normal
+            }
+            fi = fi + 1
+            continue
+        }
+        let projected = engine.math.Vec3.new(
+            0.0 + normal.x * (-distance),
+            0.0 + normal.y * (-distance),
+            0.0 + normal.z * (-distance),
+        )
+        let has_outside = false
+        let out_id: u32 = 0
+        let out_prev: u32 = 0
+        let out_side: f32 = 0.0
+        let k = count
+        while k > 0 {
+            k = k - 1
+            let id = shape.indices[start + k]
+            let next = local.transform_point(shape.vertices[id.to_u64()])
+            let edge = unit(point.sub(next))
+            let side = (edge.z * normal.x - edge.x * normal.z) * (projected.y - next.y)
+                + (edge.y * normal.z - edge.z * normal.y) * (projected.x - next.x)
+                + (edge.x * normal.y - edge.y * normal.x) * (projected.z - next.z)
+            if side > 0.0 {
+                has_outside = true
+                out_id = id
+                out_prev = previous_id
+                out_side = side
+                break
+            }
+            previous_id = id
+            point = next
+        }
+        if has_outside {
+            if 1.0 > out_side {
+                let lo = if out_id < out_prev { out_id } else { out_prev }
+                let hi = if out_id > out_prev { out_id } else { out_prev }
+                let edge_pair: [u32; 2] = [lo, hi]
+                if edge_count < MAX_EDGES && !contains_edge(edges[0..edge_count], edge_pair) {
+                    edges[edge_count] = edge_pair
+                    edge_count = edge_count + 1
+                }
+            }
+            fi = fi + 1
+            continue
+        }
+        emit(
+            ellipsoid,
+            a_ref,
+            a,
+            material,
+            b_ref,
+            mut out,
+            normal.neg(),
+            engine.math.Vec3.scale_l(1.0 - distance, normal),
+            projected,
+            true,
+        )
+        return
+    }
+    if behind == shape.faces.len() {
+        emit(
+            ellipsoid,
+            a_ref,
+            a,
+            material,
+            b_ref,
+            mut out,
+            nearest_normal.neg(),
+            engine.math.Vec3.scale_l(1.0 - nearest_dist, nearest_normal),
+            engine.math.Vec3.scale_l(-nearest_dist, nearest_normal),
+            true,
+        )
+        return
+    }
+    if closest_edge(shape, local, edges[0..edge_count]) is .Some(pair) {
+        let best = pair.0
+        let point = pair.1
+        emit(
+            ellipsoid,
+            a_ref,
+            a,
+            material,
+            b_ref,
+            mut out,
+            point,
+            engine.math.Vec3.scale_l(std.f32.sqrt(best) - 1.0, unit(point)),
+            point,
+            false,
+        )
+    }
+}
+
+@overflow(wrap)
+fn contains_edge(edges: [[u32; 2]], target: [u32; 2]) -> bool {
+    let i: u64 = 0
+    while i < edges.len() {
+        if edges[i][0] == target[0] && edges[i][1] == target[1] {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+fn unit_frame(
+    ellipsoid: engine.collision.EllipsoidShape,
+    a: engine.collision.Surface,
+    b: engine.collision.Surface,
+) -> (engine.math.Mat3, engine.math.Iso) {
+    let radii = ellipsoid.radii
+    let at = a.iso.rot
+    let bt = b.iso.rot
+    let arr: [f32; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let k: u64 = 0
+    while k < 9 {
+        let r = k / 3
+        let c = k % 3
+        let x = at.rows[0].at(r) * bt.rows[0].at(c)
+        let y = at.rows[1].at(r) * bt.rows[1].at(c)
+        let z = at.rows[2].at(r) * bt.rows[2].at(c)
+        let xy = if c == 0 || (r == 2 && c == 1) { y + x } else { x + y }
+        arr[k] = (xy + z) * radii.at(r)
+        k = k + 1
+    }
+    let normals = engine.math.Mat3.from_array(arr)
+    let local = a.iso.inv_mul(b.iso)
+    let row: u64 = 0
+    while row < 3 {
+        let inv = 1.0 / radii.at(row)
+        local.rot.rows[row] = local.rot.rows[row].scale(inv)
+        local.pos.set(row, local.pos.at(row) * inv)
+        row = row + 1
+    }
+    (normals, local)
+}
+
+@overflow(wrap)
+fn closest_edge(
+    shape: engine.static_world.Convex,
+    local: engine.math.Iso,
+    edges: [[u32; 2]],
+) -> Option<(f32, engine.math.Vec3)> {
+    let has_closest = false
+    let closest_pt = engine.math.VEC3_ZERO
+    let best: f32 = std.f32.MAX
+    let idx: u64 = 0
+    while idx < edges.len() {
+        let e = edges[idx]
+        let a = local.transform_point(shape.vertices[e[0].to_u64()])
+        let b = local.transform_point(shape.vertices[e[1].to_u64()])
+        let center = b.add(a).scale(0.5)
+        let edge = b.sub(a)
+        let l2 = edge.y * edge.y + edge.x * edge.x + edge.z * edge.z
+        let dir = engine.math.VEC3_ZERO
+        let half: f32 = 0.0
+        if l2 > TINY && std.f32.MAX > l2 {
+            let len = std.f32.sqrt(l2)
+            dir = edge.scale(1.0 / len)
+            half = len * 0.5
+        } else {
+            assert false
+        }
+        let seg = segment_distance(center, dir, half, engine.math.VEC3_ZERO)
+        let distance = seg.0
+        let t = seg.1
+        if distance > 1.0 {
+            idx = idx + 1
+            continue
+        }
+        if !(distance >= best) {
+            best = distance
+            closest_pt = dir.scale(t).add(center)
+            has_closest = true
+        }
+        idx = idx + 1
+    }
+    if has_closest {
+        .Some((best, closest_pt))
+    } else {
+        .None
+    }
+}
+
+fn emit(
+    ellipsoid: engine.collision.EllipsoidShape,
+    a_ref: engine.ids.EntryId,
+    a: engine.collision.Surface,
+    material: u16,
+    b_ref: engine.ids.EntryId,
+    mut out: engine.collision.ContactList,
+    normal: engine.math.Vec3,
+    penetration: engine.math.Vec3,
+    point: engine.math.Vec3,
+    face: bool,
+) {
+    let radii = ellipsoid.radii
+    let world = a.iso.compose(engine.math.Iso.diagonal(radii, engine.math.VEC3_ZERO))
+    let normals = a.iso.rot.mul_mat(engine.math.Mat3.diagonal(engine.math.Vec3.new(1.0 / radii.x, 1.0 / radii.y, 1.0 / radii.z)))
+    let world_normal = engine.math.Vec3.new(
+        normal.y * normals.rows[0].y + normal.x * normals.rows[0].x + normal.z * normals.rows[0].z,
+        normal.y * normals.rows[1].y + normal.x * normals.rows[1].x + normal.z * normals.rows[1].z,
+        normal.y * normals.rows[2].y + normal.x * normals.rows[2].x + normal.z * normals.rows[2].z,
+    )
+    let l2 = world_normal.dot(world_normal)
+    if l2 > TINY && std.f32.MAX > l2 {
+        world_normal = world_normal.scale(1.0 / std.f32.sqrt(l2))
+    }
+    out.take_with(|mut contact: engine.collision.Contact| -> () {
+        contact.a = .Some(a_ref)
+        contact.b = .Some(b_ref)
+        contact.material_a = ellipsoid.material
+        contact.material_b = material
+        contact.normal = world_normal.neg()
+        contact.face_normal = world_normal.neg()
+        let displacement = penetration
+        contact.penetration = engine.math.Vec3.new(
+            displacement.y * world.rot.rows[0].y
+                + displacement.x * world.rot.rows[0].x
+                + displacement.z * world.rot.rows[0].z,
+            displacement.y * world.rot.rows[1].y
+                + displacement.x * world.rot.rows[1].x
+                + displacement.z * world.rot.rows[1].z,
+            displacement.y * world.rot.rows[2].y
+                + displacement.x * world.rot.rows[2].x
+                + displacement.z * world.rot.rows[2].z,
+        )
+        contact.point = world.transform_point(point)
+        contact.flags.set(engine.collision.CONTACT_FLAGS_OTHER_POINT, false)
+        contact.flags.set(engine.collision.CONTACT_FLAGS_FACE, face)
+    })
+}
+
+pub fn segment_distance(
+    center: engine.math.Vec3,
+    dir: engine.math.Vec3,
+    half: f32,
+    point: engine.math.Vec3,
+) -> (f32, f32) {
+    let delta = point.sub(center)
+    let t = delta.y * dir.y + delta.x * dir.x + delta.z * dir.z
+    let t = if -half > t { -half } else { engine.math.minss(half, t) }
+    let v = point.sub(dir.scale(t).add(center))
+    (v.y * v.y + v.x * v.x + v.z * v.z, t)
+}

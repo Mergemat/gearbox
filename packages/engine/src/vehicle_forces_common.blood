@@ -1,0 +1,247 @@
+namespace engine.vehicle.forces
+
+pub const KMH: f32 = 3.6
+pub const EPS: f32 = 0.00001
+pub const TINY: f32 = 1.0e-10
+pub const PEDAL_THRESHOLD: f32 = 0.1
+pub const PI: f32 = std.f32.PI
+pub const HALF_TURN_DEGREES: f32 = 180.0
+pub const MS_PER_SECOND: f32 = 1000.0
+pub const PIVOT_UP_THRESHOLD: f32 = 0.75
+pub const DIRECTION_DEAD_ZONE: f32 = 2.0
+pub const AMPLIFIED_EFFECT_SCALE: f32 = 1.3333334
+
+@derive(Copy, Eq, Show)
+pub enum PedalMode {
+    Free,
+    Cut,
+    Full,
+    Reserved,
+}
+
+@inline
+pub fn PedalMode.from_code(code: u8) -> PedalMode {
+    match code & 3 {
+        0 => PedalMode.Free,
+        1 => PedalMode.Cut,
+        2 => PedalMode.Full,
+        _ => PedalMode.Reserved,
+    }
+}
+
+@inline
+pub fn PedalMode.to_u8(m: PedalMode) -> u8 {
+    match m {
+        .Free => 0,
+        .Cut => 1,
+        .Full => 2,
+        .Reserved => 3,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PivotState {
+    Idle,
+    Armed,
+    Turning,
+    Retiring,
+    Other(u32),
+}
+
+@inline
+pub fn PivotState.from_code(code: u32) -> PivotState {
+    match code {
+        0 => PivotState.Idle,
+        1 => PivotState.Armed,
+        2 => PivotState.Turning,
+        3 => PivotState.Retiring,
+        _ => PivotState.Other(code),
+    }
+}
+
+@inline
+pub fn PivotState.code(s: PivotState) -> u32 {
+    match s {
+        .Idle => 0,
+        .Armed => 1,
+        .Turning => 2,
+        .Retiring => 3,
+        .Other(c) => c,
+    }
+}
+
+@inline
+pub fn PivotState.uses_pivot_rpm(s: PivotState) -> bool {
+    match s {
+        .Armed | .Turning => true,
+        _ => false,
+    }
+}
+
+const NEGATIVE_DRAG_SCALE: f32 = -0.25
+const POSITIVE_DRAG_SCALE: f32 = 0.19999999
+const SPEED_DRAG_SCALE: f32 = 0.15
+
+@inline
+pub fn asym_scale(x: f32) -> f32 {
+    if x >= 0.0 { x * POSITIVE_DRAG_SCALE } else { -x * NEGATIVE_DRAG_SCALE }
+}
+
+@inline
+pub fn sign_one(x: f32) -> f32 {
+    if (std.f32.to_bits(x) >> 31) != 0 { -1.0 } else { 1.0 }
+}
+
+@inline
+pub fn clamp01(x: f32) -> f32 {
+    if x >= 0.0 { engine.math.minss(x, 1.0) } else { 0.0 }
+}
+
+pub fn timed_ramp(now: u32, duration: u32, start: u32, base: f32, up: bool) -> f32 {
+    let sign: f32 = if up { 1.0 } else { -1.0 }
+    let x = (engine.numeric.wrap_sub_u32(now, start).to_f32() * sign) / duration.to_f32() + base
+    if x < 0.0 {
+        return 0.0
+    }
+    if 1.0 <= x { 1.0 } else { x }
+}
+
+pub fn speed_drag(velocity: engine.math.Vec3, x: f32, y: f32, speed_scale: f32, body_scale: f32) -> engine.math.Vec3 {
+    let vx = velocity.x
+    let vy = velocity.y
+    let vz = velocity.z
+    let fourth_root = std.f32.sqrt(std.f32.sqrt(vx * vx + vy * vy + vz * vz))
+    let response = fourth_root * speed_scale * std.f32.sqrt(std.f32.abs(x)) * x
+    let clamped = if response >= -1.0 { engine.math.minss(response, 0.0) } else { -1.0 }
+    let scale = y * body_scale + clamped * SPEED_DRAG_SCALE
+    engine.math.Vec3.new(vx * scale, vy * scale, vz * scale)
+}
+
+@inline
+pub fn vehicle_pivot_state(v: engine.vehicle.Vehicle) -> PivotState {
+    PivotState.from_code(v.pivot_state)
+}
+
+@inline
+pub fn vehicle_set_pivot_state(mut v: engine.vehicle.Vehicle, state: PivotState) {
+    v.pivot_state = state.code()
+}
+
+@inline
+pub fn vehicle_effect_mode_is(v: engine.vehicle.Vehicle, mode: PedalMode) -> bool {
+    PedalMode.from_code(v.forced_effect_flags.to_u8()) == mode
+        || PedalMode.from_code(v.effect_flags) == mode
+}
+
+@inline
+pub fn vehicle_effect_mode_is_free(v: engine.vehicle.Vehicle) -> bool {
+    (v.forced_effect_flags.to_u8() & 3) == 0 && (v.effect_flags & 3) == 0
+}
+
+@inline
+pub fn vehicle_has_effect_flag(v: engine.vehicle.Vehicle, bit: u8) -> bool {
+    ((v.forced_effect_flags.to_u8() | v.effect_flags) & bit) != 0
+}
+
+@inline
+pub fn vehicle_any_wheel_contact(v: engine.vehicle.Vehicle) -> bool {
+    v.wheels[0].contact != 0
+        || v.wheels[1].contact != 0
+        || v.wheels[2].contact != 0
+        || v.wheels[3].contact != 0
+}
+
+@inline
+pub fn vehicle_maximum_level(v: engine.vehicle.Vehicle) -> u32 {
+    let forced = (v.forced_effect_flags >> 4) & 3
+    let current = v.boost_maximum_level
+    if current < forced { forced } else { current }
+}
+
+@inline
+pub fn vehicle_level(v: engine.vehicle.Vehicle) -> u32 {
+    let flags = v.forced_effect_flags
+    if (flags & 0x30) == 0 {
+        v.boost_level
+    } else if (flags & 0x40) != 0 {
+        2
+    } else {
+        1
+    }
+}
+
+@inline
+pub fn vehicle_level_consistent(v: engine.vehicle.Vehicle) -> bool {
+    vehicle_maximum_level(v) != 2 || vehicle_level(v) == 2
+}
+
+@inline
+pub fn vehicle_level_power(v: engine.vehicle.Vehicle, tuning: engine.vehicle.Tuning) -> f32 {
+    let exponent = ((v.forced_effect_flags >> 7) & 3).to_f32()
+    let power = engine.math.fast_exp2(engine.math.fast_log2(tuning.level_power_base) * exponent)
+        * v.level_power_scale
+    if power >= tuning.level_power_minimum {
+        engine.math.minss(power, 1.0)
+    } else {
+        tuning.level_power_minimum
+    }
+}
+
+pub fn vehicle_steer_angle(v: engine.vehicle.Vehicle, tuning: engine.vehicle.Tuning, velocity: engine.math.Vec3) -> f32 {
+    let k = std.f32.abs(velocity.z) * tuning.steering_angle_speed_scale + tuning.steering_angle_constant
+    let angle: f32 = if EPS > k { 0.0 } else { engine.math.asin(1.0 / k) }
+    if vehicle_has_effect_flag(v, 8) { 0.0 } else { -v.steering * angle }
+}
+
+pub fn vehicle_update_grip_meter(mut v: engine.vehicle.Vehicle, recovery_ms: u32, minimum: f32, dt: f32) {
+    let q = v.quat
+    let rot_v = engine.math.Quat.new(q.w, -q.x, -q.y, -q.z).rotate(v.vel)
+    let x = rot_v.x
+    let y = rot_v.y
+    let z = rot_v.z
+    let sq = y * y + x * x + z * z
+    if sq > TINY && std.f32.MAX > sq {
+        let inv = 1.0 / std.f32.sqrt(sq)
+        x = x * inv
+        y = y * inv
+        z = z * inv
+    }
+    let rate = dt / recovery_ms.to_f32()
+    let r = if v.controls.gas > PEDAL_THRESHOLD {
+        let d = std.f32.abs(y * 0.0 + x * 0.0 + z) - 0.5
+        d + d
+    } else {
+        rate + v.grip_meter
+    }
+    v.grip_meter = if r >= minimum { engine.math.minss(r, 1.0) } else { minimum }
+}
+
+pub fn tuning_slope_factors(tuning: engine.vehicle.Tuning, direction: engine.math.Vec3) -> (f32, f32) {
+    let x = direction.x
+    let y = direction.y
+    let z = direction.z
+    let sq = x * x + y * y + z * z
+    if TINY >= sq {
+        return (1.0, 1.0)
+    }
+    let n = std.f32.abs(y / std.f32.sqrt(sq))
+    let g_lo = tuning.grip_slope_lower
+    let g_hi = tuning.grip_slope_upper
+    let grip: f32 = if g_lo > n {
+        0.0
+    } else if n > g_hi {
+        1.0
+    } else {
+        1.0 - engine.math.sincos((n - g_lo) / (g_hi - g_lo) * std.f32.PI * 0.5).1
+    }
+    let t_lo = tuning.thrust_slope_lower
+    let t_hi = tuning.thrust_slope_upper
+    let thrust: f32 = if t_lo > n {
+        0.0
+    } else if !(n > t_hi) {
+        1.0 - engine.math.sincos((n - t_lo) / (t_hi - t_lo) * std.f32.PI * 0.5).1
+    } else {
+        1.0
+    }
+    (grip, thrust)
+}

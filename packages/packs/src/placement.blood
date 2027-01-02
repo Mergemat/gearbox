@@ -1,0 +1,280 @@
+namespace packs.placement
+
+pub const CELL: [f32; 3] = [32.0, 8.0, -64.0]
+
+@derive(Copy, Eq, Show)
+pub struct Iso {
+    pub q: [f32; 4],
+    pub p: [f32; 3],
+}
+
+pub fn dir_rotation(dir: u32) -> u32 {
+    match dir {
+        0 => 0,
+        1 => 3,
+        2 => 2,
+        3 => 1,
+        _ => std.u32.MAX,
+    }
+}
+
+@overflow(wrap)
+pub fn quarter_turn(k: u32) -> [f32; 9] {
+    let t: [f32; 4] = [1.0, 0.0, -1.0, 0.0]
+    let c = t[(k & 3).to_u64()]
+    let s = t[((k - 1) & 3).to_u64()]
+    [c, 0.0, s, 0.0, 1.0, 0.0, -s, 0.0, c]
+}
+
+pub fn grid_location(coord: [i32; 3], dir: u32, size: [u32; 3]) -> ([f32; 9], [f32; 3]) {
+    grid_location_cell(CELL, coord, dir, size)
+}
+
+pub fn grid_location_cell(cell: [f32; 3], coord: [i32; 3], dir: u32, size: [u32; 3]) -> ([f32; 9], [f32; 3]) {
+    let fx = cell[0]
+    let fy = cell[1]
+    let y0 = cell[2]
+    let fz = fx
+    let px = coord[0].to_f32() * fx
+    let pz = coord[2].to_f32() * fz
+    let py = coord[1].to_f32() * fy + y0
+    let x = px
+    let z = pz
+    match dir {
+        1 => {
+            x = size[2].to_u64().to_f32() * fx + px
+        },
+        2 => {
+            x = size[0].to_u64().to_f32() * fx + px
+            z = size[2].to_u64().to_f32() * fz + pz
+        },
+        3 => {
+            z = size[0].to_u64().to_f32() * fx + pz
+        },
+        _ => {},
+    }
+    (quarter_turn(dir_rotation(dir)), [x, py, z])
+}
+
+pub fn rotation_quat(r: [f32; 9]) -> [f32; 4] {
+    packs.reader_math.matrix_to_quat_values(r)
+}
+
+pub fn quat_mul(b: [f32; 4], p: [f32; 4]) -> [f32; 4] {
+    let bw = b[0]
+    let bx = b[1]
+    let by = b[2]
+    let bz = b[3]
+    let w = p[0]
+    let x = p[1]
+    let y = p[2]
+    let z = p[3]
+    [
+        w * bw - ((x * bx + y * by) + z * bz),
+        ((w * bx + x * bw) + z * by) - y * bz,
+        ((w * by + y * bw) + x * bz) - z * bx,
+        ((w * bz + z * bw) + y * bx) - x * by,
+    ]
+}
+
+pub fn quat_rotate(v: [f32; 3], q: [f32; 4]) -> [f32; 3] {
+    let vx = v[0]
+    let vy = v[1]
+    let vz = v[2]
+    let w = q[0]
+    let qx = q[1]
+    let qy = q[2]
+    let qz = q[3]
+    let a = (vz * qy - vy * qz) + vx * w
+    let b = (vx * qz - qx * vz) + w * vy
+    let c = (qx * vy - vx * qy) + w * vz
+    let ox = c * qy - b * qz
+    let oy = a * qz - c * qx
+    let oz = b * qx - a * qy
+    [(ox + ox) + vx, (oy + oy) + vy, (oz + oz) + vz]
+}
+
+pub fn compose(block: Iso, part: Iso) -> Iso {
+    let q = quat_mul(block.q, part.q)
+    let r = quat_rotate(part.p, block.q)
+    Iso { q, p: [r[0] + block.p[0], r[1] + block.p[1], r[2] + block.p[2]] }
+}
+
+pub fn transform(t: Iso) -> [u32; 12] {
+    let r = packs.reader_math.quat_matrix(t.q)
+    let out: [u32; 12] = [0u32; 12]
+    for i in 0..9u64 {
+        out[i] = std.f32.to_bits(r[i])
+    }
+    for i in 0..3u64 {
+        out[9 + i] = std.f32.to_bits(t.p[i])
+    }
+    out
+}
+
+pub fn grid_iso(coord: [i32; 3], dir: u32, size: [u32; 3]) -> Iso {
+    let (r, p) = grid_location(coord, dir, size)
+    Iso { q: rotation_quat(r), p }
+}
+
+pub const IDENTITY: Iso = Iso { q: [1.0, 0.0, 0.0, 0.0], p: [0.0, 0.0, 0.0] }
+
+pub fn angles_quat(a: f32, b: f32, c: f32) -> [f32; 4] {
+    packs.reader_math.angles_quat(a, b, c)
+}
+
+@derive(Copy, Eq, Show)
+pub struct VariantOffset {
+    pub pos: [f32; 3] = [0.0, 0.0, 0.0],
+    pub deg: [f32; 3] = [0.0, 0.0, 0.0],
+}
+
+pub fn VariantOffset.default() -> VariantOffset {
+    VariantOffset { pos: [0.0, 0.0, 0.0], deg: [0.0, 0.0, 0.0] }
+}
+
+pub fn free_iso(pos: [f32; 3], angles: [f32; 3]) -> Iso {
+    free_iso_variant(pos, angles, VariantOffset.default())
+}
+
+pub fn free_iso_variant(pos: [f32; 3], angles: [f32; 3], v: VariantOffset) -> Iso {
+    let (r, p) = free_location_variant(pos, angles, v)
+    Iso { q: rotation_quat(r), p }
+}
+
+pub fn free_location_variant(pos: [f32; 3], angles: [f32; 3], v: VariantOffset) -> ([f32; 9], [f32; 3]) {
+    let q = angles_quat(angles[0], angles[1], angles[2])
+    let l = (packs.reader_math.quat_matrix(q), pos)
+    if variant_applies(v) {
+        compose_iso(variant_transform(v), l)
+    } else {
+        l
+    }
+}
+
+pub fn variant_transform(v: VariantOffset) -> ([f32; 9], [f32; 3]) {
+    let pi: f32 = 3.1415927
+    let o: [f32; 9] = [0.0; 9]
+    let (s1, c1) = packs.reader_math.sincos_precise((v.deg[0] * pi) / 180.0)
+    o[4] = c1
+    o[5] = -s1
+    o[7] = s1
+    o[8] = c1
+    o[0] = 1.0
+    let (s2, c2) = packs.reader_math.sincos_precise((v.deg[1] * pi) / 180.0)
+    let n2 = -s2
+    o[6] = c2 * 0.0 + n2
+    let o0 = s2 * 0.0 + c2
+    o[0] = o0
+    let o1 = s1 * s2 + c2 * 0.0
+    o[1] = o1
+    o[7] = s1 * c2 + n2 * 0.0
+    let o2 = c1 * s2 + 0.0 * c2
+    o[2] = o2
+    o[8] = c1 * c2 + 0.0 * n2
+    let (s3, c3) = packs.reader_math.sincos_precise((v.deg[2] * pi) / 180.0)
+    let n3 = -s3
+    o[0] = o0 * c3 + n3 * 0.0
+    o[3] = o[3] * c3 + o0 * s3
+    let r4 = o[4]
+    let r5 = o[5]
+    o[4] = r4 * c3 + o1 * s3
+    o[1] = r4 * n3 + o1 * c3
+    o[5] = r5 * c3 + o2 * s3
+    o[2] = r5 * n3 + o2 * c3
+    (o, v.pos)
+}
+
+pub fn compose_iso(a: ([f32; 9], [f32; 3]), b: ([f32; 9], [f32; 3])) -> ([f32; 9], [f32; 3]) {
+    let ar = a.0
+    let ap = a.1
+    let br = b.0
+    let bp = b.1
+    let a0 = ar[0]
+    let a1 = ar[1]
+    let a2 = ar[2]
+    let a3 = ar[3]
+    let a4 = ar[4]
+    let a5 = ar[5]
+    let a6 = ar[6]
+    let a7 = ar[7]
+    let a8 = ar[8]
+    let r: [f32; 9] = [
+        a3 * br[1] + a0 * br[0] + a6 * br[2],
+        a4 * br[1] + a1 * br[0] + a7 * br[2],
+        a5 * br[1] + a2 * br[0] + a8 * br[2],
+        a3 * br[4] + a0 * br[3] + a6 * br[5],
+        a4 * br[4] + a1 * br[3] + a7 * br[5],
+        a5 * br[4] + a2 * br[3] + a8 * br[5],
+        a3 * br[7] + a0 * br[6] + a6 * br[8],
+        a4 * br[7] + a1 * br[6] + a7 * br[8],
+        a5 * br[7] + a2 * br[6] + a8 * br[8],
+    ]
+    let p: [f32; 3] = [
+        br[1] * ap[1] + ap[0] * br[0] + br[2] * ap[2] + bp[0],
+        br[4] * ap[1] + ap[0] * br[3] + br[5] * ap[2] + bp[1],
+        br[7] * ap[1] + br[6] * ap[0] + br[8] * ap[2] + bp[2],
+    ]
+    (r, p)
+}
+
+fn exceeds_variant_eps(x: f32) -> bool {
+    let ax = std.f32.abs(x)
+    let m = if ax > 1.0 { ax } else { 1.0 }
+    ax > m * 0.00001
+}
+
+pub fn variant_applies(v: VariantOffset) -> bool {
+    for i in 0..3u64 {
+        if exceeds_variant_eps(v.pos[i]) || exceeds_variant_eps(v.deg[i]) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn grid_iso_variant(coord: [i32; 3], dir: u32, size: [u32; 3], v: VariantOffset) -> Iso {
+    grid_iso_in(CELL, .None, coord, dir, size, v)
+}
+
+pub fn grid_iso_in(
+    cell: [f32; 3],
+    loc: Option<([f32; 9], [f32; 3])>,
+    coord: [i32; 3],
+    dir: u32,
+    size: [u32; 3],
+    v: VariantOffset,
+) -> Iso {
+    let (r, p) = grid_location_in(cell, loc, coord, dir, size, v)
+    Iso { q: rotation_quat(r), p }
+}
+
+pub fn grid_location_in(
+    cell: [f32; 3],
+    loc: Option<([f32; 9], [f32; 3])>,
+    coord: [i32; 3],
+    dir: u32,
+    size: [u32; 3],
+    v: VariantOffset,
+) -> ([f32; 9], [f32; 3]) {
+    let l = grid_location_cell(cell, coord, dir, size)
+    if loc is .Some(outer) {
+        l = compose_iso(l, outer)
+    }
+    if variant_applies(v) {
+        compose_iso(variant_transform(v), l)
+    } else {
+        l
+    }
+}
+
+pub fn transform_matrix(l: ([f32; 9], [f32; 3])) -> [u32; 12] {
+    let out: [u32; 12] = [0u32; 12]
+    for i in 0..9u64 {
+        out[i] = std.f32.to_bits(l.0[i])
+    }
+    for i in 0..3u64 {
+        out[9 + i] = std.f32.to_bits(l.1[i])
+    }
+    out
+}

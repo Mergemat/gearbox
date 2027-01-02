@@ -1,0 +1,295 @@
+namespace engine.vehicle.before
+
+@derive(Copy, Eq, Show)
+pub struct Scratch {
+    pub last_inertia: engine.math.Mat3 = engine.math.Mat3 {
+        rows: [engine.math.VEC3_ZERO, engine.math.VEC3_ZERO, engine.math.VEC3_ZERO],
+    },
+}
+
+@derive(Copy, Eq, Show)
+pub struct WaypointEvent {
+    pub tick: u32 = 0,
+    pub tag: u8 = 0,
+    pub vehicle: u32 = 0,
+    pub last_inertia: engine.math.Mat3 = engine.math.MAT3_IDENTITY,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Options {
+    pub fast: bool = false,
+    pub recent_event_duration: u32 = 0,
+    pub zone_source: bool = false,
+    pub pending: u32 = 0,
+    pub registration: Option<engine.dyna.BodyParams> = .None,
+}
+
+pub fn update_zones(has_manager_source: bool, has_arena_source: bool) {
+    assert !(has_manager_source && has_arena_source)
+}
+
+pub fn set_body_enabled(
+    mut world: engine.world.World,
+    mut state: engine.world.State,
+    manager: u64,
+    mut dyna: engine.dyna.Dyna,
+    mut vehicle: engine.vehicle.Vehicle,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    body_model: engine.dyna.DynaModel,
+    enabled: bool,
+    registration: Option<engine.dyna.BodyParams>,
+) {
+    let flags = vehicle.body_enabled
+    if enabled == engine.vehicle.BodyFlags.new(flags).enabled() {
+        return
+    }
+    vehicle.body_enabled = engine.vehicle.BodyFlags.new(flags).with_enabled(enabled).raw
+    if !enabled {
+        disable_body(mut world, mut state, manager, mut dyna, mut vehicle)
+        return
+    }
+    if vehicle.body != std.u32.MAX {
+        return
+    }
+    let params = match registration {
+        .Some(p) => p,
+        .None => engine.dyna.BodyParams {
+            model: body_model,
+            item: vehicle.item,
+            ..engine.dyna.BodyParams.default()
+        },
+    }
+    if params.item is .Some(id) {
+        let pose = engine.math.Iso.from_quat_pos(vehicle.quat, vehicle.pos)
+        let idx = id.index()
+        state.dynamic_item[idx].iso = pose
+        state.dynamic_item[idx].quat = vehicle.quat
+        state.dynamic_item[idx].pos = vehicle.pos
+    }
+    params.forces = engine.dyna.ForceModels.Vehicle
+    vehicle.auxiliary_body = 0
+    vehicle.item = params.item
+    let pose = engine.math.Iso.from_quat_pos(vehicle.quat, vehicle.pos)
+    let handle = engine.collision.with_dyna_collision(mut world, mut state, manager, |mut dc| -> engine.dyna.BodyHandle {
+        dyna.register(params, pose, mut dc)
+    })
+    vehicle.body = handle.raw
+    let slot = dyna.body_slot(handle)
+    dyna.bodies[slot].record.coefficient = vehicle.gravity
+    vehicle.world_inverse_inertia = engine.vehicle.spawn.post_product(
+        engine.vehicle.spawn.transpose_product(pose.rot, geometry.local_inverse_inertia),
+        pose.rot,
+    )
+    assert tuning.model_kind != 13
+    registration_events(mut state, vehicle, tuning)
+}
+
+fn disable_body(
+    mut world: engine.world.World,
+    mut state: engine.world.State,
+    manager: u64,
+    mut dyna: engine.dyna.Dyna,
+    mut vehicle: engine.vehicle.Vehicle,
+) {
+    if vehicle.body == std.u32.MAX {
+        return
+    }
+    assert vehicle.auxiliary_body == 0
+    let handle = engine.dyna.BodyHandle.new(vehicle.body)
+    engine.collision.with_dyna_collision(mut world, mut state, manager, |mut dc| -> () {
+        dyna.remove(handle, mut dc)
+    })
+    vehicle.body = std.u32.MAX
+}
+
+fn registration_events(
+    mut state: engine.world.State,
+    vehicle: engine.vehicle.Vehicle,
+    tuning: engine.vehicle.Tuning,
+) {
+    let vehicle_blocked_layers: u32 = 16424
+    let items: [Option<engine.ids.DynamicItemId>; 4] = [
+        vehicle.item,
+        vehicle.auxiliary_items[0],
+        vehicle.auxiliary_items[1],
+        vehicle.item2,
+    ]
+    let limit = vehicle.collision_items_len.to_u64()
+    let count = if limit < 4 { limit } else { 4 }
+    for i in 0..count {
+        let .Some(id) = items[i] else { continue }
+        let idx = id.index()
+        state.dynamic_item[idx].blocked_layers = vehicle_blocked_layers
+        let mk = tuning.model_kind
+        assert mk != 9
+        let receives_triggers = mk <= 6 || mk == 11 || (mk >= 13 && mk <= 15)
+        if receives_triggers {
+            state.dynamic_item[idx].receives_triggers = true
+        }
+    }
+}
+
+pub fn wheel_transforms(
+    mut state: engine.world.State,
+    vehicle: engine.vehicle.Vehicle,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+) {
+    let .Some(sid) = vehicle.shape else { return }
+    let .Some(instance) = sid.compound() else { return }
+    let inst_idx = instance.index()
+    let indices: [u32; 4] = [
+        vehicle.wheel_transform_0,
+        vehicle.wheel_transform_1,
+        vehicle.wheel_transform_2,
+        vehicle.wheel_transform_3,
+    ]
+    for wheel in 0..geometry.wheels.len() {
+        let definition = geometry.wheels[wheel]
+        let offset = -vehicle.wheels[wheel].suspension_length
+        let zero = offset * 0.0
+        let point = engine.math.Vec3.new(
+            zero + definition.anchor.x,
+            definition.anchor.y + tuning.suspension_anchor_offset + offset,
+            zero + definition.anchor.z,
+        )
+        if indices[wheel] != std.u32.MAX {
+            state.compound_instance[inst_idx].transforms[indices[wheel].to_u64()] =
+                engine.math.Iso.new(engine.math.MAT3_IDENTITY, point)
+        }
+    }
+}
+
+pub fn before_dyna(
+    mut world: engine.world.World,
+    mut state: engine.world.State,
+    manager: u64,
+    mut dyna: engine.dyna.Dyna,
+    mut vehicle: engine.vehicle.Vehicle,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    body_model: engine.dyna.DynaModel,
+    tick: u32,
+    record_events: bool,
+    mut events: Vec<engine.vehicle.step.Event>,
+    mut scratch: Scratch,
+    options: Options,
+) {
+    if options.zone_source {
+        update_zones(true, true)
+    }
+    if !options.fast {
+        engine.vehicle.vis.vehicle_vis(
+            mut vehicle,
+            dyna,
+            tuning,
+            geometry,
+            engine.vehicle.vis.VisMeta { tick, recent_event_duration: options.recent_event_duration },
+            0,
+        )
+    }
+    let frozen = vehicle.frozen_until != std.u32.MAX && tick <= vehicle.frozen_until
+    let phase = engine.race.countdown.ControlFlags.new(vehicle.control_flags).phase()
+    let parked = phase == engine.race.countdown.ControlPhase.Forced
+        || phase == engine.race.countdown.ControlPhase.Locked
+    assert vehicle.zone_mode == 0 || vehicle.zone_mode == 3
+    set_body_enabled(
+        mut world,
+        mut state,
+        manager,
+        mut dyna,
+        mut vehicle,
+        tuning,
+        geometry,
+        body_model,
+        !(parked || frozen),
+        options.registration,
+    )
+    assert !(!engine.vehicle.BodyFlags.new(vehicle.body_enabled).enabled() && vehicle.replica != 0)
+    wheel_transforms(mut state, vehicle, tuning, geometry)
+    assert vehicle.attachment == 0
+    if vehicle.body != std.u32.MAX {
+        refresh_body(mut dyna, mut vehicle, geometry, mut scratch)
+    }
+    input_rate_limit(vehicle)
+    assert vehicle.pending_event == 0
+    waypoint_event(mut vehicle, tick, record_events, mut events, scratch)
+    let value0 = (vehicle.controls.brake - 0.0) * 255.0
+    let value = if value0 >= 0.0 { engine.math.minss(value0, 255.0) } else { 0.0 }
+    brake_history_advance(mut vehicle.brake_history)
+    let cursor = vehicle.brake_history.cursor.to_u64()
+    vehicle.brake_history.samples[cursor] = engine.math.cvtt(value).to_u8()
+    assert options.pending == 0
+    assert vehicle.auxiliary_body == 0
+    if vehicle.item is .Some(id) {
+        state.dynamic_item[id.index()].blocked_layers = 0
+    }
+}
+
+fn refresh_body(
+    mut dyna: engine.dyna.Dyna,
+    mut vehicle: engine.vehicle.Vehicle,
+    geometry: engine.vehicle.ForceGeometry,
+    mut scratch: Scratch,
+) {
+    let handle = engine.dyna.BodyHandle.new(vehicle.body)
+    let slot = dyna.body_slot(handle)
+    dyna.bodies[slot].record.coefficient = vehicle.gravity
+    let pose = engine.math.Iso.from_quat_pos(vehicle.quat, vehicle.pos)
+    dyna.set_state(
+        handle,
+        engine.dyna.BodyState {
+            rot: pose.rot,
+            pos: pose.pos,
+            quat: vehicle.quat,
+            vel: vehicle.vel,
+            ang_vel: vehicle.ang_vel,
+        },
+    )
+    vehicle.world_inverse_inertia = engine.vehicle.integrate.world_inertia(pose.rot, geometry.local_inverse_inertia)
+    let inverse = dyna.body(handle).model.inverse_inertia_matrix
+    scratch.last_inertia = engine.vehicle.integrate.world_inertia(pose.rot, inverse)
+    dyna.set_diagonal(handle, scratch.last_inertia)
+}
+
+fn waypoint_event(
+    mut vehicle: engine.vehicle.Vehicle,
+    tick: u32,
+    record_events: bool,
+    mut events: Vec<engine.vehicle.step.Event>,
+    scratch: Scratch,
+) {
+    let flags = engine.vehicle.race_flags.RaceFlags.new(vehicle.flags)
+    if !flags.has_waypoints() {
+        return
+    }
+    vehicle.flags = flags.clear_waypoints().raw
+    if engine.vehicle.race_flags.RaceFlags.new(vehicle.flags).contains(engine.vehicle.race_flags.MUTED)
+        || vehicle.tag == std.u8.MAX
+    {
+        return
+    }
+    if record_events {
+        events.push(engine.vehicle.step.Event.Waypoint(WaypointEvent {
+            tick,
+            tag: vehicle.tag,
+            vehicle: vehicle.key,
+            last_inertia: scratch.last_inertia,
+        }))
+    }
+}
+
+pub fn input_rate_limit(vehicle: engine.vehicle.Vehicle) {
+    assert vehicle.gear_effect_active == 0
+}
+
+pub fn brake_history_advance(mut h: engine.vehicle.BrakeHistory) {
+    h.cursor = engine.numeric.wrap_add_u32(h.cursor, 1)
+    if h.cursor > 19 {
+        h.cursor = 0
+    }
+    if h.count < 20 {
+        h.count = h.count + 1
+    }
+}

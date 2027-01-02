@@ -1,0 +1,92 @@
+namespace engine.vehicle.race_flags
+
+@derive(Copy, Eq, Show)
+pub struct RaceFlags {
+    pub raw: u32 = 0,
+}
+
+pub const PLAYER: RaceFlags = RaceFlags { raw: 1 }
+pub const PASSIVE: RaceFlags = RaceFlags { raw: 2 }
+pub const MUTED: RaceFlags = RaceFlags { raw: 4 }
+pub const ACTIVE: RaceFlags = RaceFlags { raw: 8 }
+pub const STEP: RaceFlags = RaceFlags { raw: 16 }
+pub const FINISHED: RaceFlags = RaceFlags { raw: 0x100 }
+pub const PLAYER_STEP: RaceFlags = RaceFlags { raw: 0x2000 }
+pub const GHOST: RaceFlags = RaceFlags { raw: 0x4000 }
+pub const GHOST_RESPONSE: RaceFlags = RaceFlags { raw: 0x10000 }
+
+const WAYPOINTS: u32 = 0xe0
+const TRANSIENT_STEP: u32 = 122907
+
+@inline
+pub fn RaceFlags.new(raw: u32) -> RaceFlags { RaceFlags { raw } }
+
+@inline
+pub fn RaceFlags.has_waypoints(f: RaceFlags) -> bool {
+    (f.raw & WAYPOINTS) != 0
+}
+
+@inline
+pub fn RaceFlags.clear_waypoints(f: RaceFlags) -> RaceFlags {
+    RaceFlags { raw: f.raw & ((WAYPOINTS | FINISHED.raw) ^ std.u32.MAX) }
+}
+
+@inline
+pub fn RaceFlags.contains(f: RaceFlags, flags: RaceFlags) -> bool {
+    (f.raw & flags.raw) == flags.raw
+}
+
+@inline
+pub fn RaceFlags.set(mut f: RaceFlags, flags: RaceFlags, enabled: bool) {
+    if enabled {
+        f.raw = f.raw | flags.raw
+    } else {
+        f.raw = f.raw & (flags.raw ^ std.u32.MAX)
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn RaceFlags.count_waypoint(f: RaceFlags, finish: bool) -> RaceFlags {
+    RaceFlags {
+        raw: ((f.raw + 0x20u32) & WAYPOINTS)
+            | (if finish { FINISHED.raw } else { 0u32 })
+            | (f.raw & ((WAYPOINTS | FINISHED.raw) ^ std.u32.MAX)),
+    }
+}
+
+@inline
+pub fn RaceFlags.begin(f: RaceFlags) -> RaceFlags {
+    RaceFlags {
+        raw: (f.raw & ((PLAYER.raw | PASSIVE.raw | MUTED.raw | GHOST.raw) ^ std.u32.MAX))
+            | ACTIVE.raw
+            | STEP.raw,
+    }
+}
+
+@inline
+pub fn RaceFlags.reset_step(f: RaceFlags) -> RaceFlags {
+    RaceFlags { raw: f.raw & (TRANSIENT_STEP ^ std.u32.MAX) }
+}
+
+@inline
+pub fn RaceFlags.reset(f: RaceFlags) -> RaceFlags {
+    RaceFlags {
+        raw: f.raw & ((MUTED.raw | WAYPOINTS | FINISHED.raw | GHOST_RESPONSE.raw) ^ std.u32.MAX),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct InputFlags {
+    pub raw: u32 = 0,
+}
+
+const INPUT_TRANSIENT: InputFlags = InputFlags { raw: 3 }
+
+@inline
+pub fn InputFlags.new(raw: u32) -> InputFlags { InputFlags { raw } }
+
+@inline
+pub fn InputFlags.cleared(f: InputFlags) -> InputFlags {
+    InputFlags { raw: f.raw & (INPUT_TRANSIENT.raw ^ std.u32.MAX) }
+}

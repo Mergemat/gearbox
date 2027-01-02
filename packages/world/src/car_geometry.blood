@@ -1,0 +1,186 @@
+namespace world.car
+
+const GAMEPLAY_ID_MASK: u16 = 65280
+
+fn primitive(source: packs.surface.SurfNode, mut state: engine.world.State) -> engine.ids.ShapeId fails { world.Error } {
+    let material: u16 = 0
+    let dir = source.gameplay_main_dir ?? [0.0f32, 0.0, 1.0]
+    if std.f32.to_bits(dir[0]) != std.f32.to_bits(0.0f32)
+        || std.f32.to_bits(dir[1]) != std.f32.to_bits(0.0f32)
+        || std.f32.to_bits(dir[2]) != std.f32.to_bits(1.0f32)
+    {
+        fail world.Error.new("unsupported car primitive gameplay direction")
+    }
+    match source.surf {
+        .Sphere { radius, material: archived } => {
+            let result = engine.ids.ShapeId.Sphere(engine.ids.SphereId { raw: state.sphere_shape.len().to_u32() })
+            let m: u16 = match archived {
+                .Some(id) => id.to_u16(),
+                .None => material,
+            }
+            state.sphere_shape.push(engine.collision.SphereShape { radius, material: m })
+            result
+        },
+        .Ellipsoid { size, material: archived } => {
+            let result = engine.ids.ShapeId.Ellipsoid(engine.ids.EllipsoidId { raw: state.ellipsoid_shape.len().to_u32() })
+            let m: u16 = match archived {
+                .Some(id) => id.to_u16(),
+                .None => material,
+            }
+            state.ellipsoid_shape.push(engine.collision.EllipsoidShape {
+                radii: engine.math.Vec3.from_array(size),
+                material: m,
+            })
+            result
+        },
+        _ => fail world.Error.new("unsupported car compound child kind ${source.kind}"),
+    }
+}
+
+pub fn build_compound(source: packs.surface.SurfNode, mut state: engine.world.State) -> engine.ids.ShapeId fails { world.Error } {
+    let .Compound { surfs, locs, joints } = source.surf else {
+        fail world.Error.new("unsupported non-compound car collision")
+    }
+    if surfs.len() != locs.len() || surfs.len() != joints.len() {
+        fail world.Error.new("unsupported car compound child/transform/joint counts")
+    }
+    let children: Vec<engine.ids.ShapeId> = Vec.with_capacity(surfs.len())
+    for child in surfs {
+        children.push(primitive(child, mut state)?)
+    }
+    let locations: Vec<engine.math.Iso> = Vec.with_capacity(locs.len())
+    for l in locs {
+        locations.push(engine.math.Iso.from_array(l))
+    }
+    let main_dir = match source.gameplay_main_dir {
+        .Some(d) => engine.math.Vec3.from_array(d),
+        .None => engine.math.Vec3.new(0.0, 0.0, 1.0),
+    }
+    let result = engine.ids.ShapeId.Owned(engine.ids.OwnedShapeId { raw: state.owned_shape.len().to_u32() })
+    state.owned_shape.push(engine.static_world.Shape {
+        main_dir,
+        geometry: engine.static_world.Geometry.Compound(engine.static_world.Compound {
+            children,
+            locations,
+            joints: joints.clone(),
+            tree: engine.static_world.Tree {},
+        }),
+    })
+    result
+}
+
+pub fn instance_compound(
+    base: engine.ids.ShapeId,
+    move transforms: Vec<engine.math.Iso>,
+    move tags: Vec<u64>,
+    mut state: engine.world.State,
+) -> engine.ids.ShapeId {
+    let result = engine.ids.ShapeId.Compound(engine.ids.CompoundInstanceId { raw: state.compound_instance.len().to_u32() })
+    state.compound_instance.push(engine.collision.CompoundInstance { base, transforms, tags })
+    result
+}
+
+fn set_wheel(
+    shape: engine.ids.ShapeId,
+    wheel: engine.vehicle.WheelDefinition,
+    material: u8,
+    mut state: engine.world.State,
+) fails { world.Error } {
+    match shape {
+        .Sphere(id) => {
+            let idx = id.raw.to_u64()
+            state.sphere_shape[idx].radius = wheel.radius
+            state.sphere_shape[idx].material = (state.sphere_shape[idx].material & GAMEPLAY_ID_MASK) | material.to_u16()
+        },
+        .Ellipsoid(id) => {
+            let idx = id.raw.to_u64()
+            state.ellipsoid_shape[idx].radii = engine.math.Vec3.new(wheel.contact_radius, wheel.radius, wheel.radius)
+            state.ellipsoid_shape[idx].material = (state.ellipsoid_shape[idx].material & GAMEPLAY_ID_MASK) | material.to_u16()
+        },
+        _ => fail world.Error.new("unsupported wheel collision primitive"),
+    }
+}
+
+pub fn prepare_geometry(
+    source: packs.car_model.CarModel,
+    tuning: engine.vehicle.Tuning,
+    mut wheels: Vec<engine.vehicle.WheelDefinition>,
+    mut state: engine.world.State,
+) -> (engine.ids.ShapeId, engine.ids.ShapeId) fails { world.Error } {
+    let .Some(surface) = source.collision.surface.surf else {
+        fail world.Error.new("empty car collision surface")
+    }
+    let original = build_compound(surface, mut state)?
+    let prepared = build_compound(surface, mut state)?
+    let .Some(skeleton) = source.collision.skeleton else {
+        fail world.Error.new("car collision without skeleton")
+    }
+    for w in source.wheels {
+        let found = false
+        for nm in skeleton.names {
+            if nm == w.name {
+                found = true
+                break
+            }
+        }
+        if !found {
+            fail world.Error.new("wheel absent from car skeleton")
+        }
+    }
+    let .Owned(oid) = prepared else {
+        fail world.Error.new("car compound reference")
+    }
+    let shape_index = oid.raw.to_u64()
+    state.owned_shape[shape_index].main_dir = engine.math.Vec3.new(0.0, 0.0, 1.0)
+    let .Compound(base) = state.owned_shape[shape_index].geometry.clone() else {
+        fail world.Error.new("unsupported car compound base")
+    }
+    if base.joints.is_empty() {
+        fail world.Error.new("unsupported car collision without skeleton joints")
+    }
+    let transforms: Vec<engine.math.Iso> = []
+    let tags: Vec<u64> = []
+    for index in 0..base.joints.len() {
+        let joint_i = base.joints[index]
+        if joint_i < 0 {
+            fail world.Error.new("unsupported negative car skeleton joint")
+        }
+        let joint = joint_i.to_u64()
+        if joint >= skeleton.names.len() {
+            fail world.Error.new("car joint absent from skeleton names")
+        }
+        if joint >= skeleton.transforms.len() {
+            fail world.Error.new("car joint absent from skeleton transforms")
+        }
+        let name = skeleton.names[joint]
+        let raw_t = skeleton.transforms[joint]
+        let arr: [f32; 12] = [0.0f32; 12]
+        for k in 0..12u64 {
+            arr[k] = std.f32.from_bits(raw_t[k])
+        }
+        transforms.push(engine.math.Iso.from_array(arr))
+        let wheel_idx: Option<u64> = .None
+        for wi in 0..source.wheels.len() {
+            if source.wheels[wi].name == name {
+                wheel_idx = .Some(wi)
+                break
+            }
+        }
+        match wheel_idx {
+            .Some(wi) => {
+                tags.push(wi)
+                wheels[wi].transform_index = .Some(index)
+                set_wheel(base.children[index], wheels[wi], tuning.wheel_surface, mut state)?
+            },
+            .None => {
+                tags.push(engine.static_world.NO_CHILD_TAG)
+            },
+        }
+    }
+    let template = instance_compound(prepared, move transforms, move tags, mut state)
+    (original, template)
+}
+
+pub fn shape_bounds(shape: engine.ids.ShapeId, world: engine.world.World, state: engine.world.State) -> engine.math.Aabb {
+    engine.shape.local_box(world, state, shape)
+}

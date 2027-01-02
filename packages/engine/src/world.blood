@@ -1,0 +1,28 @@
+namespace engine.world
+
+pub struct World {
+    pub statics: engine.static_world.StaticWorld = engine.static_world.StaticWorld {},
+    pub water: engine.world_water.Water = engine.world_water.Water {},
+    pub gate_record: Vec<engine.race.GateRecord> = [],
+    pub box_shape: Vec<engine.collision.BoxShape> = [],
+}
+
+pub fn World.default() -> World {
+    World {}
+}
+
+pub struct State {
+    pub owned_shape: Vec<engine.static_world.Shape> = [],
+    pub compound_instance: Vec<engine.collision.CompoundInstance> = [],
+    pub scene: Vec<engine.arena.Scene> = [],
+    pub collision_world: Vec<engine.collision.CollisionWorld> = [],
+    pub dynamic_item: Vec<engine.collision.DynamicItem> = [],
+    pub continuous_entry: Vec<engine.collision.ContinuousEntry> = [],
+    pub shape_entry: Vec<engine.collision.ShapeEntry> = [],
+    pub sphere_shape: Vec<engine.collision.SphereShape> = [],
+    pub ellipsoid_shape: Vec<engine.collision.EllipsoidShape> = [],
+}
+
+pub fn State.default() -> State {
+    State {}
+}

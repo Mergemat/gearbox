@@ -1,0 +1,121 @@
+namespace engine.vehicle.forces
+
+const ADHESION_NS_PER_MS: i64 = 1000000
+
+pub fn angle_from_up_reached(
+    vehicle: engine.vehicle.Vehicle,
+    tuning: engine.vehicle.Tuning,
+    enabled: bool,
+) -> (bool, f32) {
+    if tuning.adhesion_angle_enabled == 0 || !enabled {
+        return (false, 1.0)
+    }
+    let nx = vehicle.adhesion_normal_x
+    let ny = vehicle.adhesion_normal_y
+    let nz = vehicle.adhesion_normal_z
+    let squared = ny * ny + nx * nx + nz * nz
+    if squared > TINY && std.f32.MAX > squared {
+        let inverse = 1.0 / std.f32.sqrt(squared)
+        nx = nx * inverse
+        ny = ny * inverse
+        nz = nz * inverse
+    }
+    let angle = engine.math.acos(nx * 0.0 + ny + nz * 0.0)
+    let limit = tuning.adhesion_angle_degrees * std.f32.PI / HALF_TURN_DEGREES
+    (!(limit > angle), angle)
+}
+
+pub fn set_gravity(
+    mut vehicle: engine.vehicle.Vehicle,
+    mut dyna: engine.dyna.Dyna,
+    step: ForceStep,
+    gravity: f32,
+) {
+    vehicle.gravity = gravity
+    if vehicle.body != std.u32.MAX {
+        body_set_gravity(mut dyna, step, gravity)
+    }
+}
+
+pub fn surface_adhesion(
+    mut vehicle: engine.vehicle.Vehicle,
+    mut dyna: engine.dyna.Dyna,
+    step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    mut grip_slope: f32,
+    mut thrust_slope: f32,
+) -> (SurfaceResponse, SurfaceFactors, bool) {
+    let gravity_scale = clamp01(vehicle.gravity_scale * geometry.gravity_scale)
+    if vehicle.vehicle_effect_active != 0 {
+        gravity_scale = gravity_scale * vehicle.vehicle_effect_gravity
+    }
+    if vehicle.gravity_effect_active != 0 {
+        gravity_scale = gravity_scale * vehicle.gravity_effect_scale
+    }
+    let contact = vehicle_any_wheel_contact(vehicle)
+    let state = body_state(dyna, step)
+    let damping: f32 = if contact { 0.0 } else { -tuning.air_linear_drag }
+    body_add_force(mut dyna, step, engine.math.Vec3.new(damping * state.vel.x, damping * state.vel.y, damping * state.vel.z))
+    let gravity = (if contact { tuning.ground_gravity } else { tuning.air_gravity }) * gravity_scale
+    set_gravity(mut vehicle, mut dyna, step, gravity)
+    let (response, factors, normal, cls, any) = average_surfaces(vehicle, dyna, step, tuning, geometry)
+    if any {
+        vehicle.adhesion_class = cls
+        vehicle.adhesion_normal_x = normal.x
+        vehicle.adhesion_normal_y = normal.y
+        vehicle.adhesion_normal_z = normal.z
+        vehicle.adhesion_contact_time = step.time_ns.to_u64()
+    }
+    if tuning.adhesion_enabled != 0 {
+        apply_adhesion(mut vehicle, mut dyna, step, tuning, geometry, gravity, mut grip_slope, mut thrust_slope)
+    }
+    (response, factors, any)
+}
+
+@overflow(wrap)
+fn apply_adhesion(
+    mut vehicle: engine.vehicle.Vehicle,
+    mut dyna: engine.dyna.Dyna,
+    step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    gravity: f32,
+    mut grip_slope: f32,
+    mut thrust_slope: f32,
+) {
+    let last_contact = vehicle.adhesion_contact_time.to_i64()
+    let recent = last_contact != -1 && ((tuning.adhesion_hold_ms.to_i64() * ADHESION_NS_PER_MS) + last_contact) > step.time_ns
+    let forward = step.local_velocity.z
+    let lateral = step.local_velocity.x
+    let horizontal_speed = std.f32.sqrt(lateral * lateral + forward * forward) * KMH
+    let mass = geometry.mass
+    let (reached, angle) = angle_from_up_reached(vehicle, tuning, recent)
+    let normal = engine.math.Vec3.new(vehicle.adhesion_normal_x, vehicle.adhesion_normal_y, vehicle.adhesion_normal_z)
+    let cls = vehicle.adhesion_class
+    if reached && cls == 0 {
+        let response = tuning.adhesion_by_angle.eval(angle * HALF_TURN_DEGREES / std.f32.PI)
+        let force0 = response * ((-mass * gravity) * tuning.adhesion_force_scale)
+        let force = force0 * tuning.adhesion_by_forward_speed.eval(forward * KMH)
+        body_add_force(mut dyna, step, engine.math.Vec3.new(force * normal.x, force * normal.y, force * normal.z))
+    }
+    if recent && cls != 0 {
+        let negative_mass = -mass
+        let strength = (negative_mass * gravity) * tuning.adhesion_force_scale
+        let force = engine.math.Vec3.new(normal.x * strength, normal.y * strength, normal.z * strength)
+        if cls >= 2 {
+            let response = tuning.adhesion_by_horizontal_speed.eval(horizontal_speed) * negative_mass
+            force = engine.math.Vec3.new(
+                normal.x * response + force.x,
+                normal.y * response + force.y,
+                normal.z * response + force.z,
+            )
+        }
+        set_gravity(mut vehicle, mut dyna, step, gravity * tuning.adhesion_gravity_scale)
+        body_add_force(mut dyna, step, force)
+        grip_slope = 1.0
+        thrust_slope = 1.0
+        let downforce = -tuning.adhesion_downforce.eval(horizontal_speed)
+        body_add_local_force(mut dyna, step, engine.math.Vec3.new(0.0, downforce, 0.0))
+    }
+}

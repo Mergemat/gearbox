@@ -1,0 +1,232 @@
+namespace engine.vehicle.forces
+
+const GROUND_FORCE_SHARE: f32 = 0.5
+const ROLL_REACH: f32 = 3.0
+const ROLL_SURFACE: u8 = 0x0d
+
+pub fn hover_springs(
+    world: engine.world.World,
+    state: engine.world.State,
+    mut vehicle: engine.vehicle.Vehicle,
+    mut dyna: engine.dyna.Dyna,
+    step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+) {
+    for index in 0..geometry.wheels.len() {
+        hover_spring(world, state, mut vehicle, mut dyna, step, tuning, geometry, index)
+        if tuning.hover_side_enabled != 0 {
+            side_push(world, state, vehicle, mut dyna, step, tuning, geometry, index)
+        }
+    }
+}
+
+fn hover_spring(
+    world: engine.world.World,
+    state: engine.world.State,
+    mut vehicle: engine.vehicle.Vehicle,
+    mut dyna: engine.dyna.Dyna,
+    step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    index: u64,
+) {
+    let definition = geometry.wheels[index]
+    if tuning.car_model_kind().clears_hover_suspension() {
+        vehicle.wheels[index].suspension_length = 0.0
+    }
+    let rotation = vehicle.quat
+    let rotated = rotation.rotate(definition.anchor)
+    let origin = rotated.add(vehicle.pos)
+    let direction = rotation.rotate(engine.math.Vec3.new(0.0, -tuning.hover_down_reach, 0.0))
+    let in_water = vehicle.in_water != 0
+    let hit: Option<ForceRayHit> = if in_water {
+        .None
+    } else {
+        force_raycast(world, state, step.manager, step.vehicle_item, origin, direction)
+    }
+    let wheel = vehicle.wheels[index]
+    if !in_water && hit.is_none() {
+        wheel.hover_depth = 0.0
+        wheel.boost_contact = 0
+        wheel.suspension_rate = 0.0
+        vehicle.wheels[index] = wheel
+        return
+    }
+    let fraction: f32 = if in_water {
+        tuning.hover_water_fraction
+    } else {
+        match hit {
+            .Some(h) => h.fraction,
+            .None => 0.0,
+        }
+    }
+    let depth = engine.math.maxss(fraction * tuning.hover_down_reach - definition.radius, 0.0)
+    let rate: f32 = if wheel.boost_contact != 0 { (depth - wheel.hover_depth) / step.dt } else { 0.0 }
+    wheel.hover_depth = depth
+    wheel.suspension_rate = rate
+    wheel.material = 0
+    wheel.surface = 0
+    wheel.boost_contact = if !in_water { 1 } else { 0 }
+    let normal = match hit {
+        .Some(h) => h.normal,
+        .None => engine.math.Vec3.new(0.0, 1.0, 0.0),
+    }
+    wheel.contact_normal_x = normal.x
+    wheel.contact_normal_y = normal.y
+    wheel.contact_normal_z = normal.z
+    vehicle.wheels[index] = wheel
+    let rest = tuning.hover_rest_distance
+    let damping = tuning.mass * tuning.hover_spring_damping * rate
+    let force = engine.math.maxss((rest - depth) / rest, 0.0) * (tuning.mass * tuning.hover_spring_strength) - damping
+    body_add_local_force_at(mut dyna, step, engine.math.Vec3.new(force * 0.0, force, force * 0.0), definition.anchor)
+}
+
+fn side_push(
+    world: engine.world.World,
+    state: engine.world.State,
+    vehicle: engine.vehicle.Vehicle,
+    mut dyna: engine.dyna.Dyna,
+    step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    index: u64,
+) {
+    let definition = geometry.wheels[index]
+    let velocity = body_local_point_velocity(dyna, step, definition.anchor)
+    let side = std.f32.abs(velocity.x) * tuning.hover_side_speed_reach
+    let rotation = vehicle.quat
+    let origin = rotation.rotate(definition.anchor).add(vehicle.pos)
+    let outward: f32 = if 0.0 > definition.anchor.x { -1.0 } else { 1.0 }
+    let inward: f32 = if 0.0 > definition.anchor.x { 1.0 } else { -1.0 }
+    let direction = rotation.rotate(engine.math.Vec3.new(outward * side, 0.0, 0.0))
+    if force_raycast(world, state, step.manager, step.vehicle_item, origin, direction).is_some() {
+        let speed = -((inward * velocity.x + velocity.y * 0.0) + velocity.z * 0.0)
+        let force = tuning.hover_side_velocity.eval(speed)
+        body_add_local_force(mut dyna, step, engine.math.Vec3.new(force * inward, force * 0.0, force * 0.0))
+    }
+    let reach = outward * tuning.hover_side_reach
+    let dir2 = rotation.rotate(engine.math.Vec3.new(reach, 0.0, 0.0))
+    if force_raycast(world, state, step.manager, step.vehicle_item, origin, dir2) is .Some(hit) {
+        let distance = hit.fraction * tuning.hover_side_reach
+        let force_mag = tuning.hover_side_distance.eval(distance) * GROUND_FORCE_SHARE
+        let force = engine.math.Vec3.new(force_mag * inward, force_mag * 0.0, force_mag * 0.0)
+        body_add_local_force_at(mut dyna, step, force, definition.anchor)
+        body_add_local_force(mut dyna, step, force)
+    }
+}
+
+pub fn ground_pull(
+    world: engine.world.World,
+    state: engine.world.State,
+    mut vehicle: engine.vehicle.Vehicle,
+    mut dyna: engine.dyna.Dyna,
+    step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    scale: f32,
+) {
+    let maximum_level = vehicle_maximum_level(vehicle)
+    let push = maximum_level != 2 || !vehicle_any_wheel_contact(vehicle)
+    for index in 0..geometry.wheels.len() {
+        let definition = geometry.wheels[index]
+        if push {
+            let force = (if maximum_level == 2 { 1.0 } else { scale }) * tuning.ground_pull_downforce
+            if vehicle.in_water != 0 {
+                force = force * tuning.ground_pull_water_scale
+            }
+            body_add_local_force_at(mut dyna, step, engine.math.Vec3.new(0.0, force, 0.0), definition.anchor)
+        }
+        if vehicle_any_wheel_contact(vehicle) && vehicle.in_water == 0 {
+            continue
+        }
+        let rotation = vehicle.quat
+        let origin = rotation.rotate(definition.anchor).add(vehicle.pos)
+        let direction = rotation.rotate(engine.math.Vec3.new(0.0, -tuning.ground_pull_reach, 0.0))
+        let .Some(hit) = force_raycast(world, state, step.manager, step.vehicle_item, origin, direction) else {
+            vehicle.wheels[index].ground_pull_distance = 0.0
+            vehicle.ground_pull_begin = 0
+            continue
+        }
+        ground_response(mut vehicle, mut dyna, step, tuning, geometry, index, hit, scale)
+        if hit.surface == ROLL_SURFACE {
+            ground_roll(mut vehicle, mut dyna, step, tuning, hit)
+        }
+    }
+}
+
+fn ground_response(
+    mut vehicle: engine.vehicle.Vehicle,
+    mut dyna: engine.dyna.Dyna,
+    step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    index: u64,
+    hit: ForceRayHit,
+    scale: f32,
+) {
+    if vehicle.ground_pull_begin == 0 {
+        vehicle.ground_pull_begin = step.tick
+    }
+    let distance = engine.math.maxss(hit.fraction * tuning.ground_pull_reach, 0.0)
+    let wheel = vehicle.wheels[index]
+    let nearest = wheel.ground_pull_distance
+    if nearest == 0.0 || distance > nearest {
+        wheel.ground_pull_distance = distance
+        nearest = distance
+    }
+    vehicle.wheels[index] = wheel
+    let speed_response = tuning.ground_pull_by_speed.eval(vehicle.vel.y * KMH)
+    let normal_y = std.f32.abs(hit.normal.y)
+    let zero = normal_y * 0.0
+    let distance_response = tuning.ground_pull_by_distance.eval(distance / nearest)
+    let up = distance_response * (speed_response * tuning.ground_pull_strength) * GROUND_FORCE_SHARE * normal_y
+    let force = engine.math.Vec3.new(zero, up, zero)
+    body_add_local_force(mut dyna, step, force)
+    body_add_local_force_at(mut dyna, step, force, geometry.wheels[index].anchor)
+    let inverse_rotation = engine.math.Quat.new(vehicle.quat.w, -vehicle.quat.x, -vehicle.quat.y, -vehicle.quat.z)
+    let normal = inverse_rotation.rotate(hit.normal)
+    let elapsed = engine.numeric.wrap_sub_u32(step.tick, vehicle.ground_pull_begin)
+    let time_response = tuning.ground_push_by_time.eval(elapsed.to_f32())
+    let normal_x_zero = normal.x * 0.0
+    let vertical_response = tuning.ground_push_by_vertical_speed.eval(step.local_velocity.y * KMH)
+    let d_resp = tuning.ground_push_by_distance.eval(distance / tuning.ground_pull_reach)
+    let forward_response = tuning.ground_push_by_forward_speed.eval(step.local_velocity.z * KMH)
+    let input = vehicle.controls.gas - vehicle.controls.brake
+    let strength = forward_response * (d_resp * vertical_response) * time_response * scale * input
+    body_add_local_force(
+        mut dyna,
+        step,
+        engine.math.Vec3.new(
+            (normal.z * 0.0 - normal.y * 0.0) * strength,
+            (normal_x_zero - normal.z) * strength,
+            (normal.y - normal_x_zero) * strength,
+        ),
+    )
+}
+
+fn ground_roll(
+    mut vehicle: engine.vehicle.Vehicle,
+    mut dyna: engine.dyna.Dyna,
+    step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+    hit: ForceRayHit,
+) {
+    let steer = vehicle.steering
+    let previous = vehicle.previous_controls.steer
+    let restart = 0.0 > steer * previous || (PEDAL_THRESHOLD > std.f32.abs(previous) && std.f32.abs(steer) > PEDAL_THRESHOLD)
+    let start0 = if restart || (vehicle.ground_roll_begin == std.u32.MAX && std.f32.abs(steer) > PEDAL_THRESHOLD) {
+        vehicle.ground_roll_begin = step.tick
+        step.tick
+    } else {
+        vehicle.ground_roll_begin
+    }
+    let start = if start0 == std.u32.MAX { step.tick } else { start0 }
+    let velocity = vehicle.vel
+    let squared_speed = (velocity.x * velocity.x + velocity.y * velocity.y) + velocity.z * velocity.z
+    let speed_response = tuning.ground_roll_by_speed.eval(std.f32.sqrt(squared_speed) * KMH)
+    let time_response = tuning.ground_roll_by_time.eval(engine.numeric.wrap_sub_u32(step.tick, start).to_f32())
+    let room = engine.math.maxss(ROLL_REACH - hit.fraction * tuning.ground_pull_reach, 0.0)
+    let roll = time_response * steer * speed_response * room / ROLL_REACH
+    body_add_local_torque(mut dyna, step, engine.math.Vec3.new(0.0, 0.0, roll))
+}

@@ -1,0 +1,60 @@
+namespace world.gameplay
+
+const FIRST_RUN: u32 = 0x0100_0000
+const LAP_RUN: u32 = FIRST_RUN + 1
+
+pub fn build_racer(start: u32, landmark: u32, entity: u32) -> engine.race.Racer {
+    let pairs: [[u32; 2]; 4] = [
+        [std.u32.MAX, std.u32.MAX],
+        [0, 0],
+        [std.u32.MAX, std.u32.MAX],
+        [std.u32.MAX, std.u32.MAX],
+    ]
+    let waypoints = engine.race.WaypointState {
+        arrays: [[], []],
+        pairs,
+    }
+    let player = engine.race.Player {
+        previous_input: engine.race.InputState { bits: engine.race.INPUT_BITS_REPLAY, ..engine.race.InputState {} },
+        current_input: engine.race.InputState { bits: engine.race.INPUT_BITS_REPLAY, ..engine.race.InputState {} },
+        landmark,
+        race_start: start,
+        spawned_at: start,
+        window_end: engine.race.NO_RUN,
+        entity,
+        seat_entity: engine.race.NO_ENTITY,
+        override_entity: engine.race.NO_ENTITY,
+        seats: [entity, engine.race.NO_ENTITY, engine.race.NO_ENTITY, engine.race.NO_ENTITY, engine.race.NO_ENTITY, engine.race.NO_ENTITY],
+        start_order: std.u8.MAX,
+        race_run: FIRST_RUN,
+        lap_run: LAP_RUN,
+        ..engine.race.Player { previous_input: engine.race.InputState {}, current_input: engine.race.InputState {} }
+    }
+    engine.race.Racer {
+        player,
+        controller: .Some(engine.race.PlayerController { trigger: landmark, ..engine.race.PlayerController {} }),
+        waypoints: waypoints.clone(),
+        saved_waypoints: waypoints,
+        open_lap: .Some(1u64),
+        closed_lap: .None,
+        timed_events: [engine.race.TimedEvent {}; 8],
+    }
+}
+
+pub fn build_store(start: u32) -> engine.race.Store {
+    engine.race.Store {
+        runs: [
+            engine.race.RaceRun { id: FIRST_RUN, finish: engine.race.NO_RUN, start },
+            engine.race.RaceRun { id: LAP_RUN, finish: engine.race.NO_RUN, start },
+        ],
+        chunks: [],
+        ids: [engine.race.IdSequence {
+            owner: 0,
+            first: 0,
+            second: 0x1_0000,
+            first_limit: std.u16.MAX,
+            second_limit: std.u16.MAX,
+            used: 2,
+        }],
+    }
+}

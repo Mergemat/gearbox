@@ -1,0 +1,136 @@
+namespace packs.crystal_mesh
+
+pub fn position_eq(a: [f32; 3], b: [f32; 3]) -> bool {
+    for i in 0..3u64 {
+        let scale = packs.reader_math.maxss(
+            1.0,
+            packs.reader_math.maxss(std.f32.abs(a[i]), std.f32.abs(b[i])),
+        )
+        if !(scale * 0.00001 >= std.f32.abs(a[i] - b[i])) {
+            return false
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+pub fn grid_hash(p: [i32; 3]) -> u32 {
+    let h: u32 = 12u32 ^ 0x57489862u32
+    for i in 0..3u64 {
+        let k = p[i].to_u32() * 0x5bd1e995u32
+        h = (h * 0x5bd1e995u32) ^ ((k ^ (k >> 24)) * 0x5bd1e995u32)
+    }
+    h = (h ^ (h >> 13)) * 0x5bd1e995u32
+    h ^ (h >> 15)
+}
+
+fn table_size(n: u64) -> u64 {
+    if n * 4 < 33 {
+        return 11
+    }
+    let p = ((n * 4) / 3) | 1
+    while true {
+        let composite = false
+        let d: u64 = 3
+        while d <= p / d {
+            if (p % d) == 0 {
+                composite = true
+                break
+            }
+            d = d + 2
+        }
+        if !composite {
+            break
+        }
+        p = p + 2
+    }
+    p
+}
+
+pub fn weld(positions: [[f32; 3]]) -> (Vec<[f32; 3]>, Vec<u32>) {
+    let size = table_size(positions.len() * 2)
+    let table = Vec.with_capacity<u32>(size)
+    for _ in 0..size {
+        table.push(std.u32.MAX)
+    }
+    let representatives: Vec<[f32; 3]> = []
+    let remap = Vec.with_capacity<u32>(positions.len())
+    for pi in 0..positions.len() {
+        let p = positions[pi]
+        let s0 = p[0] * 1000.0
+        let s1 = p[1] * 1000.0
+        let s2 = p[2] * 1000.0
+        let a = grid_hash([
+            packs.reader_math.cvtt(std.f32.floor(s0)),
+            packs.reader_math.cvtt(std.f32.floor(s1)),
+            packs.reader_math.cvtt(std.f32.floor(s2)),
+        ])
+        let b = grid_hash([
+            packs.reader_math.cvtt(std.f32.floor(s0 + 0.02)),
+            packs.reader_math.cvtt(std.f32.floor(s1 + 0.02)),
+            packs.reader_math.cvtt(std.f32.floor(s2 + 0.02)),
+        ])
+        let hashes: [u32; 2] = [a, b]
+        let hash_count: u64 = if a == b { 1 } else { 2 }
+        let slots: [u64; 2] = [0, 0]
+        let slot_count: u64 = 0
+        let found: Option<u32> = .None
+        for hi in 0..hash_count {
+            let hash = hashes[hi].to_u64()
+            let slot = hash % size
+            let step = (hash % (size - 2)) + 1
+            while table[slot] != std.u32.MAX {
+                let idx = table[slot]
+                if position_eq(representatives[idx.to_u64()], p) {
+                    found = .Some(idx)
+                    break
+                }
+                slot = (slot + step) % size
+            }
+            if found.is_some() {
+                break
+            }
+            slots[slot_count] = slot
+            slot_count = slot_count + 1
+        }
+        let index: u32 = match found {
+            .Some(i) => i,
+            .None => {
+                let idx = representatives.len().to_u32()
+                representatives.push(p)
+                for si in 0..slot_count {
+                    table[slots[si]] = idx
+                }
+                idx
+            },
+        }
+        remap.push(index)
+    }
+    (representatives, remap)
+}
+
+fn len2(p: [f32; 3]) -> f32 {
+    (p[1] * p[1] + p[0] * p[0]) + p[2] * p[2]
+}
+
+pub fn keep_triangle(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> bool {
+    let ab: [f32; 3] = [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
+    let ac: [f32; 3] = [c[0] - a[0], c[1] - a[1], c[2] - a[2]]
+    let bc: [f32; 3] = [c[0] - b[0], c[1] - b[1], c[2] - b[2]]
+    let ab2 = len2(ab)
+    let ac2 = len2(ac)
+    let lengths: [f32; 3] = [std.f32.sqrt(ab2), std.f32.sqrt(ac2), std.f32.sqrt(len2(bc))]
+    let cmp_min: u64 = if lengths[1] < lengths[0] { 1 } else { 0 }
+    let i_min: u64 = if lengths[cmp_min] <= lengths[2] { cmp_min } else { 2 }
+    let cmp_max: u64 = if lengths[0] < lengths[1] { 1 } else { 0 }
+    let i_max: u64 = if lengths[2] <= lengths[cmp_max] { cmp_max } else { 2 }
+    let normal: [f32; 3] = [
+        ac[2] * ab[1] - ac[1] * ab[2],
+        ac[0] * ab[2] - ac[2] * ab[0],
+        ac[1] * ab[0] - ac[0] * ab[1],
+    ]
+    let area2 = len2(normal)
+    !(lengths[i_min] < lengths[i_max] * 0.00001
+        || area2 <= (ab2 * 1.0e-10) * ac2
+        || area2 < 1.0e-10 * 1.0e-10)
+}

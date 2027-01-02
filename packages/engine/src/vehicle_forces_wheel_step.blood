@@ -1,0 +1,209 @@
+namespace engine.vehicle.forces
+
+const SPIN_WRAP: f32 = 1608.4955
+const VISUAL_STEERING_RATE: f32 = 3.0
+const VISUAL_STEERING_DEGREES: f32 = 30.0
+const HALF_TURN: f32 = 180.0
+
+pub fn wheel_visual(
+    mut vehicle: engine.vehicle.Vehicle,
+    mut wheel_transforms: Vec<engine.math.Iso>,
+    step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    index: u64,
+    speed: f32,
+) {
+    let wheel = vehicle.wheels[index]
+    let angle = step.dt * wheel.spin + wheel.spin_angle
+    if !(angle >= 0.0) || !(SPIN_WRAP > angle) {
+        let remainder = engine.numeric.fmodf(angle - 0.0, SPIN_WRAP - 0.0)
+        if 0.0 > remainder {
+            remainder = remainder + (SPIN_WRAP - 0.0)
+        }
+        angle = remainder + 0.0
+    }
+    wheel.spin_angle = angle
+    let squared = wheel.contact_normal_x * wheel.contact_normal_x
+        + wheel.contact_normal_y * wheel.contact_normal_y
+        + wheel.contact_normal_z * wheel.contact_normal_z
+    if squared > TINY && std.f32.MAX > squared {
+        let inverse = 1.0 / std.f32.sqrt(squared)
+        wheel.contact_normal_x = wheel.contact_normal_x * inverse
+        wheel.contact_normal_y = wheel.contact_normal_y * inverse
+        wheel.contact_normal_z = wheel.contact_normal_z * inverse
+    }
+    vehicle.wheels[index] = wheel
+    visual_steering(mut vehicle, step, tuning, geometry, index, speed)
+    visual_suspension(mut vehicle, step, tuning, geometry, index)
+    if geometry.wheels[index].transform_index is .Some(transform_index) {
+        wheel_transforms[transform_index] = vehicle.wheel_poses[index].transform
+    }
+}
+
+fn visual_steering(
+    mut vehicle: engine.vehicle.Vehicle,
+    step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    index: u64,
+    speed_in: f32,
+) {
+    if !geometry.wheels[index].steers {
+        vehicle.wheels[index].steering_angle = 0.0
+        return
+    }
+    let wheel = vehicle.wheels[index]
+    let speed = std.f32.abs(speed_in) * KMH
+    let veh_steer = vehicle.steering
+    let ramp: Option<f32> = if wheel.contact != 0 && 1.0 > vehicle.front_grip {
+        .Some(clamp01((1.0 - vehicle.grip) / (1.0 - tuning.effect_minimum_grip)))
+    } else {
+        .None
+    }
+    let rate = VISUAL_STEERING_RATE
+    let degrees: f32 = 0.0
+    if tuning.material_visual_steering != 0 {
+        let material = geometry.material(wheel.material)
+        rate = material.steering_visual_rate
+        if ramp is .Some(r) {
+            let minimum = r * tuning.low_grip_visual_angle
+            let mat_deg = material.steering_angle_by_speed.eval(speed)
+            degrees = engine.math.maxss(minimum, mat_deg)
+            rate = tuning.low_grip_visual_rate
+        } else {
+            degrees = if !tuning.steering_angle_by_speed.keys.is_empty() {
+                material.steering_angle_by_speed.eval(speed)
+            } else {
+                VISUAL_STEERING_DEGREES
+            }
+        }
+    } else {
+        let base_deg = if !tuning.steering_angle_by_speed.keys.is_empty() {
+            tuning.steering_angle_by_speed.eval(speed)
+        } else {
+            VISUAL_STEERING_DEGREES
+        }
+        if ramp is .Some(r) {
+            rate = tuning.low_grip_visual_rate
+            degrees = engine.math.maxss(r * tuning.low_grip_visual_angle, base_deg)
+        } else {
+            degrees = base_deg
+        }
+    }
+    let angle = degrees * PI / HALF_TURN * -veh_steer
+    let current = wheel.steering_angle
+    let delta = rate * step.dt
+    let next_angle = if angle > current {
+        let next = current + delta
+        if next > angle { angle } else { next }
+    } else {
+        let next = current - delta
+        if angle > next { angle } else { next }
+    }
+    vehicle.wheels[index].steering_angle = next_angle
+}
+
+fn visual_suspension(
+    mut vehicle: engine.vehicle.Vehicle,
+    step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    index: u64,
+) {
+    let wheel = vehicle.wheels[index]
+    let anchor = geometry.wheels[index].anchor
+    let position: engine.math.Vec3 = match tuning.suspension_kind {
+        3 => {
+            let previous = wheel.suspension_length
+            let length = previous - wheel.suspension_delta
+            wheel.suspension_delta = 0.0
+            wheel.suspension_length = length
+            if 0.0 > length {
+                wheel.suspension_length = 0.0
+                length = 0.0
+            }
+            let rest = tuning.suspension_rest_length
+            let fraction = clamp01(length / rest)
+            wheel.suspension_rate = (length - previous) / (rest * step.dt)
+            let pos_len = (1.0 - fraction) * step.dt * tuning.suspension_recovery_rate + length
+            wheel.suspension_length = pos_len
+            let negative = -pos_len
+            let side = negative * 0.0
+            let up = tuning.suspension_anchor_offset + anchor.y
+            engine.math.Vec3.new(anchor.x + side, negative + up, anchor.z + side)
+        },
+        2 => {
+            let previous = wheel.suspension_length
+            let length = previous - wheel.suspension_delta
+            let recovery = (tuning.suspension_rest_length - length) * step.dt * tuning.suspension_recovery_rate
+            wheel.suspension_delta = 0.0
+            let pos_len = length + recovery
+            wheel.suspension_length = pos_len
+            wheel.suspension_rate = (pos_len - previous) / step.dt
+            let up = tuning.suspension_anchor_offset - pos_len
+            let side = up * 0.0
+            engine.math.Vec3.new(side + anchor.x, anchor.y + up, side + anchor.z)
+        },
+        _ => { return },
+    }
+    vehicle.wheels[index] = wheel
+    vehicle.wheel_poses[index].transform = engine.math.Iso.new(engine.math.MAT3_IDENTITY, position)
+}
+
+pub fn wheels_engine_step(
+    mut vehicle: engine.vehicle.Vehicle,
+    dyna: engine.dyna.Dyna,
+    mut wheel_transforms: Vec<engine.math.Iso>,
+    step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+) {
+    let forward_speed = body_local_velocity(dyna, step).z
+    let steering_sum: f32 = 0.0
+    let contacts: u32 = 0
+    for index in 0..geometry.wheels.len() {
+        vehicle_update_wheel_spin(
+            mut vehicle,
+            tuning,
+            geometry.wheels[index],
+            index,
+            forward_speed,
+            step.dt,
+            step.tick,
+        )
+        wheel_visual(mut vehicle, mut wheel_transforms, step, tuning, geometry, index, forward_speed)
+        let wheel = vehicle.wheels[index]
+        if wheel.contact != 0 {
+            steering_sum = steering_sum + geometry.material(wheel.material).steering_rate
+            contacts = contacts + 1
+        }
+    }
+    let mean_steering: f32 = if contacts != 0 { steering_sum / contacts.to_f32() } else { 1.0 }
+    let gas = if vehicle_effect_mode_is(vehicle, PedalMode.Full) {
+        1.0
+    } else if vehicle_effect_mode_is(vehicle, PedalMode.Cut) {
+        0.0
+    } else if vehicle.reversing != 0 {
+        vehicle.controls.brake
+    } else {
+        vehicle.controls.gas
+    }
+    vehicle_update_engine_gearbox(mut vehicle, tuning, gas, step.dt)
+    let steer = if vehicle_has_effect_flag(vehicle, 8) { 0.0 } else { vehicle.controls.steer }
+    let rate = mean_steering * tuning.steering_rate
+    if !(0.0 >= rate) {
+        let current = vehicle.steering
+        let sign: f32 = if 0.0 > current - steer { 1.0 } else { -1.0 }
+        let next = sign * rate * step.dt + current
+        let past = if steer > current { next > steer } else { steer > next }
+        if !past {
+            steer = next
+        }
+    }
+    vehicle.steering = steer
+    let gear = vehicle.gear
+    if vehicle.cached_gear != gear {
+        vehicle.cached_gear = gear
+    }
+}

@@ -1,0 +1,22 @@
+namespace engine
+
+test "math and numeric smoke tests" {
+    let v = engine.math.Vec3.new(1.0, 2.0, 3.0)
+    assert v.dot(v) == 14.0
+    let (s, c) = engine.math.sincos(0.0)
+    assert s == 0.0 && c == 1.0
+    let (sp, cp) = engine.math.sincos_precise(0.0)
+    assert sp == 0.0 && cp == 1.0
+    assert engine.numeric.floorf(2.7) == 2.0
+    assert engine.numeric.floorf(-2.3) == -3.0
+    assert engine.numeric.ceilf(2.1) == 3.0
+    assert engine.numeric.expf(0.0) == 1.0
+    assert engine.numeric.powf(2.0, 3.0) == 8.0
+    let rng = engine.numeric.Rand.new(42)
+    let r1 = rng.next()
+    let r2 = rng.next()
+    assert r1 != r2
+    let xs: Vec<i32> = [5, 1, 9, 2, 8, 3, 7, 4, 6, 0]
+    engine.numeric.quicksort(mut xs) { a, b => a - b }
+    assert xs == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+}

@@ -1,0 +1,1841 @@
+namespace packs.assets
+
+const MAGIC: [u8; 8] = [0x54, 0x4D, 0x41, 0x53, 0x55, 0x52, 0x46, 0x31] // "TMASURF1"
+
+pub const TRACK_WALL: str = "Stadium\\Media\\Material\\TrackWall.Material.Gbx"
+
+pub fn block_name(path: str) -> str {
+    packs.packs.block_name(path)
+}
+
+pub fn save(cat: packs.catalog.Catalog, dir: str) needs { std.sys.Fs } fails { packs.Error } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        e => fail packs.err("creating $dir: $e"),
+    }
+    let idx_bytes = encode_index_json(cat.index)
+    let idx_path = std.path.join(dir, "index.json")
+    try {
+        std.sys.Fs.write(idx_path, idx_bytes)?
+    } catch {
+        e => fail packs.err("writing $idx_path: $e"),
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(MAGIC)
+    b.push_u32_le(cat.surfaces.len().to_u32())
+    for i in 0..cat.surfaces.len() {
+        let e = packs.surface.encode(cat.surfaces[i])
+        b.push_u32_le(e.len().to_u32())
+        b.push_bytes(e.view_of())
+    }
+    let surf_path = std.path.join(dir, "surfaces.bin")
+    try {
+        std.sys.Fs.write(surf_path, std.bytes.Bytes.into_vec(move b))?
+    } catch {
+        e => fail packs.err("writing $surf_path: $e"),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Loc {
+    pub rotation: [f32; 4],
+    pub position: [f32; 3],
+}
+
+pub const LOC_IDENTITY: Loc = Loc {
+    rotation: [0.0, 0.0, 0.0, 1.0],
+    position: [0.0, 0.0, 0.0],
+}
+
+pub fn Loc.identity() -> Loc {
+    LOC_IDENTITY
+}
+
+pub fn Loc.then(a: Loc, child: Loc) -> Loc {
+    let ax = a.rotation[0]
+    let ay = a.rotation[1]
+    let az = a.rotation[2]
+    let aw = a.rotation[3]
+    let bx = child.rotation[0]
+    let by = child.rotation[1]
+    let bz = child.rotation[2]
+    let bw = child.rotation[3]
+    let rotation: [f32; 4] = [
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    ]
+    let p = a.rotate(child.position)
+    Loc {
+        rotation,
+        position: [p[0] + a.position[0], p[1] + a.position[1], p[2] + a.position[2]],
+    }
+}
+
+fn Loc.rotate(a: Loc, v: [f32; 3]) -> [f32; 3] {
+    let m = a.matrix()
+    [
+        m[0] * v[0] + m[1] * v[1] + m[2] * v[2],
+        m[3] * v[0] + m[4] * v[1] + m[5] * v[2],
+        m[6] * v[0] + m[7] * v[1] + m[8] * v[2],
+    ]
+}
+
+pub fn Loc.matrix(a: Loc) -> [f32; 9] {
+    let x = a.rotation[0]
+    let y = a.rotation[1]
+    let z = a.rotation[2]
+    let w = a.rotation[3]
+    [
+        1.0 - 2.0 * (y * y + z * z),
+        2.0 * (x * y - z * w),
+        2.0 * (x * z + y * w),
+        2.0 * (x * y + z * w),
+        1.0 - 2.0 * (x * x + z * z),
+        2.0 * (y * z - x * w),
+        2.0 * (x * z - y * w),
+        2.0 * (y * z + x * w),
+        1.0 - 2.0 * (x * x + y * y),
+    ]
+}
+
+@derive(Copy, Eq, Show)
+pub enum Role {
+    Collision,
+    DynaShape,
+    DynaStaticShape,
+    Waypoint(u32),
+    SpecialTrigger,
+    BlockSpecialTrigger,
+    BlockTrigger(Option<u32>),
+}
+
+@derive(Eq)
+pub struct PlacedSurface {
+    pub id: u64,
+    pub role: Role,
+    pub surface: packs.surface.Surface,
+    pub loc: Loc,
+    pub chain: Vec<Loc>,
+    pub materials: Vec<Option<(str, packs.material.MaterialIds)>>,
+    pub modified: bool,
+    pub mergeable: bool,
+    pub vertex_loc: Option<[f32; 12]>,
+}
+
+pub fn PlacedSurface.game_triangles(ps: PlacedSurface) -> Option<Vec<[u8; 16]>> {
+    let .Some(node) = ps.surface.surf else {
+        return .None
+    }
+    let .Mesh { version: _, vertices: _, triangles } = node.surf else {
+        return .None
+    }
+    let out = Vec.with_capacity<[u8; 16]>(triangles.len())
+    for i in 0..triangles.len() {
+        let t = triangles[i]
+        let b: [u8; 16] = [0u8; 16]
+        for k in 0..3u64 {
+            let w = t.v[k].to_u32()
+            b[4 * k] = (w & 0xFF).to_u8()
+            b[4 * k + 1] = ((w >> 8) & 0xFF).to_u8()
+            b[4 * k + 2] = ((w >> 16) & 0xFF).to_u8()
+            b[4 * k + 3] = ((w >> 24) & 0xFF).to_u8()
+        }
+        b[12] = t.flags[0]
+        b[13] = t.flags[1]
+        if t.material >= 0 {
+            let mi = t.material.to_u64()
+            if mi < ps.materials.len() {
+                if ps.materials[mi] is .Some((_, ids)) {
+                    b[12] = ids.surface
+                    b[13] = ids.gameplay
+                }
+            }
+        }
+        let mu = t.material.to_u16()
+        b[14] = (mu & 0xFF).to_u8()
+        b[15] = ((mu >> 8) & 0xFF).to_u8()
+        out.push(b)
+    }
+    .Some(out)
+}
+
+@derive(Eq, Show)
+pub struct ModifierRef {
+    pub path: str,
+    pub folder: Option<str> = .None,
+    pub keep_track_wall: bool = false,
+}
+
+@derive(Eq)
+pub enum BlockLookup {
+    Block(packs.catalog.Block),
+    Null,
+    Missing,
+}
+
+pub fn BlockLookup.block(l: BlockLookup) -> Option<packs.catalog.Block> {
+    match l {
+        .Block(b) => .Some(b.clone()),
+        .Null | .Missing => .None,
+    }
+}
+
+fn item_file(path: str) -> str {
+    let parts = path.split("\\")
+    let last = if parts.len() > 0 { parts[parts.len() - 1] } else { path }
+    std.text.ascii_lower_str(last)
+}
+
+fn build_item_files(index: packs.catalog.Index) -> Map<str, Vec<str>> {
+    let keys = index.items.keys_view()
+    let files: Map<str, Vec<str>> = Map.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        let path = keys[i]
+        let key = item_file(path)
+        files.push_entry(move key, path.clone())
+    }
+    files
+}
+
+fn cmp_bool(a: bool, b: bool) -> std.Ordering {
+    if a == b {
+        std.Ordering.Equal
+    } else if !a {
+        std.Ordering.Less
+    } else {
+        std.Ordering.Greater
+    }
+}
+
+fn cmp_str(a: str, b: str) -> std.Ordering {
+    if a < b {
+        std.Ordering.Less
+    } else if a > b {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+fn is_better_block_path(cand: str, best: str, own: str) -> bool {
+    let c1 = cand.contains("\\Deprecated\\")
+    let b1 = best.contains("\\Deprecated\\")
+    if c1 != b1 {
+        return !c1
+    }
+    let c2 = !cand.starts_with(own)
+    let b2 = !best.starts_with(own)
+    if c2 != b2 {
+        return !c2
+    }
+    let c3 = !cand.starts_with("Stadium\\")
+    let b3 = !best.starts_with("Stadium\\")
+    if c3 != b3 {
+        return !c3
+    }
+    cand < best
+}
+
+fn is_better_env_path(cand: str, best: str, own: str) -> bool {
+    let c1 = !cand.starts_with(own)
+    let b1 = !best.starts_with(own)
+    if c1 != b1 {
+        return !c1
+    }
+    cand < best
+}
+
+pub struct Assets {
+    pub dir: str,
+    pub index: packs.catalog.Index,
+    priv surfaces: Vec<packs.surface.Surface>,
+    priv extra_surfaces: Vec<packs.surface.Surface>,
+    priv by_name: Map<str, Vec<str>>,
+    priv item_files: Map<str, Vec<str>>,
+}
+
+pub fn Assets.from_packs(
+    set: packs.packs.PackSet,
+    filters: [str],
+) -> Assets needs { std.sys.Fs, std.sys.Env } fails { packs.Error } {
+    let catalog = packs.catalog.crawl_cached(set, filters, packs.install.cache_dir())?
+    Assets.from_catalog(move catalog)
+}
+
+pub fn Assets.from_catalog(move cat: packs.catalog.Catalog) -> Assets {
+    let bkeys = cat.index.blocks.keys_view()
+    let by_name: Map<str, Vec<str>> = Map.with_capacity(bkeys.len())
+    for i in 0..bkeys.len() {
+        let path = bkeys[i]
+        if cat.index.blocks.get_view(path) is .Some(block) {
+            let bname = match block.name {
+                .Some(n) => n.clone(),
+                .None => block_name(path),
+            }
+            let key = std.text.ascii_lower_str(bname)
+            by_name.push_entry(move key, path.clone())
+        }
+    }
+    let nkeys = by_name.keys_view().to_vec()
+    for i in 0..nkeys.len() {
+        let _ = by_name.modify(nkeys[i]) { mut paths =>
+            if paths.len() > 1 {
+                paths.sort_by { a, b =>
+                    let o1 = cmp_bool(a.contains("\\Deprecated\\"), b.contains("\\Deprecated\\"))
+                    if o1 != std.Ordering.Equal {
+                        o1
+                    } else {
+                        let o2 = cmp_bool(!a.starts_with("Stadium\\"), !b.starts_with("Stadium\\"))
+                        if o2 != std.Ordering.Equal {
+                            o2
+                        } else {
+                            cmp_str(a, b)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let item_files = build_item_files(cat.index)
+    Assets {
+        dir: "",
+        item_files: move item_files,
+        index: move cat.index,
+        surfaces: move cat.surfaces,
+        extra_surfaces: [],
+        by_name: move by_name,
+    }
+}
+
+pub fn Assets.open(dir: str) -> Assets needs { std.sys.Fs } fails { packs.Error } {
+    let idx_path = std.path.join(dir, "index.json")
+    let idx_bytes = try {
+        std.sys.Fs.read(idx_path)?
+    } catch {
+        e => fail packs.err("index.json: $e"),
+    }
+    let index = decode_index_json(idx_bytes.view_of())?
+    let surf_path = std.path.join(dir, "surfaces.bin")
+    let b = try {
+        std.sys.Fs.read(surf_path)?
+    } catch {
+        e => fail packs.err("surfaces.bin: $e"),
+    }
+    let surfaces = try {
+        let reader = gbx.reader.Reader.new(b.view_of())
+        let magic = reader.bytes(MAGIC.len())?
+        for i in 0..MAGIC.len() {
+            if magic[i] != MAGIC[i] {
+                fail packs.err("surfaces.bin: bad magic")
+            }
+        }
+        let n = reader.u32()?.to_u64()
+        if n != index.surfaces.len() {
+            fail packs.err("surfaces.bin: $n surfaces, index has ${index.surfaces.len()}")
+        }
+        let out = Vec.with_capacity<packs.surface.Surface>(n)
+        for i in 0..n {
+            let len = reader.u32()?.to_u64()
+            let slice = reader.bytes(len)?
+            let surf = try {
+                packs.surface.decode(slice)?
+            } catch {
+                packs.Error { msg } => fail packs.err("surface $i: $msg"),
+            }
+            out.push(move surf)
+        }
+        out
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+    let assets = Assets.from_catalog(packs.catalog.Catalog { index: move index, surfaces: move surfaces })
+    assets.dir = dir.clone()
+    assets
+}
+
+pub fn Assets.surface(a: Assets, id: u64) -> view packs.surface.Surface from { a } {
+    if id < a.surfaces.len() {
+        a.surfaces[id]
+    } else {
+        a.extra_surfaces[id - a.surfaces.len()]
+    }
+}
+
+pub fn Assets.surface_count(a: Assets) -> u64 {
+    a.surfaces.len() + a.extra_surfaces.len()
+}
+
+pub fn Assets.add_catalog(mut a: Assets, move cat: packs.catalog.Catalog) {
+    for i in 0..cat.surfaces.len() {
+        a.extra_surfaces.push(cat.surfaces[i].clone())
+    }
+    for i in 0..cat.index.surfaces.len() {
+        a.index.surfaces.push(cat.index.surfaces[i].clone())
+    }
+    let bkeys = cat.index.blocks.keys_view()
+    for i in 0..bkeys.len() {
+        if cat.index.blocks.lookup(bkeys[i]) is .Some(v) {
+            a.index.blocks.insert(bkeys[i].clone(), move v)
+        }
+    }
+    let pkeys = cat.index.prefabs.keys_view()
+    for i in 0..pkeys.len() {
+        if cat.index.prefabs.lookup(pkeys[i]) is .Some(v) {
+            a.index.prefabs.insert(pkeys[i].clone(), move v)
+        }
+    }
+    let cbkeys = cat.index.custom_blocks.keys_view()
+    for i in 0..cbkeys.len() {
+        if cat.index.custom_blocks.lookup(cbkeys[i]) is .Some(v) {
+            a.index.custom_blocks.insert(cbkeys[i].clone(), move v)
+        }
+    }
+    let ikeys = cat.index.items.keys_view()
+    for i in 0..ikeys.len() {
+        let path = ikeys[i]
+        if !a.index.items.contains(path) {
+            let key = item_file(path)
+            a.item_files.push_entry(move key, path.clone())
+        }
+        if cat.index.items.lookup(path) is .Some(v) {
+            a.index.items.insert(path.clone(), move v)
+        }
+    }
+    let mkeys = cat.index.materials.keys_view()
+    for i in 0..mkeys.len() {
+        if cat.index.materials.lookup(mkeys[i]) is .Some(v) {
+            a.index.materials.insert(mkeys[i].clone(), v)
+        }
+    }
+    let modkeys = cat.index.modifiers.keys_view()
+    for i in 0..modkeys.len() {
+        if cat.index.modifiers.lookup(modkeys[i]) is .Some(v) {
+            a.index.modifiers.insert(modkeys[i].clone(), move v)
+        }
+    }
+    for i in 0..cat.index.errors.len() {
+        a.index.errors.push(cat.index.errors[i].clone())
+    }
+}
+
+@derive(Eq)
+pub enum BlockPath {
+    Path(str),
+    Null,
+    Missing,
+}
+
+fn Assets.best_block_path(a: Assets, lower: str, env: str) -> Option<str> {
+    let own = "${env}\\"
+    let .Some(paths) = a.by_name.get_view(lower) else {
+        return .None
+    }
+    let best_idx: Option<u64> = .None
+    for i in 0..paths.len() {
+        let p = paths[i]
+        if p.starts_with(own) || p.starts_with("Stadium\\") || p.starts_with("Stadium256\\") {
+            let take = match best_idx {
+                .Some(bi) => is_better_block_path(p, paths[bi], own),
+                .None => true,
+            }
+            if take {
+                best_idx = .Some(i)
+            }
+        }
+    }
+    match best_idx {
+        .Some(bi) => .Some(paths[bi].clone()),
+        .None => .None,
+    }
+}
+
+pub fn Assets.is_null_block(a: Assets, name: str) -> bool {
+    if a.index.custom_blocks.is_empty() {
+        return false
+    }
+    let lower = std.text.ascii_lower_str(name)
+    if a.index.custom_blocks.get_view(lower) is .Some(opt_blk) {
+        return opt_blk.is_none()
+    }
+    false
+}
+
+pub fn Assets.block_waypoint(a: Assets, name: str, env: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(name)
+    if !a.index.custom_blocks.is_empty() {
+        if a.index.custom_blocks.get_view(lower) is .Some(opt_blk) {
+            return match opt_blk {
+                .Some(b) => b.waypoint.clone(),
+                .None => .None,
+            }
+        }
+    }
+    let .Some(best_path) = a.best_block_path(lower, env) else {
+        return .None
+    }
+    match a.index.blocks.get_view(best_path) {
+        .Some(b) => b.waypoint.clone(),
+        .None => .None,
+    }
+}
+
+pub fn Assets.block_no_respawn(a: Assets, name: str, env: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    if !a.index.custom_blocks.is_empty() {
+        if a.index.custom_blocks.get_view(lower) is .Some(opt_blk) {
+            return match opt_blk {
+                .Some(b) => b.no_respawn,
+                .None => false,
+            }
+        }
+    }
+    let .Some(best_path) = a.best_block_path(lower, env) else {
+        return false
+    }
+    match a.index.blocks.get_view(best_path) {
+        .Some(b) => b.no_respawn,
+        .None => false,
+    }
+}
+
+pub fn Assets.block_path_in(a: Assets, name: str, env: str) -> BlockPath {
+    let lower = std.text.ascii_lower_str(name)
+    if !a.index.custom_blocks.is_empty() {
+        if a.index.custom_blocks.get_view(lower) is .Some(opt_blk) {
+            return match opt_blk {
+                .Some(b) => BlockPath.Path(b.path.clone()),
+                .None => BlockPath.Null,
+            }
+        }
+    }
+    let .Some(best_path) = a.best_block_path(lower, env) else {
+        return BlockPath.Missing
+    }
+    match a.index.blocks.get_view(best_path) {
+        .Some(b) => BlockPath.Path(b.path.clone()),
+        .None => BlockPath.Missing,
+    }
+}
+
+pub fn Assets.block_in(a: Assets, name: str, env: str) -> BlockLookup {
+    let lower = std.text.ascii_lower_str(name)
+    if !a.index.custom_blocks.is_empty() {
+        if a.index.custom_blocks.get_view(lower) is .Some(opt_blk) {
+            return match opt_blk {
+                .Some(b) => BlockLookup.Block(b.clone()),
+                .None => BlockLookup.Null,
+            }
+        }
+    }
+    let .Some(best_path) = a.best_block_path(lower, env) else {
+        return BlockLookup.Missing
+    }
+    match a.index.blocks.get_view(best_path) {
+        .Some(b) => BlockLookup.Block(b.to_owned()),
+        .None => BlockLookup.Missing,
+    }
+}
+
+pub fn Assets.block_names(a: Assets) -> Vec<str> {
+    a.by_name.keys_view().to_vec()
+}
+
+pub fn Assets.block_paths(a: Assets, name: str) -> Vec<str> {
+    match a.by_name.lookup(std.text.ascii_lower_str(name)) {
+        .Some(v) => v,
+        .None => [],
+    }
+}
+
+pub fn Assets.material_ids(a: Assets, path: str) -> Option<packs.material.MaterialIds> {
+    match a.index.materials.lookup(path) {
+        .Some((surface, gameplay)) => .Some(packs.material.MaterialIds { surface, gameplay }),
+        .None => .None,
+    }
+}
+
+pub fn Assets.block_model(
+    a: Assets,
+    name: str,
+    ground: bool,
+    variant: u64,
+    group: u64,
+    mobil: u64,
+) -> Vec<PlacedSurface> fails { packs.Error } {
+    let .Some(b) = a.block_in(name, "Stadium").block() else {
+        fail packs.err("unknown block $name")
+    }
+    let v_opt: Option<packs.catalog.Variant> = .None
+    for i in 0..b.variants.len() {
+        if b.variants[i].ground == ground && b.variants[i].index == variant {
+            v_opt = .Some(b.variants[i].clone())
+            break
+        }
+    }
+    let .Some(v) = v_opt else {
+        let kind = if ground { "ground" } else { "air" }
+        fail packs.err("$name: no $kind variant $variant")
+    }
+    if group >= v.mobils.len() || mobil >= v.mobils[group].len() {
+        fail packs.err("$name: no mobil $group/$mobil")
+    }
+    let .Some(prefab) = v.mobils[group][mobil].prefab else {
+        return []
+    }
+    let modifiers: Vec<str> = []
+    if b.material_modifier is .Some(m) {
+        modifiers.push(m)
+    }
+    if b.material_modifier2 is .Some(m) {
+        modifiers.push(m)
+    }
+    a.prefab_surfaces(prefab, modifiers.view_of())?
+}
+
+pub fn Assets.prefab_surfaces(
+    a: Assets,
+    prefab: str,
+    modifiers: [str],
+) -> Vec<PlacedSurface> fails { packs.Error } {
+    let mods = Vec.with_capacity<ModifierRef>(modifiers.len())
+    for i in 0..modifiers.len() {
+        mods.push(ModifierRef {
+            path: modifiers[i].clone(),
+            folder: .None,
+            keep_track_wall: false,
+        })
+    }
+    a.prefab_surfaces_with(prefab, mods.view_of())?
+}
+
+pub fn Assets.prefab_surfaces_with(
+    a: Assets,
+    prefab: str,
+    mods: [ModifierRef],
+) -> Vec<PlacedSurface> fails { packs.Error } {
+    let out: Vec<PlacedSurface> = []
+    let chain: Vec<Loc> = []
+    a.walk(prefab, mut chain, mods, mut out, 0)?
+    out
+}
+
+pub fn Assets.decoration(a: Assets, name: str, env: str) -> Option<packs.catalog.Decoration> {
+    let own = "${env}\\"
+    let best_path: Option<str> = .None
+    let dkeys = a.index.decorations.keys_view()
+    for i in 0..dkeys.len() {
+        let p = dkeys[i]
+        if !p.starts_with(own) && !p.starts_with("Stadium\\") {
+            continue
+        }
+        if a.index.decorations.get_view(p) is .Some(d) {
+            if std.text.eq_ignore_ascii_case(d.name, name) {
+                let take = match best_path {
+                    .Some(bp) => is_better_env_path(p, bp, own),
+                    .None => true,
+                }
+                if take {
+                    best_path = .Some(p.clone())
+                }
+            }
+        }
+    }
+    let .Some(bp) = best_path else {
+        return .None
+    }
+    a.index.decorations.lookup(bp)
+}
+
+pub fn Assets.find_anchored_item(a: Assets, item: gbx.map.Item, env: str) -> Option<str> {
+    let .Some(name) = item.model else {
+        return .None
+    }
+    if a.index.items.contains(name) {
+        return .Some(name.clone())
+    }
+    let use_env = match packs.packs.environment(item.collection) {
+        .Some(e) => e,
+        .None => env.clone(),
+    }
+    a.find_item(name, use_env)
+}
+
+pub fn Assets.find_item(a: Assets, name: str, env: str) -> Option<str> {
+    let file = "\\${std.text.ascii_lower_str(name)}.item.gbx"
+    let own = "${env}\\Items\\"
+    let .Some(paths) = a.item_files.get_view(item_file(file)) else {
+        return .None
+    }
+    let best_idx: Option<u64> = .None
+    for i in 0..paths.len() {
+        let p = paths[i].clone()
+        if std.text.ascii_lower_str(p).ends_with(file)
+            && (p.starts_with(own) || p.starts_with("Stadium\\Items\\"))
+        {
+            let take = match best_idx {
+                .Some(bi) => is_better_env_path(p, paths[bi].clone(), own),
+                .None => true,
+            }
+            if take {
+                best_idx = .Some(i)
+            }
+        }
+    }
+    match best_idx {
+        .Some(bi) => .Some(paths[bi].clone()),
+        .None => .None,
+    }
+}
+
+pub fn Assets.item_model(a: Assets, path: str) -> Vec<PlacedSurface> fails { packs.Error } {
+    a.item_model_variant(path, 0)?
+}
+
+pub fn Assets.item_model_variant(
+    a: Assets,
+    path: str,
+    variant: u64,
+) -> Vec<PlacedSurface> fails { packs.Error } {
+    let .Some(it) = a.index.items.get_view(path) else {
+        fail packs.err("unknown item $path")
+    }
+    let mods: Vec<ModifierRef> = []
+    if it.material_modifier is .Some(s) {
+        mods.push(ModifierRef {
+            path: s.clone(),
+            folder: .None,
+            keep_track_wall: false,
+        })
+    }
+    let out: Vec<PlacedSurface> = []
+    let models = it.models_for(variant)
+    for i in 0..models.len() {
+        let m = models[i]
+        match m {
+            .Other { class_id: .Some(0x2f086000), path: source } => {
+                fail packs.err("$path: vegetation collision model not decoded ($source)")
+            },
+            .Other { class_id: .Some(0x09144000), path: source } => {
+                fail packs.err("$path: dynamic collision model not decoded ($source)")
+            },
+            .Prefab(x) => {
+                let chain: Vec<Loc> = []
+                a.walk(x, mut chain, mods.view_of(), mut out, 0)?
+            },
+            .Static { shape: .None, mesh_collidable: true, source: _ } => {
+                fail packs.err("$path: mesh collision not decoded")
+            },
+            .Static { shape: .Some(id), mesh_collidable: _, source: _ } | .Surface(id) => {
+                out.push(a.place(id, Role.Collision, [], mods.view_of()))
+            },
+            .Dyna { dyna_shape, static_shape, is_static: _, source: _ } => {
+                if dyna_shape is .Some(id) {
+                    out.push(a.place(id, Role.DynaShape, [], mods.view_of()))
+                }
+                if static_shape is .Some(id) {
+                    out.push(a.place(id, Role.DynaStaticShape, [], mods.view_of()))
+                }
+            },
+            .BlockTrigger { waypoint, shape } => {
+                out.push(a.place(shape, Role.BlockTrigger(waypoint), [], mods.view_of()))
+            },
+            .Trigger { waypoint, shape: .Some(id), loc, mergeable } => {
+                let role: Role = match waypoint {
+                    .Some(w) => Role.Waypoint(w),
+                    .None => Role.SpecialTrigger,
+                }
+                let ps = a.place(id, role, [], mods.view_of())
+                ps.vertex_loc = loc
+                ps.mergeable = mergeable
+                out.push(move ps)
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+fn Assets.walk(
+    a: Assets,
+    prefab: str,
+    mut chain: Vec<Loc>,
+    mods: [ModifierRef],
+    mut out: Vec<PlacedSurface>,
+    depth: u64,
+) fails { packs.Error } {
+    if depth > 16 {
+        fail packs.err("prefab nesting too deep at $prefab")
+    }
+    let .Some(p) = a.index.prefabs.get_view(prefab) else {
+        fail packs.err("prefab $prefab not extracted")
+    }
+    for i in 0..p.ents.len() {
+        let e = p.ents[i]
+        let loc = Loc { rotation: e.rotation, position: e.position }
+        chain.push(loc)
+        match e.model {
+            .Other { class_id: .Some(0x2f086000), path: source } => {
+                fail packs.err("$prefab: vegetation collision model not decoded ($source)")
+            },
+            .Other { class_id: .Some(0x09144000), path: source } => {
+                fail packs.err("$prefab: dynamic collision model not decoded ($source)")
+            },
+            .Vehicle { physics: _, visual: _ } | .Other { class_id: .Some(0x2e01c000), path: _ } => {
+                fail packs.err("$prefab: parked vehicle body not simulated")
+            },
+            .Prefab(x) => a.walk(x, mut chain, mods, mut out, depth + 1)?,
+            .Static { shape: .None, mesh_collidable: true, source: _ } => {
+                fail packs.err("$prefab: mesh collision not decoded")
+            },
+            .Static { shape: .Some(id), mesh_collidable: _, source: _ } | .Surface(id) => {
+                out.push(a.place(id, Role.Collision, chain.view_of(), mods))
+            },
+            .Dyna { dyna_shape, static_shape, is_static: _, source: _ } => {
+                if dyna_shape is .Some(id) {
+                    out.push(a.place(id, Role.DynaShape, chain.view_of(), mods))
+                }
+                if static_shape is .Some(id) {
+                    out.push(a.place(id, Role.DynaStaticShape, chain.view_of(), mods))
+                }
+            },
+            .BlockTrigger { waypoint, shape } => {
+                out.push(a.place(shape, Role.BlockTrigger(waypoint), chain.view_of(), mods))
+            },
+            .Trigger { waypoint, shape: .Some(id), loc: vloc, mergeable } => {
+                let role: Role = match waypoint {
+                    .Some(w) => Role.Waypoint(w),
+                    .None => Role.SpecialTrigger,
+                }
+                let ps = a.place(id, role, chain.view_of(), mods)
+                ps.vertex_loc = vloc
+                ps.mergeable = mergeable
+                out.push(move ps)
+            },
+            _ => {},
+        }
+        let _ = try chain.pop()
+    }
+}
+
+pub fn Assets.place(
+    a: Assets,
+    id: u64,
+    role: Role,
+    chain: [Loc],
+    mods: [ModifierRef],
+) -> PlacedSurface {
+    let loc = LOC_IDENTITY
+    for i in 0..chain.len() {
+        loc = loc.then(chain[i])
+    }
+    let info = a.index.surfaces[id]
+    let modified = false
+    let materials = Vec.with_capacity<Option<(str, packs.material.MaterialIds)>>(info.materials.len())
+    for i in 0..info.materials.len() {
+        let entry: Option<(str, packs.material.MaterialIds)> = match info.materials[i] {
+            .None => .None,
+            .Some(m) => {
+                let path = m.clone()
+                for mi in 0..mods.len() {
+                    let md = mods[mi]
+                    if md.keep_track_wall && std.text.eq_ignore_ascii_case(path, TRACK_WALL) {
+                        continue
+                    }
+                    if a.index.modifiers.get_view(md.path) is .Some(mo) {
+                        if packs.material.replacement(path, mo.folder, md.folder, mo.skinned.view_of()) is .Some(r) {
+                            if a.index.materials.contains(r) {
+                                path = r
+                                modified = true
+                            }
+                        }
+                    }
+                }
+                match a.material_ids(path) {
+                    .Some(ids) => .Some((path, ids)),
+                    .None => .None,
+                }
+            },
+        }
+        materials.push(entry)
+    }
+    PlacedSurface {
+        id,
+        role,
+        surface: a.surface(id).to_owned(),
+        loc,
+        chain: chain.to_vec(),
+        materials: move materials,
+        modified,
+        mergeable: false,
+        vertex_loc: .None,
+    }
+}
+
+// =========================================================================
+// Serde-compatible JSON encode / decode for packs.catalog.Index
+// =========================================================================
+
+fn write_opt_str_field(mut w: std.json.Writer, key: str, val: Option<str>) {
+    w.key(key)
+    match val {
+        .Some(s) => w.str(s),
+        .None => w.null(),
+    }
+}
+
+fn write_opt_u32_field(mut w: std.json.Writer, key: str, val: Option<u32>) {
+    w.key(key)
+    match val {
+        .Some(v) => w.u64(v.to_u64()),
+        .None => w.null(),
+    }
+}
+
+fn write_opt_u64_field(mut w: std.json.Writer, key: str, val: Option<u64>) {
+    w.key(key)
+    match val {
+        .Some(v) => w.u64(v),
+        .None => w.null(),
+    }
+}
+
+fn write_f32_arr3(mut w: std.json.Writer, a: [f32; 3]) {
+    w.begin_array()
+    w.f32(a[0])
+    w.f32(a[1])
+    w.f32(a[2])
+    w.end_array()
+}
+
+fn write_i32_arr3(mut w: std.json.Writer, a: [i32; 3]) {
+    w.begin_array()
+    w.i64(a[0].to_i64())
+    w.i64(a[1].to_i64())
+    w.i64(a[2].to_i64())
+    w.end_array()
+}
+
+fn write_ent_model(mut w: std.json.Writer, m: packs.catalog.EntModel) {
+    match m {
+        .None => w.str("None"),
+        .Prefab(s) => {
+            w.begin_object()
+            w.field_str("Prefab", s)
+            w.end_object()
+        },
+        .Static { shape, mesh_collidable, source } => {
+            w.begin_object()
+            w.key("Static")
+            w.begin_object()
+            write_opt_u64_field(mut w, "shape", shape)
+            w.field_bool("mesh_collidable", mesh_collidable)
+            write_opt_str_field(mut w, "source", source)
+            w.end_object()
+            w.end_object()
+        },
+        .Surface(id) => {
+            w.begin_object()
+            w.field_u64("Surface", id)
+            w.end_object()
+        },
+        .Trigger { waypoint, shape, mergeable, loc } => {
+            w.begin_object()
+            w.key("Trigger")
+            w.begin_object()
+            write_opt_u32_field(mut w, "waypoint", waypoint)
+            write_opt_u64_field(mut w, "shape", shape)
+            w.field_bool("mergeable", mergeable)
+            w.key("loc")
+            match loc {
+                .Some(a) => {
+                    w.begin_array()
+                    for i in 0..12u64 {
+                        w.f32(a[i])
+                    }
+                    w.end_array()
+                },
+                .None => w.null(),
+            }
+            w.end_object()
+            w.end_object()
+        },
+        .BlockTrigger { waypoint, shape } => {
+            w.begin_object()
+            w.key("BlockTrigger")
+            w.begin_object()
+            write_opt_u32_field(mut w, "waypoint", waypoint)
+            w.field_u64("shape", shape)
+            w.end_object()
+            w.end_object()
+        },
+        .Dyna { dyna_shape, static_shape, is_static, source } => {
+            w.begin_object()
+            w.key("Dyna")
+            w.begin_object()
+            write_opt_u64_field(mut w, "dyna_shape", dyna_shape)
+            write_opt_u64_field(mut w, "static_shape", static_shape)
+            w.field_bool("is_static", is_static)
+            write_opt_str_field(mut w, "source", source)
+            w.end_object()
+            w.end_object()
+        },
+        .Other { class_id, path } => {
+            w.begin_object()
+            w.key("Other")
+            w.begin_object()
+            write_opt_u32_field(mut w, "class_id", class_id)
+            write_opt_str_field(mut w, "path", path)
+            w.end_object()
+            w.end_object()
+        },
+        .Vehicle { physics, visual } => {
+            w.begin_object()
+            w.key("Vehicle")
+            w.begin_object()
+            w.field_str("physics", physics)
+            w.field_str("visual", visual)
+            w.end_object()
+            w.end_object()
+        },
+    }
+}
+
+fn write_block(mut w: std.json.Writer, b: packs.catalog.Block) {
+    w.begin_object()
+    write_opt_str_field(mut w, "name", b.name)
+    w.field_str("path", b.path)
+    w.field_u64("class_id", b.class_id.to_u64())
+    write_opt_str_field(mut w, "waypoint", b.waypoint)
+    w.field_bool("no_respawn", b.no_respawn)
+    w.key("variants")
+    w.begin_array()
+    for vi in 0..b.variants.len() {
+        let v = b.variants[vi]
+        w.begin_object()
+        w.field_bool("ground", v.ground)
+        w.field_u64("index", v.index)
+        w.key("mobils")
+        w.begin_array()
+        for gi in 0..v.mobils.len() {
+            let g = v.mobils[gi]
+            w.begin_array()
+            for mi in 0..g.len() {
+                let m = g[mi]
+                w.begin_object()
+                write_opt_str_field(mut w, "prefab", m.prefab)
+                w.key("geom_translation")
+                match m.geom_translation {
+                    .Some(a) => write_f32_arr3(mut w, a),
+                    .None => w.null(),
+                }
+                w.key("geom_rotation")
+                match m.geom_rotation {
+                    .Some(a) => write_f32_arr3(mut w, a),
+                    .None => w.null(),
+                }
+                w.end_object()
+            }
+            w.end_array()
+        }
+        w.end_array()
+        w.key("units")
+        w.begin_array()
+        for ui in 0..v.units.len() {
+            write_i32_arr3(mut w, v.units[ui])
+        }
+        w.end_array()
+        w.key("unit_clips")
+        w.begin_array()
+        for ui in 0..v.unit_clips.len() {
+            w.begin_array()
+            for ci in 0..v.unit_clips[ui].len() {
+                w.str(v.unit_clips[ui][ci])
+            }
+            w.end_array()
+        }
+        w.end_array()
+        write_opt_str_field(mut w, "waypoint_trigger", v.waypoint_trigger)
+        write_opt_u64_field(mut w, "waypoint_trigger_surface", v.waypoint_trigger_surface)
+        w.end_object()
+    }
+    w.end_array()
+    write_opt_str_field(mut w, "material_modifier", b.material_modifier)
+    write_opt_str_field(mut w, "material_modifier2", b.material_modifier2)
+    w.field_u64("clip_type", b.clip_type.to_u64())
+    write_opt_str_field(mut w, "symmetrical_clip", b.symmetrical_clip)
+    w.end_object()
+}
+
+fn encode_index_json(idx: packs.catalog.Index) -> Vec<u8> {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    // blocks
+    w.key("blocks")
+    w.begin_object()
+    let bkeys = idx.blocks.keys_view().to_vec()
+    bkeys.sort()
+    for i in 0..bkeys.len() {
+        let k = bkeys[i]
+        if idx.blocks.lookup(k) is .Some(b) {
+            w.key(k)
+            write_block(mut w, b)
+        }
+    }
+    w.end_object()
+    // prefabs
+    w.key("prefabs")
+    w.begin_object()
+    let pkeys = idx.prefabs.keys_view().to_vec()
+    pkeys.sort()
+    for i in 0..pkeys.len() {
+        let k = pkeys[i]
+        if idx.prefabs.lookup(k) is .Some(p) {
+            w.key(k)
+            w.begin_object()
+            w.key("ents")
+            w.begin_array()
+            for ei in 0..p.ents.len() {
+                let e = p.ents[ei]
+                w.begin_object()
+                w.key("model")
+                write_ent_model(mut w, e.model)
+                w.key("rotation")
+                w.begin_array()
+                for ri in 0..4u64 {
+                    w.f32(e.rotation[ri])
+                }
+                w.end_array()
+                w.key("position")
+                write_f32_arr3(mut w, e.position)
+                write_opt_u32_field(mut w, "params_class", e.params_class)
+                w.field_str("name", e.name)
+                w.end_object()
+            }
+            w.end_array()
+            w.end_object()
+        }
+    }
+    w.end_object()
+    // surfaces
+    w.key("surfaces")
+    w.begin_array()
+    for i in 0..idx.surfaces.len() {
+        let s = idx.surfaces[i]
+        w.begin_object()
+        w.field_str("source", s.source)
+        w.key("materials")
+        w.begin_array()
+        for mi in 0..s.materials.len() {
+            match s.materials[mi] {
+                .Some(m) => w.str(m),
+                .None => w.null(),
+            }
+        }
+        w.end_array()
+        w.field_u64("extra_refs", s.extra_refs.to_u64())
+        w.key("tree")
+        match s.tree {
+            .Some(t) => {
+                w.begin_object()
+                w.field_f32("scale_variation", t.scale_variation)
+                w.field_f32("tilt_degrees", t.tilt_degrees)
+                w.field_bool("random_y", t.random_y)
+                w.end_object()
+            },
+            .None => w.null(),
+        }
+        w.end_object()
+    }
+    w.end_array()
+    // materials
+    w.key("materials")
+    w.begin_object()
+    let mkeys = idx.materials.keys_view().to_vec()
+    mkeys.sort()
+    for i in 0..mkeys.len() {
+        let k = mkeys[i]
+        if idx.materials.lookup(k) is .Some((s, g)) {
+            w.key(k)
+            w.begin_array()
+            w.u64(s.to_u64())
+            w.u64(g.to_u64())
+            w.end_array()
+        }
+    }
+    w.end_object()
+    // modifiers
+    w.key("modifiers")
+    w.begin_object()
+    let modkeys = idx.modifiers.keys_view().to_vec()
+    modkeys.sort()
+    for i in 0..modkeys.len() {
+        let k = modkeys[i]
+        if idx.modifiers.lookup(k) is .Some(m) {
+            w.key(k)
+            w.begin_object()
+            write_opt_str_field(mut w, "skin", m.skin)
+            w.field_str("folder", m.folder)
+            w.key("skinned")
+            w.begin_array()
+            for si in 0..m.skinned.len() {
+                w.begin_array()
+                w.str(m.skinned[si].0)
+                w.str(m.skinned[si].1)
+                w.end_array()
+            }
+            w.end_array()
+            w.end_object()
+        }
+    }
+    w.end_object()
+    // items
+    w.key("items")
+    w.begin_object()
+    let ikeys = idx.items.keys_view().to_vec()
+    ikeys.sort()
+    for i in 0..ikeys.len() {
+        let k = ikeys[i]
+        if idx.items.lookup(k) is .Some(it) {
+            w.key(k)
+            w.begin_object()
+            w.key("models")
+            w.begin_array()
+            for mi in 0..it.models.len() {
+                write_ent_model(mut w, it.models[mi])
+            }
+            w.end_array()
+            w.key("variants")
+            w.begin_array()
+            for vi in 0..it.variants.len() {
+                w.begin_array()
+                for mi in 0..it.variants[vi].len() {
+                    write_ent_model(mut w, it.variants[vi][mi])
+                }
+                w.end_array()
+            }
+            w.end_array()
+            write_opt_str_field(mut w, "material_modifier", it.material_modifier)
+            w.end_object()
+        }
+    }
+    w.end_object()
+    // decorations
+    w.key("decorations")
+    w.begin_object()
+    let dkeys = idx.decorations.keys_view().to_vec()
+    dkeys.sort()
+    for i in 0..dkeys.len() {
+        let k = dkeys[i]
+        if idx.decorations.lookup(k) is .Some(d) {
+            w.key(k)
+            w.begin_object()
+            w.field_str("name", d.name)
+            write_opt_str_field(mut w, "map", d.map)
+            write_opt_str_field(mut w, "collection", d.collection)
+            w.key("size")
+            write_i32_arr3(mut w, d.size)
+            w.key("map_size")
+            match d.map_size {
+                .Some(a) => write_i32_arr3(mut w, a),
+                .None => w.null(),
+            }
+            w.key("blocks")
+            w.begin_array()
+            for bi in 0..d.blocks.len() {
+                let (bn, dir, coord, flags) = d.blocks[bi]
+                w.begin_array()
+                w.str(bn)
+                w.u64(dir.to_u64())
+                write_i32_arr3(mut w, coord)
+                w.u64(flags.to_u64())
+                w.end_array()
+            }
+            w.end_array()
+            write_opt_u32_field(mut w, "level0", d.level0)
+            w.end_object()
+        }
+    }
+    w.end_object()
+    // collection_modifiers
+    w.key("collection_modifiers")
+    w.begin_object()
+    let cmkeys = idx.collection_modifiers.keys_view().to_vec()
+    cmkeys.sort()
+    for i in 0..cmkeys.len() {
+        let k = cmkeys[i]
+        if idx.collection_modifiers.lookup(k) is .Some(v) {
+            w.field_str(k, v)
+        }
+    }
+    w.end_object()
+    // errors
+    w.key("errors")
+    w.begin_array()
+    for i in 0..idx.errors.len() {
+        w.str(idx.errors[i])
+    }
+    w.end_array()
+    w.end_object()
+    std.bytes.Bytes.into_vec(move w.finish_bytes())
+}
+
+fn j_req_str(n: std.json.DocNode, what: str) -> str fails { packs.Error } {
+    let .Some(s) = n.as_str() else {
+        fail packs.err("index.json: expected string for $what")
+    }
+    s
+}
+
+fn j_req_bool(n: std.json.DocNode, what: str) -> bool fails { packs.Error } {
+    let .Some(b) = n.as_bool() else {
+        fail packs.err("index.json: expected bool for $what")
+    }
+    b
+}
+
+fn j_req_u64(n: std.json.DocNode, what: str) -> u64 fails { packs.Error } {
+    let .Some(v) = n.as_u64() else {
+        fail packs.err("index.json: expected u64 for $what")
+    }
+    v
+}
+
+fn j_req_i64(n: std.json.DocNode, what: str) -> i64 fails { packs.Error } {
+    let .Some(v) = n.as_i64() else {
+        fail packs.err("index.json: expected i64 for $what")
+    }
+    v
+}
+
+fn j_req_f32(n: std.json.DocNode, what: str) -> f32 fails { packs.Error } {
+    let .Some(v) = n.as_f64() else {
+        fail packs.err("index.json: expected number for $what")
+    }
+    v.to_f32()
+}
+
+fn j_opt_str_field(obj: std.json.DocNode, key: str) -> Option<str> fails { packs.Error } {
+    let .Some(n) = obj.get(key) else {
+        return .None
+    }
+    if n.is_null() {
+        return .None
+    }
+    .Some(j_req_str(n, key)?)
+}
+
+fn j_opt_u32_field(obj: std.json.DocNode, key: str) -> Option<u32> fails { packs.Error } {
+    let .Some(n) = obj.get(key) else {
+        return .None
+    }
+    if n.is_null() {
+        return .None
+    }
+    .Some(j_req_u64(n, key)?.to_u32())
+}
+
+fn j_opt_u64_field(obj: std.json.DocNode, key: str) -> Option<u64> fails { packs.Error } {
+    let .Some(n) = obj.get(key) else {
+        return .None
+    }
+    if n.is_null() {
+        return .None
+    }
+    .Some(j_req_u64(n, key)?)
+}
+
+fn j_f32_arr3(n: std.json.DocNode, what: str) -> [f32; 3] fails { packs.Error } {
+    let .Some(a0) = n.at(0) else { fail packs.err("index.json: $what[0]") }
+    let .Some(a1) = n.at(1) else { fail packs.err("index.json: $what[1]") }
+    let .Some(a2) = n.at(2) else { fail packs.err("index.json: $what[2]") }
+    [j_req_f32(a0, what)?, j_req_f32(a1, what)?, j_req_f32(a2, what)?]
+}
+
+fn j_f32_arr4(n: std.json.DocNode, what: str) -> [f32; 4] fails { packs.Error } {
+    let .Some(a0) = n.at(0) else { fail packs.err("index.json: $what[0]") }
+    let .Some(a1) = n.at(1) else { fail packs.err("index.json: $what[1]") }
+    let .Some(a2) = n.at(2) else { fail packs.err("index.json: $what[2]") }
+    let .Some(a3) = n.at(3) else { fail packs.err("index.json: $what[3]") }
+    [j_req_f32(a0, what)?, j_req_f32(a1, what)?, j_req_f32(a2, what)?, j_req_f32(a3, what)?]
+}
+
+fn j_i32_arr3(n: std.json.DocNode, what: str) -> [i32; 3] fails { packs.Error } {
+    let .Some(a0) = n.at(0) else { fail packs.err("index.json: $what[0]") }
+    let .Some(a1) = n.at(1) else { fail packs.err("index.json: $what[1]") }
+    let .Some(a2) = n.at(2) else { fail packs.err("index.json: $what[2]") }
+    [j_req_i64(a0, what)?.to_i32(), j_req_i64(a1, what)?.to_i32(), j_req_i64(a2, what)?.to_i32()]
+}
+
+fn j_ent_model(n: std.json.DocNode) -> packs.catalog.EntModel fails { packs.Error } {
+    if n.as_str() is .Some(s) {
+        if s == "None" {
+            return packs.catalog.EntModel.None
+        }
+        fail packs.err("index.json: unknown EntModel $s")
+    }
+    if n.get("Prefab") is .Some(v) {
+        return packs.catalog.EntModel.Prefab(j_req_str(v, "Prefab")?)
+    }
+    if n.get("Surface") is .Some(v) {
+        return packs.catalog.EntModel.Surface(j_req_u64(v, "Surface")?)
+    }
+    if n.get("Static") is .Some(v) {
+        let shape = j_opt_u64_field(v, "shape")?
+        let .Some(mc_n) = v.get("mesh_collidable") else {
+            fail packs.err("index.json: Static.mesh_collidable")
+        }
+        let mesh_collidable = j_req_bool(mc_n, "mesh_collidable")?
+        let source = j_opt_str_field(v, "source")?
+        return packs.catalog.EntModel.Static { shape, mesh_collidable, source }
+    }
+    if n.get("Trigger") is .Some(v) {
+        let waypoint = j_opt_u32_field(v, "waypoint")?
+        let shape = j_opt_u64_field(v, "shape")?
+        let .Some(m_n) = v.get("mergeable") else {
+            fail packs.err("index.json: Trigger.mergeable")
+        }
+        let mergeable = j_req_bool(m_n, "mergeable")?
+        let loc: Option<[f32; 12]> = match v.get("loc") {
+            .Some(ln) => {
+                if ln.is_null() {
+                    .None
+                } else {
+                    let a: [f32; 12] = [0.0; 12]
+                    for i in 0..12u64 {
+                        let .Some(el) = ln.at(i) else { fail packs.err("index.json: Trigger.loc[$i]") }
+                        a[i] = j_req_f32(el, "loc")?
+                    }
+                    .Some(a)
+                }
+            },
+            .None => .None,
+        }
+        return packs.catalog.EntModel.Trigger { waypoint, shape, mergeable, loc }
+    }
+    if n.get("BlockTrigger") is .Some(v) {
+        let waypoint = j_opt_u32_field(v, "waypoint")?
+        let .Some(s_n) = v.get("shape") else {
+            fail packs.err("index.json: BlockTrigger.shape")
+        }
+        let shape = j_req_u64(s_n, "shape")?
+        return packs.catalog.EntModel.BlockTrigger { waypoint, shape }
+    }
+    if n.get("Dyna") is .Some(v) {
+        let dyna_shape = j_opt_u64_field(v, "dyna_shape")?
+        let static_shape = j_opt_u64_field(v, "static_shape")?
+        let .Some(is_n) = v.get("is_static") else {
+            fail packs.err("index.json: Dyna.is_static")
+        }
+        let is_static = j_req_bool(is_n, "is_static")?
+        let source = j_opt_str_field(v, "source")?
+        return packs.catalog.EntModel.Dyna { dyna_shape, static_shape, is_static, source }
+    }
+    if n.get("Other") is .Some(v) {
+        let class_id = j_opt_u32_field(v, "class_id")?
+        let path = j_opt_str_field(v, "path")?
+        return packs.catalog.EntModel.Other { class_id, path }
+    }
+    if n.get("Vehicle") is .Some(v) {
+        let .Some(pn) = v.get("physics") else { fail packs.err("index.json: Vehicle.physics") }
+        let .Some(vn) = v.get("visual") else { fail packs.err("index.json: Vehicle.visual") }
+        return packs.catalog.EntModel.Vehicle {
+            physics: j_req_str(pn, "physics")?,
+            visual: j_req_str(vn, "visual")?,
+        }
+    }
+    fail packs.err("index.json: invalid EntModel")
+}
+
+fn j_block(n: std.json.DocNode) -> packs.catalog.Block fails { packs.Error } {
+    let name = j_opt_str_field(n, "name")?
+    let .Some(pn) = n.get("path") else { fail packs.err("index.json: Block.path") }
+    let path = j_req_str(pn, "path")?
+    let .Some(cn) = n.get("class_id") else { fail packs.err("index.json: Block.class_id") }
+    let class_id = j_req_u64(cn, "class_id")?.to_u32()
+    let waypoint = j_opt_str_field(n, "waypoint")?
+    let no_respawn = match n.get("no_respawn") {
+        .Some(rn) => j_req_bool(rn, "no_respawn")?,
+        .None => false,
+    }
+    let variants: Vec<packs.catalog.Variant> = []
+    if n.get("variants") is .Some(vn) {
+        let it = vn.elems()
+        while it.next(vn) is .Some(v) {
+            let .Some(gn) = v.get("ground") else { fail packs.err("index.json: Variant.ground") }
+            let ground = j_req_bool(gn, "ground")?
+            let .Some(in_) = v.get("index") else { fail packs.err("index.json: Variant.index") }
+            let index = j_req_u64(in_, "index")?
+            let mobils: Vec<Vec<packs.catalog.Mobil>> = []
+            if v.get("mobils") is .Some(mn) {
+                let git = mn.elems()
+                while git.next(mn) is .Some(gn2) {
+                    let g: Vec<packs.catalog.Mobil> = []
+                    let mit = gn2.elems()
+                    while mit.next(gn2) is .Some(m) {
+                        let prefab = j_opt_str_field(m, "prefab")?
+                        let geom_translation: Option<[f32; 3]> = match m.get("geom_translation") {
+                            .Some(tn) => if tn.is_null() { .None } else { .Some(j_f32_arr3(tn, "geom_translation")?) },
+                            .None => .None,
+                        }
+                        let geom_rotation: Option<[f32; 3]> = match m.get("geom_rotation") {
+                            .Some(rn2) => if rn2.is_null() { .None } else { .Some(j_f32_arr3(rn2, "geom_rotation")?) },
+                            .None => .None,
+                        }
+                        g.push(packs.catalog.Mobil { prefab, geom_translation, geom_rotation })
+                    }
+                    mobils.push(move g)
+                }
+            }
+            let units: Vec<[i32; 3]> = []
+            if v.get("units") is .Some(un) {
+                let uit = un.elems()
+                while uit.next(un) is .Some(u) {
+                    units.push(j_i32_arr3(u, "units")?)
+                }
+            }
+            let unit_clips: Vec<Vec<str>> = []
+            if v.get("unit_clips") is .Some(ucn) {
+                let ucit = ucn.elems()
+                while ucit.next(ucn) is .Some(uc) {
+                    let list: Vec<str> = []
+                    let cit = uc.elems()
+                    while cit.next(uc) is .Some(c) {
+                        list.push(j_req_str(c, "unit_clips")?)
+                    }
+                    unit_clips.push(move list)
+                }
+            }
+            let waypoint_trigger = j_opt_str_field(v, "waypoint_trigger")?
+            let waypoint_trigger_surface = j_opt_u64_field(v, "waypoint_trigger_surface")?
+            variants.push(packs.catalog.Variant {
+                ground,
+                index,
+                mobils: move mobils,
+                units: move units,
+                unit_clips: move unit_clips,
+                waypoint_trigger,
+                waypoint_trigger_surface,
+            })
+        }
+    }
+    let material_modifier = j_opt_str_field(n, "material_modifier")?
+    let material_modifier2 = j_opt_str_field(n, "material_modifier2")?
+    let clip_type = match n.get("clip_type") {
+        .Some(ctn) => j_req_u64(ctn, "clip_type")?.to_u32(),
+        .None => 0u32,
+    }
+    let symmetrical_clip = j_opt_str_field(n, "symmetrical_clip")?
+    packs.catalog.Block {
+        name,
+        path,
+        class_id,
+        waypoint,
+        no_respawn,
+        variants: move variants,
+        material_modifier,
+        material_modifier2,
+        clip_type,
+        symmetrical_clip,
+    }
+}
+
+fn decode_index_json(bytes: [u8]) -> packs.catalog.Index fails { packs.Error } {
+    let doc = try {
+        std.json.Doc.parse_bytes(bytes)?
+    } catch {
+        e => fail packs.err("index.json: ${e.format()}"),
+    }
+    let root = doc.root()
+    let idx = packs.catalog.Index.default()
+    if root.get("blocks") is .Some(bn) {
+        let it = bn.fields()
+        while it.next(bn) is .Some(f) {
+            idx.blocks.insert(f.key_str(), j_block(f.value)?)
+        }
+    }
+    if root.get("prefabs") is .Some(pn) {
+        let it = pn.fields()
+        while it.next(pn) is .Some(f) {
+            let ents: Vec<packs.catalog.Ent> = []
+            if f.value.get("ents") is .Some(en) {
+                let eit = en.elems()
+                while eit.next(en) is .Some(e) {
+                    let .Some(mn) = e.get("model") else { fail packs.err("index.json: Ent.model") }
+                    let model = j_ent_model(mn)?
+                    let .Some(rn) = e.get("rotation") else { fail packs.err("index.json: Ent.rotation") }
+                    let rotation = j_f32_arr4(rn, "rotation")?
+                    let .Some(posn) = e.get("position") else { fail packs.err("index.json: Ent.position") }
+                    let position = j_f32_arr3(posn, "position")?
+                    let params_class = j_opt_u32_field(e, "params_class")?
+                    let .Some(nn) = e.get("name") else { fail packs.err("index.json: Ent.name") }
+                    let name = j_req_str(nn, "name")?
+                    ents.push(packs.catalog.Ent {
+                        model: move model,
+                        rotation,
+                        position,
+                        params_class,
+                        name,
+                    })
+                }
+            }
+            idx.prefabs.insert(f.key_str(), packs.catalog.Prefab { ents: move ents })
+        }
+    }
+    if root.get("surfaces") is .Some(sn) {
+        let it = sn.elems()
+        while it.next(sn) is .Some(s) {
+            let .Some(srcn) = s.get("source") else { fail packs.err("index.json: SurfaceInfo.source") }
+            let source = j_req_str(srcn, "source")?
+            let mats: Vec<Option<str>> = []
+            if s.get("materials") is .Some(mn) {
+                let mit = mn.elems()
+                while mit.next(mn) is .Some(m) {
+                    if m.is_null() {
+                        mats.push(.None)
+                    } else {
+                        mats.push(.Some(j_req_str(m, "materials")?))
+                    }
+                }
+            }
+            let extra_refs = match s.get("extra_refs") {
+                .Some(en) => j_req_u64(en, "extra_refs")?.to_u32(),
+                .None => 0u32,
+            }
+            let tree: Option<packs.veget.Params> = match s.get("tree") {
+                .Some(tn) => {
+                    if tn.is_null() {
+                        .None
+                    } else {
+                        let .Some(svn) = tn.get("scale_variation") else { fail packs.err("index.json: tree.scale_variation") }
+                        let .Some(tdn) = tn.get("tilt_degrees") else { fail packs.err("index.json: tree.tilt_degrees") }
+                        let .Some(ryn) = tn.get("random_y") else { fail packs.err("index.json: tree.random_y") }
+                        .Some(packs.veget.Params {
+                            scale_variation: j_req_f32(svn, "scale_variation")?,
+                            tilt_degrees: j_req_f32(tdn, "tilt_degrees")?,
+                            random_y: j_req_bool(ryn, "random_y")?,
+                        })
+                    }
+                },
+                .None => .None,
+            }
+            idx.surfaces.push(packs.catalog.SurfaceInfo {
+                source,
+                materials: move mats,
+                extra_refs,
+                tree,
+            })
+        }
+    }
+    if root.get("materials") is .Some(mn) {
+        let it = mn.fields()
+        while it.next(mn) is .Some(f) {
+            let .Some(s0) = f.value.at(0) else { fail packs.err("index.json: materials[0]") }
+            let .Some(s1) = f.value.at(1) else { fail packs.err("index.json: materials[1]") }
+            idx.materials.insert(f.key_str(), (j_req_u64(s0, "surface")?.to_u8(), j_req_u64(s1, "gameplay")?.to_u8()))
+        }
+    }
+    if root.get("modifiers") is .Some(modn) {
+        let it = modn.fields()
+        while it.next(modn) is .Some(f) {
+            let skin = j_opt_str_field(f.value, "skin")?
+            let .Some(fn_) = f.value.get("folder") else { fail packs.err("index.json: Modifier.folder") }
+            let folder = j_req_str(fn_, "folder")?
+            let skinned: Vec<(str, str)> = []
+            if f.value.get("skinned") is .Some(skn) {
+                let sit = skn.elems()
+                while sit.next(skn) is .Some(pair) {
+                    let .Some(a) = pair.at(0) else { fail packs.err("index.json: skinned[0]") }
+                    let .Some(b) = pair.at(1) else { fail packs.err("index.json: skinned[1]") }
+                    skinned.push((j_req_str(a, "skinned[0]")?, j_req_str(b, "skinned[1]")?))
+                }
+            }
+            idx.modifiers.insert(f.key_str(), packs.catalog.Modifier { skin, folder, skinned: move skinned })
+        }
+    }
+    if root.get("items") is .Some(in_) {
+        let it = in_.fields()
+        while it.next(in_) is .Some(f) {
+            let models: Vec<packs.catalog.EntModel> = []
+            if f.value.get("models") is .Some(mn) {
+                let mit = mn.elems()
+                while mit.next(mn) is .Some(m) {
+                    models.push(j_ent_model(m)?)
+                }
+            }
+            let variants: Vec<Vec<packs.catalog.EntModel>> = []
+            if f.value.get("variants") is .Some(vn) {
+                let vit = vn.elems()
+                while vit.next(vn) is .Some(v) {
+                    let vm: Vec<packs.catalog.EntModel> = []
+                    let mit = v.elems()
+                    while mit.next(v) is .Some(m) {
+                        vm.push(j_ent_model(m)?)
+                    }
+                    variants.push(move vm)
+                }
+            }
+            let material_modifier = j_opt_str_field(f.value, "material_modifier")?
+            idx.items.insert(f.key_str(), packs.catalog.Item {
+                models: move models,
+                variants: move variants,
+                material_modifier,
+            })
+        }
+    }
+    if root.get("decorations") is .Some(dn) {
+        let it = dn.fields()
+        while it.next(dn) is .Some(f) {
+            let .Some(nn) = f.value.get("name") else { fail packs.err("index.json: Decoration.name") }
+            let name = j_req_str(nn, "name")?
+            let map = j_opt_str_field(f.value, "map")?
+            let collection = j_opt_str_field(f.value, "collection")?
+            let .Some(sn) = f.value.get("size") else { fail packs.err("index.json: Decoration.size") }
+            let size = j_i32_arr3(sn, "size")?
+            let map_size: Option<[i32; 3]> = match f.value.get("map_size") {
+                .Some(msn) => if msn.is_null() { .None } else { .Some(j_i32_arr3(msn, "map_size")?) },
+                .None => .None,
+            }
+            let blocks: Vec<(str, u8, [i32; 3], u32)> = []
+            if f.value.get("blocks") is .Some(bn) {
+                let bit = bn.elems()
+                while bit.next(bn) is .Some(b) {
+                    let .Some(b0) = b.at(0) else { fail packs.err("index.json: Decoration.blocks[0]") }
+                    let .Some(b1) = b.at(1) else { fail packs.err("index.json: Decoration.blocks[1]") }
+                    let .Some(b2) = b.at(2) else { fail packs.err("index.json: Decoration.blocks[2]") }
+                    let .Some(b3) = b.at(3) else { fail packs.err("index.json: Decoration.blocks[3]") }
+                    blocks.push((
+                        j_req_str(b0, "block.name")?,
+                        j_req_u64(b1, "block.dir")?.to_u8(),
+                        j_i32_arr3(b2, "block.coord")?,
+                        j_req_u64(b3, "block.flags")?.to_u32(),
+                    ))
+                }
+            }
+            let level0 = j_opt_u32_field(f.value, "level0")?
+            idx.decorations.insert(f.key_str(), packs.catalog.Decoration {
+                name,
+                map,
+                collection,
+                size,
+                map_size,
+                blocks: move blocks,
+                level0,
+            })
+        }
+    }
+    if root.get("collection_modifiers") is .Some(cmn) {
+        let it = cmn.fields()
+        while it.next(cmn) is .Some(f) {
+            idx.collection_modifiers.insert(f.key_str(), j_req_str(f.value, "collection_modifiers")?)
+        }
+    }
+    if root.get("errors") is .Some(en) {
+        let it = en.elems()
+        while it.next(en) is .Some(e) {
+            idx.errors.push(j_req_str(e, "errors")?)
+        }
+    }
+    idx
+}
+
+// =========================================================================
+// Unit tests (ported from assets.rs)
+// =========================================================================
+
+fn make_test_catalog(material: u16) -> packs.catalog.Catalog {
+    let idx = packs.catalog.Index.default()
+    idx.materials.insert("surface", (material.to_u8(), 0u8))
+    packs.catalog.Catalog {
+        index: move idx,
+        surfaces: [packs.surface.Surface {
+            version: 0,
+            surf_version: 0,
+            surf: .None,
+            materials: [],
+            material_ids: [material],
+        }],
+    }
+}
+
+test "map_catalogs_keep_surface_ids_and_materials_independent" {
+    let base = Assets.from_catalog(move make_test_catalog(1))
+    let first = base.clone()
+    let second = base.clone()
+    first.add_catalog(move make_test_catalog(2))
+    second.add_catalog(move make_test_catalog(3))
+    let fork = first.clone()
+    fork.add_catalog(move make_test_catalog(4))
+    let cases: Vec<(Assets, Vec<u16>)> = [
+        (base, [1u16]),
+        (first, [1u16, 2u16]),
+        (second, [1u16, 3u16]),
+        (fork, [1u16, 2u16, 4u16]),
+    ]
+    for ci in 0..cases.len() {
+        let (assets, expected) = cases[ci]
+        let actual: Vec<u16> = []
+        for id in 0..assets.surface_count() {
+            actual.push(assets.surface(id).material_ids[0])
+        }
+        assert actual == expected
+        assert assets.index.materials.lookup("surface") == .Some((expected[expected.len() - 1].to_u8(), 0u8))
+    }
+}
+
+fn yaw90() -> Loc {
+    let h: f32 = 0.70710678
+    Loc { rotation: [0.0, h, 0.0, h], position: [0.0, 0.0, 0.0] }
+}
+
+fn apply_mat(m: [f32; 9], v: [f32; 3]) -> [f32; 3] {
+    [
+        m[0] * v[0] + m[1] * v[1] + m[2] * v[2],
+        m[3] * v[0] + m[4] * v[1] + m[5] * v[2],
+        m[6] * v[0] + m[7] * v[1] + m[8] * v[2],
+    ]
+}
+
+test "quarter_turn_about_y_maps_x_to_minus_z" {
+    let r = apply_mat(yaw90().matrix(), [1.0, 0.0, 0.0])
+    assert std.f32.abs(r[0]) < 1.0e-6 && std.f32.abs(r[1]) < 1.0e-6 && std.f32.abs(r[2] + 1.0) < 1.0e-6
+}
+
+test "composition_rotates_the_child_offset" {
+    let parent = Loc { position: [10.0, 0.0, 0.0], ..yaw90() }
+    let child = Loc { rotation: [0.0, 0.0, 0.0, 1.0], position: [1.0, 2.0, 0.0] }
+    let c = parent.then(child)
+    assert std.f32.abs(c.position[0] - 10.0) < 1.0e-5
+        && std.f32.abs(c.position[1] - 2.0) < 1.0e-5
+        && std.f32.abs(c.position[2] + 1.0) < 1.0e-5
+    let twice = yaw90().then(yaw90()).matrix()
+    assert std.f32.abs(twice[0] + 1.0) < 1.0e-5 && std.f32.abs(twice[8] + 1.0) < 1.0e-5
+}
+
+test "save_and_open_roundtrip" {
+    provide { std.sys.MemFs } {
+        let cat = packs.catalog.Catalog.default()
+        cat.index.materials.insert("Stadium\\Media\\Material\\Road.Material.Gbx", (2u8, 0u8))
+        cat.index.surfaces.push(packs.catalog.SurfaceInfo {
+            source: "Road.Shape.Gbx",
+            materials: [.Some("Stadium\\Media\\Material\\Road.Material.Gbx")],
+            extra_refs: 0,
+            tree: .None,
+        })
+        cat.surfaces.push(packs.surface.Surface {
+            version: 4,
+            surf_version: 2,
+            surf: .None,
+            materials: [],
+            material_ids: [2u16],
+        })
+        save(cat, "/tmp/test_assets")?
+        let loaded = Assets.open("/tmp/test_assets")?
+        assert loaded.surface_count() == 1
+        assert loaded.surface(0).material_ids == [2u16]
+        assert loaded.material_ids("Stadium\\Media\\Material\\Road.Material.Gbx") == .Some(packs.material.MaterialIds { surface: 2u8, gameplay: 0u8 })
+    }
+}

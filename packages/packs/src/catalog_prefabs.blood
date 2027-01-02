@@ -1,0 +1,168 @@
+namespace packs.catalog
+
+fn Crawler.prefab(mut c: Crawler, path: str) needs { std.sys.Fs } fails { packs.Error } {
+    let (buf, l) = c.read(path)?
+    let p = packs.prefab.read_prefab(buf.view_of(), l, path)?
+    let _ = c.store_prefab(path, move p, path, l.head)?
+}
+
+fn Crawler.store_prefab(
+    mut c: Crawler,
+    name: str,
+    move p: packs.prefab.Prefab,
+    owner: str,
+    head: packs.unpack.GbxHead,
+) -> EntModel needs { std.sys.Fs } fails { packs.Error } {
+    let empty = true
+    let ents = Vec.with_capacity<Ent>(p.ents.len())
+    for k in 0..p.ents.len() {
+        let e = p.ents[k]
+        let model = c.store_model(e.model.clone(), "${name}#ent${k}", owner, head)?
+        if e.model_index != std.u32.MAX {
+            c.shared_models.insert(
+                NodeKey { path: packs.packs.path_key(owner), index: e.model_index },
+                model.clone(),
+            )
+        }
+        if !(model is .None) {
+            empty = false
+        }
+        let params_class: Option<u32> = match e.params {
+            .Some((pc, _)) => .Some(pc),
+            .None => .None,
+        }
+        ents.push(Ent {
+            model: move model,
+            rotation: e.rotation,
+            position: e.position,
+            params_class,
+            name: e.name.clone(),
+        })
+    }
+    c.cat.index.prefabs.insert(name.clone(), Prefab { ents: move ents })
+    if empty {
+        EntModel.None
+    } else {
+        EntModel.Prefab(name.clone())
+    }
+}
+
+fn Crawler.shared_model(
+    mut c: Crawler,
+    owner: str,
+    index: u32,
+) -> EntModel needs { std.sys.Fs } fails { packs.Error } {
+    let key = NodeKey { path: packs.packs.path_key(owner), index }
+    if c.shared_models.lookup(key) is .Some(model) {
+        return model
+    }
+    let (buf, layout) = c.read(owner)?
+    let node_opt: Option<packs.nodes.NodeSpan> = .None
+    for i in 0..layout.nodes.len() {
+        if layout.nodes[i].index == index {
+            node_opt = .Some(layout.nodes[i])
+            break
+        }
+    }
+    let .Some(node) = node_opt else {
+        fail packs.err("missing model node $index")
+    }
+    let head = layout.head.clone()
+    let ctx = packs.prefab.Ctx.new(buf.view_of(), layout, owner)
+    let reader = gbx.reader.Reader.new(buf.view_of())
+    try {
+        reader.skip(node.start)?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+    let model = ctx.model(mut reader, node.class_id)?
+    if !c.reading_models.insert(key.clone()) {
+        fail packs.err("cyclic model node $index in $owner")
+    }
+    let result: Result<EntModel, packs.Error> = try {
+        c.store_model(packs.prefab.NodeLink.Inline(move model), "${owner}#node${index}", owner, head)?
+    }
+    let _ = c.reading_models.remove(key)
+    let stored = result?
+    c.shared_models.insert(key, stored.clone())
+    stored
+}
+
+fn Crawler.store_model(
+    mut c: Crawler,
+    move link: packs.prefab.NodeLink<packs.prefab.Model>,
+    source: str,
+    owner: str,
+    head: packs.unpack.GbxHead,
+) -> EntModel needs { std.sys.Fs } fails { packs.Error } {
+    let path = owner
+    match link {
+        .Null => EntModel.None,
+        .Earlier(index) => c.shared_model(owner, index)?,
+        .External(x) => c.external_model(x),
+        .Inline(.Prefab(p)) => {
+            let nested = "${source}#prefab"
+            c.store_prefab(nested, move p.into_inner(), owner, head)?
+        },
+        .Inline(.StaticObject(so)) => {
+            c.static_object(move so, path, head, source.clone(), MeshCollision.Ignored)
+        },
+        .Inline(.Surface(s)) => {
+            EntModel.Surface(c.add_surface(move s, source.clone(), head, path))
+        },
+        .Inline(.DynaObject(d)) => c.dyna(move d, path, head, source.clone(), .None),
+        .Inline(.Trigger { waypoint, shape, mergeable }) => {
+            let shape_id: Option<u64> = match shape {
+                .Inline(s) => .Some(c.add_surface(move s, "${source}#trigger", head, path)),
+                .External(p) => c.shape_file(p),
+                _ => .None,
+            }
+            EntModel.Trigger {
+                waypoint,
+                shape: shape_id,
+                mergeable,
+                loc: .None,
+            }
+        },
+        .Inline(.Kinematic(_)) => EntModel.Other {
+            class_id: .Some(0x2f0ca000),
+            path: .None,
+        },
+        .Inline(.Other(0x0915c000 | 0x09160000)) => EntModel.None,
+        .Inline(.Other(cls)) => EntModel.Other {
+            class_id: .Some(cls),
+            path: .None,
+        },
+    }
+}
+
+fn Crawler.external_model(mut c: Crawler, path: str) -> EntModel needs { std.sys.Fs } {
+    let lower = std.text.ascii_lower_str(path)
+    if lower.ends_with(".prefab.gbx") {
+        c.enqueue(path)
+        EntModel.Prefab(path.clone())
+    } else if c.set.class_of(path) == .Some(0x2f086000) {
+        c.veget_file(path)
+    } else if lower.ends_with(".staticobject.gbx") {
+        c.static_file(path, MeshCollision.Ignored)
+    } else if lower.ends_with(".dynaobject.gbx") || c.is_dyna_file(path) {
+        c.dyna_file(path)
+    } else if lower.ends_with(".shape.gbx") {
+        match c.shape_file(path) {
+            .Some(id) => EntModel.Surface(id),
+            .None => EntModel.Other {
+                class_id: .None,
+                path: .Some(path.clone()),
+            },
+        }
+    } else {
+        EntModel.Other {
+            class_id: c.set.class_of(path),
+            path: .Some(path.clone()),
+        }
+    }
+}
+
+fn Crawler.is_dyna_file(c: Crawler, path: str) -> bool {
+    c.set.class_of(path) == .Some(0x09144000)
+}

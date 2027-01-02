@@ -1,0 +1,208 @@
+namespace search.optimize
+
+const POOL: u64 = 6
+const DIFFERENT_M: f32 = 4.0
+const SHAPE_POINTS: u64 = 16
+
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    Rejected,
+    Kept,
+    Best,
+}
+
+fn sq_dist3(p: [f32; 3], q: [f32; 3]) -> f32 {
+    let d0 = p[0] - q[0]
+    let d1 = p[1] - q[1]
+    let d2 = p[2] - q[2]
+    d0 * d0 + d1 * d1 + d2 * d2
+}
+
+pub fn difference(a: [[f32; 3]], b: [[f32; 3]]) -> f32 {
+    difference_below(a, b, std.f32.INFINITY)
+}
+
+pub fn difference_below(a: [[f32; 3]], b: [[f32; 3]], limit: f32) -> f32 {
+    if a.is_empty() || b.is_empty() {
+        return std.f32.INFINITY
+    }
+    let far_sq: f32 = 0.0
+    let limit_sq: f32 = if std.f32.is_finite(limit) { limit * limit } else { std.f32.INFINITY }
+    for dir in 0..2u64 {
+        let from_a = dir == 0
+        let from_len = if from_a { a.len() } else { b.len() }
+        let to_len = if from_a { b.len() } else { a.len() }
+        let sample = SHAPE_POINTS
+        while sample > 0 {
+            sample = sample - 1
+            let i = sample * (from_len - 1) / (SHAPE_POINTS - 1)
+            let p = if from_a { a[i] } else { b[i] }
+            let best_sq: f32 = std.f32.INFINITY
+            if i < to_len {
+                let q = if from_a { b[i] } else { a[i] }
+                let d0 = sq_dist3(p, q)
+                if d0 <= far_sq {
+                    continue
+                }
+                best_sq = d0
+            }
+            // Scan outward from i (time-aligned trails hit d2 <= far_sq quickly!)
+            let center = if i < to_len { i } else { to_len - 1 }
+            let done_early = false
+            let d_step: u64 = 1
+            while center >= d_step || center + d_step < to_len {
+                if center + d_step < to_len {
+                    let q = if from_a { b[center + d_step] } else { a[center + d_step] }
+                    let d2 = sq_dist3(p, q)
+                    if d2 <= far_sq {
+                        done_early = true
+                        break
+                    }
+                    if d2 < best_sq {
+                        best_sq = d2
+                    }
+                }
+                if center >= d_step {
+                    let q = if from_a { b[center - d_step] } else { a[center - d_step] }
+                    let d2 = sq_dist3(p, q)
+                    if d2 <= far_sq {
+                        done_early = true
+                        break
+                    }
+                    if d2 < best_sq {
+                        best_sq = d2
+                    }
+                }
+                d_step = d_step + 1
+            }
+            if done_early {
+                continue
+            }
+            if i >= to_len {
+                let q = if from_a { b[center] } else { a[center] }
+                let d2 = sq_dist3(p, q)
+                if d2 < best_sq {
+                    best_sq = d2
+                }
+            }
+            if best_sq > far_sq {
+                far_sq = best_sq
+            }
+            if far_sq >= limit_sq {
+                return limit
+            }
+        }
+    }
+    let far = std.f32.sqrt(far_sq)
+    if far >= limit { limit } else { far }
+}
+
+pub fn pool_insert(mut pool: Vec<Line>, move child: Line) -> Outcome {
+    let best = child.score.quality_cmp(pool[0].score) > 0
+    if !pool_keep(mut pool, move child) {
+        return Outcome.Rejected
+    }
+    pool.sort_by(|a, b| b.score.quality_ordering(a.score))
+    if best { Outcome.Best } else { Outcome.Kept }
+}
+
+fn pool_keep(mut pool: Vec<Line>, move child: Line) -> bool {
+    if pool.len() == POOL && !(child.score.quality_cmp(pool[POOL - 1].score) > 0) {
+        return false
+    }
+    let nearest: Option<u64> = .None
+    let limit = DIFFERENT_M
+    for i in 0..pool.len() {
+        let d = difference_below(child.trail.view_of(), pool[i].trail.view_of(), limit)
+        if d < limit {
+            nearest = .Some(i)
+            limit = d
+            if d == 0.0 {
+                break
+            }
+        }
+    }
+    if nearest is .Some(near) {
+        if child.score.quality_cmp(pool[near].score) > 0 {
+            pool[near] = move child
+            return true
+        }
+        return false
+    }
+    if pool.len() < POOL {
+        pool.push(move child)
+        return true
+    }
+    let worst: u64 = 0
+    for i in 1..pool.len() {
+        if pool[i].score.quality_cmp(pool[worst].score) < 0 {
+            worst = i
+        }
+    }
+    pool[worst] = move child
+    true
+}
+
+test "bounded_trail_comparison_matches_exhaustive_sampling" {
+    let rng = std.rand.seeded(73)
+    let lens: [u64; 6] = [1, 9, 16, 17, 154, 434]
+    for li in 0..6u64 {
+        let len = lens[li]
+        let a: Vec<[f32; 3]> = []
+        for i in 0..len {
+            a.push([i.to_f32(), 0.0, 0.0])
+        }
+        let b = a.clone()
+        for _ in 0..20u64 {
+            let idx = rng.below(len)
+            b[idx][1] = rng.range_f32(-8.0, 8.0)
+            b.push([len.to_f32(), 0.0, 0.0])
+            let expected: f32 = 0.0
+            for dir in 0..2u64 {
+                let from_len = if dir == 0 { a.len() } else { b.len() }
+                let to_len = if dir == 0 { b.len() } else { a.len() }
+                for j in 0..SHAPE_POINTS {
+                    let p = if dir == 0 {
+                        a[j * (from_len - 1) / (SHAPE_POINTS - 1)]
+                    } else {
+                        b[j * (from_len - 1) / (SHAPE_POINTS - 1)]
+                    }
+                    let best: f32 = std.f32.INFINITY
+                    for k in 0..to_len {
+                        let q = if dir == 0 { b[k] } else { a[k] }
+                        let d2 = sq_dist3(p, q)
+                        if d2 < best { best = d2 }
+                    }
+                    let d = std.f32.sqrt(best)
+                    if d > expected { expected = d }
+                }
+            }
+            assert difference(a.view_of(), b.view_of()) == expected
+            let limits: [f32; 3] = [0.1, DIFFERENT_M, expected]
+            for ki in 0..3u64 {
+                let lim = limits[ki]
+                assert difference_below(a.view_of(), b.view_of(), lim) == std.f32.min(expected, lim)
+            }
+        }
+    }
+    let empty: [[f32; 3]; 0] = []
+    assert std.f32.is_infinite(difference(empty, empty))
+}
+
+test "lines_differ_by_their_farthest_point_not_by_speed" {
+    let straight: Vec<[f32; 3]> = []
+    for i in 0..100u64 {
+        straight.push([0.0, 0.0, i.to_f32()])
+    }
+    let faster: Vec<[f32; 3]> = []
+    for i in 0..50u64 {
+        faster.push([0.0, 0.0, 2.0 * i.to_f32()])
+    }
+    assert difference(straight.view_of(), faster.view_of()) <= 1.0
+    let bulge: Vec<[f32; 3]> = []
+    for i in 0..100u64 {
+        let x: f32 = if i >= 40 && i < 60 { 6.0 } else { 0.0 }
+        bulge.push([x, 0.0, i.to_f32()])
+    }
+    assert difference(straight.view_of(), bulge.view_of()) >= DIFFERENT_M
+}

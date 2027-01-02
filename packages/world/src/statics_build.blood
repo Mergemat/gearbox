@@ -1,0 +1,97 @@
+namespace world.statics.build
+
+fn push_items(
+    mut out_items: Vec<world.statics.items.ItemSpec>,
+    move items: Vec<world.statics.items.ItemSpec>,
+    waypoint: Option<u32>,
+) {
+    for item in items {
+        let it = item
+        if it.kind is .Waypoint(_) {
+            it.kind = world.statics.items.Kind.Waypoint(waypoint)
+        }
+        out_items.push(it)
+    }
+}
+
+pub fn static_items_with_catalog(
+    map: gbx.map.Map,
+    assets: packs.assets.Assets,
+    move catalog: world.statics.model.Catalog,
+    item_wps: [Option<str>],
+) -> (world.statics.packs.PackSource, Vec<world.statics.items.ItemSpec>) fails { world.Error } {
+    let env = world.statics.packs.environment(map)?
+    let src = world.statics.packs.PackSource.with_catalog(move catalog, env)
+    let out_items: Vec<world.statics.items.ItemSpec> = Vec.with_capacity(
+        map.blocks.len() + map.baked_blocks.len() + map.items.len(),
+    )
+    let gaps: Vec<str> = []
+    let placed_list = world.statics.mapworld.blocks(map, assets, mut src)?
+    let next_wp: u32 = 0
+    let bi: u64 = 0
+    for placed in move placed_list {
+        let block = if bi < map.blocks.len() {
+            map.blocks[bi]
+        } else {
+            map.baked_blocks[bi - map.blocks.len()]
+        }
+        let has_wp = bi < map.blocks.len() && assets.block_waypoint(block.name, src.env).is_some()
+        let wp: Option<u32> = if has_wp {
+            let id = next_wp
+            next_wp = next_wp + 1
+            .Some(id)
+        } else {
+            .None
+        }
+        match move placed {
+            .Items(items) => push_items(mut out_items, move items, wp),
+            .Hidden => {},
+            .UnknownModel(why) => {
+                gaps.push("block ${block.name} at [${block.coord[0]}, ${block.coord[1]}, ${block.coord[2]}]: unknown model ($why)")
+            },
+        }
+        bi = bi + 1
+    }
+    let item_results = world.statics.anchored.items(map, assets, mut src)
+    let ii: u64 = 0
+    for res in move item_results {
+        let wp: Option<u32> = match item_wps[ii] {
+            .Some(_) => {
+                let id = next_wp
+                next_wp = next_wp + 1
+                .Some(id)
+            },
+            .None => .None,
+        }
+        match move res {
+            .Ok(items) => push_items(mut out_items, move items, wp),
+            .Err(e) => {
+                let nm = map.items[ii].model ?? "<none>"
+                gaps.push("item $nm: $e")
+            },
+        }
+        ii = ii + 1
+    }
+    match try world.statics.decoration.items(map, assets, mut src) {
+        .Ok(items) => {
+            for it in move items {
+                out_items.push(it)
+            }
+        },
+        .Err(e) => gaps.push("decoration: ${e.message}"),
+    }
+    if !gaps.is_empty() {
+        let joined = std.text.join(gaps, "; ")
+        fail world.Error.new("map objects incomplete: $joined")
+    }
+    (move src, move out_items)
+}
+
+pub fn static_items(
+    map: gbx.map.Map,
+    assets: world.statics.MapAssets,
+) -> (world.statics.packs.PackSource, Vec<world.statics.items.ItemSpec>) needs { std.sys.Fs } fails { world.Error } {
+    let catalog = assets.geometry(map)?
+    let item_wps = world.statics.spawn.item_waypoint_tags(map, assets.assets, assets.packs)?
+    static_items_with_catalog(map, assets.assets, move catalog, item_wps.view_of())?
+}

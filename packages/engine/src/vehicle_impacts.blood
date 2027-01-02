@@ -1,0 +1,272 @@
+namespace engine.vehicle
+
+const IMPACTS_TINY: f32 = 1.0e-10
+const UPPER_CONTACT_HEIGHT: f32 = 0.3
+const NO_REFERENCE: u8 = 255
+
+@derive(Copy, Eq, Show)
+pub struct ImpactModel {
+    pub references: [engine.math.Vec3; 9] = [
+        engine.math.VEC3_ZERO,
+        engine.math.VEC3_ZERO,
+        engine.math.VEC3_ZERO,
+        engine.math.VEC3_ZERO,
+        engine.math.VEC3_ZERO,
+        engine.math.VEC3_ZERO,
+        engine.math.VEC3_ZERO,
+        engine.math.VEC3_ZERO,
+        engine.math.VEC3_ZERO,
+    ],
+    pub wear_thresholds: [f32; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    pub wear_scales: [f32; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    pub wear_delay_ms: u32 = 0,
+    pub event_threshold: f32 = 0.0,
+    pub driven_wheels: [bool; 4] = [false, false, false, false],
+    pub ceiling_height: f32 = 0.0,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Summary {
+    pub material: u16 = 0,
+    pub point: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub normal: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub velocity: engine.math.Vec3 = engine.math.VEC3_ZERO,
+}
+
+pub fn two_nearest(points: [engine.math.Vec3; 9], point: engine.math.Vec3) -> ([u8; 2], [f32; 2]) {
+    let near = std.f32.MAX
+    let far = std.f32.MAX
+    let indices: [u8; 2] = [NO_REFERENCE, NO_REFERENCE]
+    let index: u64 = 0
+    while index < 9 {
+        let reference = points[index]
+        let delta = point.sub(reference)
+        let squared = delta.y * delta.y + delta.x * delta.x + delta.z * delta.z
+        if far > squared {
+            if near > squared {
+                far = near
+                indices[1] = indices[0]
+                near = squared
+                indices[0] = index.to_u8()
+            } else {
+                far = squared
+                indices[1] = index.to_u8()
+            }
+        }
+        index = index + 1
+    }
+    let sum = near + far
+    (indices, [1.0 - near / sum, 1.0 - far / sum])
+}
+
+pub fn add_saturate1(mut value: f32, addition: f32) {
+    let next = addition + value
+    value = if 1.0 < next { 1.0 } else { next }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Category {
+    Body,
+    Wheel,
+    FreeWheel,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Accumulator {
+    pub count: u32 = 0,
+    pub point: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub normal: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub peak: f32 = 0.0,
+    pub material: u8 = 0,
+    pub gripping: u32 = 0,
+}
+
+@overflow(wrap)
+pub fn Vehicle.accumulate_contact(
+    mut v: Vehicle,
+    model: ImpactModel,
+    now: u32,
+    contact: Summary,
+    wheel: Option<u64>,
+    gripping: bool,
+    depth: bool,
+) {
+    let velocity = contact.velocity
+    let squared = velocity.x * velocity.x + velocity.y * velocity.y + velocity.z * velocity.z
+    if IMPACTS_TINY > squared {
+        return
+    }
+    let length = std.f32.sqrt(squared)
+    let normal = contact.normal
+    let strength = std.f32.abs(velocity.y * normal.y + velocity.x * normal.x + velocity.z * normal.z)
+    let flags = ImpactFlags.new(v.impact_flags)
+    if depth {
+        flags.insert(IMPACT_FLAGS_DEPTH)
+    }
+    v.impact_flags = flags.raw
+    let category = match wheel {
+        .None => Category.Body,
+        .Some(w) => {
+            if !(std.f32.abs(normal.y) >= 0.25) {
+                Category.Body
+            } else if !model.driven_wheels[w] {
+                Category.FreeWheel
+            } else {
+                Category.Wheel
+            }
+        },
+    }
+    let accumulator = v.impact(category)
+    if strength > accumulator.peak {
+        accumulator.peak = strength
+        accumulator.material = contact.material.to_u8()
+        accumulator.gripping = if gripping { 1u32 } else { 0u32 }
+    }
+    accumulator.point = contact.point.add(accumulator.point)
+    accumulator.normal = contact.normal.add(accumulator.normal)
+    accumulator.count = accumulator.count + 1u32
+    v.set_impact(category, accumulator)
+    if engine.surface.is_soft(contact.material.to_u8()) {
+        return
+    }
+    if wheel is .Some(_) && !(contact.point.y > UPPER_CONTACT_HEIGHT) {
+        return
+    }
+    let (_, weights) = two_nearest(model.references, contact.point)
+    let i: u64 = 0
+    while i < 2 {
+        if weights[i] * length > model.event_threshold {
+            v.recent_events[0] = now
+        }
+        i = i + 1
+    }
+}
+
+@overflow(wrap)
+pub fn Vehicle.impact_wear(
+    mut v: Vehicle,
+    model: ImpactModel,
+    now: u32,
+    contact: Summary,
+    start: u32,
+) {
+    let velocity = contact.velocity
+    let squared = velocity.x * velocity.x + velocity.y * velocity.y + velocity.z * velocity.z
+    if IMPACTS_TINY > squared || !(contact.point.y > UPPER_CONTACT_HEIGHT) {
+        return
+    }
+    let normal = contact.normal
+    let strength = std.f32.abs(velocity.y * normal.y + velocity.x * normal.x + velocity.z * normal.z)
+    let (indices, weights) = two_nearest(model.references, contact.point)
+    let wear = v.wear
+    let i: u64 = 0
+    while i < 2 {
+        let idx = indices[i].to_u64()
+        let weight = weights[i]
+        if strength > model.wear_thresholds[idx] {
+            let amount = if start == std.u32.MAX || now < model.wear_delay_ms + start {
+                0.0
+            } else {
+                strength * model.wear_scales[idx]
+            }
+            let cur = wear[idx]
+            add_saturate1(mut cur, amount * weight)
+            wear[idx] = cur
+        }
+        i = i + 1
+    }
+    v.wear = wear
+}
+
+pub fn Vehicle.impact(v: Vehicle, category: Category) -> Accumulator {
+    match category {
+        .Body => Accumulator {
+            count: v.body_impact_count,
+            point: engine.math.Vec3.new(
+                v.body_impact_point_x,
+                v.body_impact_point_y,
+                v.body_impact_point_z,
+            ),
+            normal: engine.math.Vec3.new(
+                v.body_impact_normal_x,
+                v.body_impact_normal_y,
+                v.body_impact_normal_z,
+            ),
+            peak: v.body_impact_peak,
+            material: v.body_impact_material,
+            gripping: 0,
+        },
+        .Wheel => Accumulator {
+            count: v.wheel_impact_count,
+            point: engine.math.Vec3.new(
+                v.wheel_impact_point_x,
+                v.wheel_impact_point_y,
+                v.wheel_impact_point_z,
+            ),
+            normal: engine.math.Vec3.new(
+                v.wheel_impact_normal_x,
+                v.wheel_impact_normal_y,
+                v.wheel_impact_normal_z,
+            ),
+            peak: v.wheel_impact_peak,
+            material: v.wheel_impact_material,
+            gripping: v.wheel_impact_gripping,
+        },
+        .FreeWheel => Accumulator {
+            count: v.free_wheel_impact_count,
+            point: engine.math.Vec3.new(
+                v.free_wheel_impact_point_x,
+                v.free_wheel_impact_point_y,
+                v.free_wheel_impact_point_z,
+            ),
+            normal: engine.math.Vec3.new(
+                v.free_wheel_impact_normal_x,
+                v.free_wheel_impact_normal_y,
+                v.free_wheel_impact_normal_z,
+            ),
+            peak: v.free_wheel_impact_peak,
+            material: v.free_wheel_impact_material,
+            gripping: v.free_wheel_impact_gripping,
+        },
+    }
+}
+
+pub fn Vehicle.set_impact(mut v: Vehicle, category: Category, value: Accumulator) {
+    match category {
+        .Body => {
+            v.body_impact_count = value.count
+            v.body_impact_point_x = value.point.x
+            v.body_impact_point_y = value.point.y
+            v.body_impact_point_z = value.point.z
+            v.body_impact_normal_x = value.normal.x
+            v.body_impact_normal_y = value.normal.y
+            v.body_impact_normal_z = value.normal.z
+            v.body_impact_peak = value.peak
+            v.body_impact_material = value.material
+        },
+        .Wheel => {
+            v.wheel_impact_count = value.count
+            v.wheel_impact_point_x = value.point.x
+            v.wheel_impact_point_y = value.point.y
+            v.wheel_impact_point_z = value.point.z
+            v.wheel_impact_normal_x = value.normal.x
+            v.wheel_impact_normal_y = value.normal.y
+            v.wheel_impact_normal_z = value.normal.z
+            v.wheel_impact_peak = value.peak
+            v.wheel_impact_material = value.material
+            v.wheel_impact_gripping = value.gripping
+        },
+        .FreeWheel => {
+            v.free_wheel_impact_count = value.count
+            v.free_wheel_impact_point_x = value.point.x
+            v.free_wheel_impact_point_y = value.point.y
+            v.free_wheel_impact_point_z = value.point.z
+            v.free_wheel_impact_normal_x = value.normal.x
+            v.free_wheel_impact_normal_y = value.normal.y
+            v.free_wheel_impact_normal_z = value.normal.z
+            v.free_wheel_impact_peak = value.peak
+            v.free_wheel_impact_material = value.material
+            v.free_wheel_impact_gripping = value.gripping
+        },
+    }
+}

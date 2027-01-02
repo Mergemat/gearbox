@@ -1,0 +1,206 @@
+namespace search.setups
+
+pub struct Sweep {
+    pub base: search.pose.Placement = search.pose.Placement {},
+    pub speeds_kmh: Vec<f32> = [],
+    pub yaws_deg: Vec<f32> = [],
+    pub ticks: u64 = 0,
+    pub tries: u64 = 0,
+    pub aim: search.aim.Aim = search.aim.Aim {},
+}
+
+pub struct Cell {
+    pub speed_kmh: f32 = 0.0,
+    pub yaw_deg: f32 = 0.0,
+    pub placement: search.pose.Placement = search.pose.Placement {},
+    pub score: search.target.Score = search.target.Score.Moment { held: false, value: 0.0, tie: 0.0, presses: 0 },
+    pub controls: Vec<engine.session.Controls> = [],
+    pub events: search.tricks.Events = search.tricks.Events {},
+    pub end: search.Body = search.Body {},
+}
+
+pub fn Sweep.len(s: Sweep) -> u64 {
+    s.speeds_kmh.len() * s.yaws_deg.len()
+}
+
+fn forward(q: [f32; 4]) -> [f32; 3] {
+    let w = q[0]
+    let x = q[1]
+    let y = q[2]
+    let z = q[3]
+    [
+        2.0 * (x * z + w * y),
+        2.0 * (y * z - w * x),
+        1.0 - 2.0 * (x * x + y * y),
+    ]
+}
+
+pub fn Sweep.entry(s: Sweep, i: u64) -> (f32, f32, search.pose.Placement) {
+    let speed = s.speeds_kmh[i / s.yaws_deg.len()]
+    let yaw = s.yaws_deg[i % s.yaws_deg.len()]
+    let p = search.pose.turned(s.base, yaw * (std.f32.PI / 180.0), 0.0, 0.0, 1.0)
+    let v = p.pose.velocity
+    let norm = std.f32.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+    let dir = if norm > 0.5 {
+        [v[0] / norm, v[1] / norm, v[2] / norm]
+    } else {
+        forward(p.pose.rotation)
+    }
+    p.pose.velocity = [dir[0] * speed / 3.6, dir[1] * speed / 3.6, dir[2] * speed / 3.6]
+    (speed, yaw, p)
+}
+
+pub service CellCallback {
+    fn on_cell(i: u64, cell: Cell) -> bool
+}
+
+pub fn sweep<O: search.session.Origin + std.Shareable + std.Clone>(
+    origin: O,
+    line: run.Run,
+    at: u64,
+    s: Sweep,
+    threads_in: u64,
+    stop: std.sync.Atomic<bool>,
+) -> Vec<Option<Cell>> needs { std.tasks.Tasks, std.sys.Clock, CellCallback } fails { search.Error } {
+    if s.len() == 0 || s.ticks == 0 || s.tries == 0 {
+        fail search.Error.new("the sweep needs entries, ticks and tries")
+    }
+    let start = line.clone()
+    let end = at + s.ticks
+    while start.controls.len() < end {
+        start.controls.push(engine.session.Controls {})
+    }
+    for k in at..end {
+        start.controls[k] = engine.session.Controls { gas: 1.0, brake: 0.0, steer: 0.0 }
+    }
+    let at_ms = start.t0 + 10 * end.to_i32()
+    let next = std.sync.Atomic.new(0u64)
+    let ch = std.sync.Channel.unbounded<(u64, Result<Cell, search.Error>)>()
+    let cells: Vec<Option<Cell>> = Vec.with_capacity(s.len())
+    for _ in 0..s.len() {
+        cells.push(.None)
+    }
+    let n_threads = if threads_in < 1 { 1 } else if threads_in > s.len() { s.len() } else { threads_in }
+    let remaining = std.sync.Atomic.new(n_threads)
+    let first_err: Option<search.Error> = .None
+
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..n_threads {
+            let t = fork {
+                let worker_res = try origin.native()
+                match move worker_res {
+                    .Ok(worker_sess) => {
+                        let n = move worker_sess
+                        let base_saved = n.save()
+                        while true {
+                            let i = next.fetch_add(1, std.sync.Ordering.Relaxed)
+                            if i >= s.len() || stop.load(std.sync.Ordering.Relaxed) {
+                                break
+                            }
+                            let (speed_kmh, yaw_deg, placement) = s.entry(i)
+                            let p = search.optimize.Problem {
+                                origin: origin.clone(),
+                                target: search.target.Target.Moment { aim: s.aim.clone(), at_ms },
+                                start: start.clone(),
+                                range: search.optimize.TickRange { start: at, end },
+                                until: end,
+                                constraints: search.optimize.Constraints {},
+                                placement: .Some(placement),
+                            }
+                            let res = try search.optimize.search_cell_on(p, mut n, base_saved, i, s.tries, stop)
+                            let cell_res: Result<Cell, search.Error> = match move res {
+                                .Ok(best) => {
+                                    let ctrls: Vec<engine.session.Controls> = Vec.with_capacity(end - at)
+                                    for k in at..end {
+                                        ctrls.push(best.inputs.controls[k])
+                                    }
+                                    .Ok(Cell {
+                                        speed_kmh,
+                                        yaw_deg,
+                                        placement,
+                                        score: best.score,
+                                        controls: ctrls,
+                                        events: best.events,
+                                        end: best.end,
+                                    })
+                                },
+                                .Err(e) => .Err(e),
+                            }
+                            if ch.send((i, move cell_res)).is_err() {
+                                break
+                            }
+                        }
+                    },
+                    .Err(e) => {
+                        let i = next.fetch_add(1, std.sync.Ordering.Relaxed)
+                        let _ = ch.send((i, .Err(e)))
+                    },
+                }
+                if remaining.fetch_sub(1, std.sync.Ordering.AcqRel) == 1 {
+                    std.sync.Channel.close(ch)
+                }
+            }
+            workers.push(move t)
+        }
+
+        while true {
+            let item = try ch.recv()
+            match item {
+                .Ok((i, cell_res)) => match move cell_res {
+                    .Ok(cell) => {
+                        if !CellCallback.on_cell(i, cell) {
+                            stop.store(true, std.sync.Ordering.Relaxed)
+                        }
+                        cells[i] = .Some(move cell)
+                    },
+                    .Err(e) => {
+                        if first_err.is_none() {
+                            first_err = .Some(e)
+                        }
+                        stop.store(true, std.sync.Ordering.Relaxed)
+                        break
+                    },
+                },
+                .Err(_) => break,
+            }
+        }
+        std.sync.Channel.close(ch)
+        for w in move workers {
+            let _ = std.tasks.Task.join(move w)
+        }
+    }
+
+    std.sync.Channel.release(move ch)
+    let _ = std.sync.Atomic.into_inner(move remaining)
+    let _ = std.sync.Atomic.into_inner(move next)
+    if first_err is .Some(e) {
+        fail e
+    }
+    cells
+}
+
+test "entries_turn_the_car_and_point_its_speed_along_its_travel" {
+    let s = Sweep {
+        base: search.pose.Placement {
+            pose: search.pose.Pose {
+                position: [0.0, 0.0, 0.0],
+                rotation: [1.0, 0.0, 0.0, 0.0],
+                velocity: [0.0, 0.0, 0.1],
+            },
+            angular_velocity: [0.0, 0.0, 0.0],
+            reset_contacts: false,
+        },
+        speeds_kmh: [36.0, 72.0],
+        yaws_deg: [0.0, 90.0],
+        ticks: 10,
+        tries: 1,
+        aim: search.aim.Aim.fastest(),
+    }
+    let (speed, yaw, p) = s.entry(3)
+    assert speed == 72.0 && yaw == 90.0
+    let v = p.pose.velocity
+    assert std.f32.abs(v[0] - 20.0) < 1.0e-3 && std.f32.abs(v[2]) < 1.0e-3
+    let (_, _, still) = s.entry(0)
+    assert std.f32.abs(still.pose.velocity[2] - 10.0) < 1.0e-3
+}

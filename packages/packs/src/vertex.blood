@@ -1,0 +1,60 @@
+namespace packs.vertex
+
+pub const CLASS: u32 = 0x09056000
+
+// Stop before the stream reference. Visuals can follow shared streams.
+pub fn header(mut r: gbx.reader.Reader) -> u64 fails { packs.Error } {
+    try {
+        if r.u32()? != CLASS {
+            fail packs.err("vertex stream chunk")
+        }
+        let version = r.u32()?
+        if version != 1 && version != 2 {
+            fail packs.err("vertex stream version $version")
+        }
+        let count = r.len()?
+        r.skip(4)?
+        count
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+// Attributes are stored in separate arrays, in declaration order.
+pub fn declarations(mut r: gbx.reader.Reader, count: u64) -> Vec<(u32, u32, u64)> fails { packs.Error } {
+    try {
+        let fields: Vec<(u32, u32, u64)> = []
+        let n = r.len()?
+        for _ in 0..n {
+            let flags = r.u32()?
+            if (r.u32()? & 0xffc) != 0 {
+                r.skip(4)?
+            }
+            let semantic = flags & 511
+            let ty = (flags >> 9) & 511
+            let size: u64 = if ty == 1 {
+                8
+            } else if ((semantic == 5 || semantic == 6) && ty == 2) || ty == 4 || ty == 5 || ty == 14 {
+                4
+            } else if ty == 2 {
+                12
+            } else if ty == 3 {
+                16
+            } else {
+                fail packs.err("vertex type $ty, semantic $semantic")
+            }
+            let total = try {
+                std.u64.checked_mul(count, size)?
+            } catch {
+                _ => fail packs.err("vertex array too large"),
+            }
+            fields.push((semantic, ty, total))
+        }
+        let _ = r.bool32()?
+        fields
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}

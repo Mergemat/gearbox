@@ -1,0 +1,96 @@
+namespace engine.vehicle.integrate
+
+pub fn integrate_body(
+    mut vehicle: engine.vehicle.Vehicle,
+    geometry: engine.vehicle.ForceGeometry,
+    mut dyna: engine.dyna.Dyna,
+    dt: f32,
+) {
+    let handle = engine.dyna.BodyHandle.new(vehicle.body)
+    let slot = dyna.body_slot(handle)
+    let state = dyna.bodies[slot].state
+    let pending = vehicle.extra_linear_velocity
+    state.pos.x = state.pos.x + (pending.x + state.vel.x) * dt
+    state.pos.y = state.pos.y + (state.vel.y + pending.y) * dt
+    state.pos.z = state.pos.z + (pending.z + state.vel.z) * dt
+    let angular = vehicle.extra_angular_velocity.add(state.ang_vel)
+    let center = dyna.bodies[slot].model.center()
+    rotate_about_center(mut state, center, angular, dt)
+    let scale = dt / geometry.mass
+    let acc_force = dyna.bodies[slot].acc.force
+    state.vel.x = state.vel.x + acc_force.x * scale
+    state.vel.y = state.vel.y + acc_force.y * scale
+    state.vel.z = state.vel.z + acc_force.z * scale
+    dyna.bodies[slot].state = state
+    let torque = dyna.bodies[slot].acc.torque
+    let inertia = vehicle.world_inverse_inertia.to_array()
+    let delta = engine.math.Vec3.new(
+        ((torque.y * inertia[1] + torque.x * inertia[0]) + torque.z * inertia[2]) * dt,
+        ((torque.y * inertia[4] + torque.x * inertia[3]) + torque.z * inertia[5]) * dt,
+        ((torque.y * inertia[7] + torque.x * inertia[6]) + torque.z * inertia[8]) * dt,
+    )
+    dyna.add_angular_velocity(handle, delta)
+    let rot = dyna.bodies[slot].state.rot
+    vehicle.world_inverse_inertia = world_inertia(rot, geometry.local_inverse_inertia)
+    let body_inertia = world_inertia(rot, dyna.bodies[slot].model.inverse_inertia_matrix)
+    dyna.set_diagonal(handle, body_inertia)
+}
+
+fn rotate_about_center(
+    mut state: engine.dyna.BodyState,
+    center: engine.math.Vec3,
+    angular: engine.math.Vec3,
+    dt: f32,
+) {
+    let squared = (angular.y * angular.y + angular.x * angular.x) + angular.z * angular.z
+    if !(squared > engine.vehicle.forces.TINY) {
+        return
+    }
+    let previous = state.rot.to_array()
+    state.quat = state.quat.integrate(angular, dt)
+    state.rot = engine.math.Mat3.from_quat(state.quat)
+    let next = state.rot.to_array()
+    let new_center = engine.math.Vec3.new(
+        (center.x * next[0] + center.y * next[1]) + center.z * next[2],
+        (center.x * next[3] + center.y * next[4]) + center.z * next[5],
+        (center.x * next[6] + center.y * next[7]) + center.z * next[8],
+    )
+    let old_center = engine.math.Vec3.new(
+        (center.x * previous[0] + center.y * previous[1]) + center.z * previous[2],
+        (center.x * previous[3] + center.y * previous[4]) + center.z * previous[5],
+        (center.y * previous[7] + center.x * previous[6]) + center.z * previous[8],
+    )
+    state.pos = state.pos.sub(new_center.sub(old_center))
+}
+
+@inline
+pub fn premultiply(rotation: engine.math.Mat3, value: engine.math.Mat3) -> engine.math.Mat3 {
+    let l0 = rotation.rows[0]
+    let l1 = rotation.rows[1]
+    let l2 = rotation.rows[2]
+    let r0 = value.rows[0]
+    let r1 = value.rows[1]
+    let r2 = value.rows[2]
+    engine.math.Mat3.from_rows(
+        engine.math.Vec3.new(
+            (r0.x * l0.x + r1.x * l0.y) + r2.x * l0.z,
+            (r0.y * l0.x + r1.y * l0.y) + r2.y * l0.z,
+            (r0.z * l0.x + r1.z * l0.y) + r2.z * l0.z,
+        ),
+        engine.math.Vec3.new(
+            (r1.x * l1.y + r0.x * l1.x) + r2.x * l1.z,
+            (r1.y * l1.y + r0.y * l1.x) + r2.y * l1.z,
+            (r1.z * l1.y + r0.z * l1.x) + r2.z * l1.z,
+        ),
+        engine.math.Vec3.new(
+            (r1.x * l2.y + r0.x * l2.x) + r2.x * l2.z,
+            (r1.y * l2.y + r0.y * l2.x) + r2.y * l2.z,
+            (r1.z * l2.y + r0.z * l2.x) + r2.z * l2.z,
+        ),
+    )
+}
+
+@inline
+pub fn world_inertia(rotation: engine.math.Mat3, local: engine.math.Mat3) -> engine.math.Mat3 {
+    premultiply(rotation, premultiply(local, rotation.transpose()))
+}

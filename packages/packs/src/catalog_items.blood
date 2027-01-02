@@ -1,0 +1,247 @@
+namespace packs.catalog
+
+fn Crawler.item(mut c: Crawler, path: str) -> Item needs { std.sys.Fs } fails { packs.Error } {
+    let (buf, l) = c.read(path)?
+    let ctx = packs.prefab.Ctx.new(buf.view_of(), l, path)
+    for i in 0..l.nodes.len() {
+        if l.nodes[i].class_id == 0x2e01c000 {
+            let (physics, visual) = packs.car_aux.selection_at(ctx, l.nodes[i].start)?
+            return Item {
+                models: [EntModel.Vehicle { physics, visual }],
+                ..Item.default()
+            }
+        }
+    }
+    let material_modifier: Option<str> = .None
+    let mod_starts: Vec<u64> = []
+    for i in 0..l.nodes.len() {
+        if l.nodes[i].class_id == 0x0915d000 {
+            mod_starts.push(l.nodes[i].start)
+        }
+    }
+    if !mod_starts.is_empty() {
+        if mod_starts.len() > 1 {
+            fail packs.err("item has multiple material modifiers")
+        }
+        let key = "${path}#modifier"
+        let modifier = packs.material.modifier_at(buf.view_of(), l, path, mod_starts[0])?
+        c.store_modifier(key, modifier)?
+        material_modifier = .Some(key)
+    }
+    let models: Vec<EntModel> = []
+    for i in 0..l.nodes.len() {
+        if l.nodes[i].class_id == 0x2e026000 {
+            let r = packs.crystal.cursor(buf.view_of(), l.nodes[i].start)?
+            let start_link = try {
+                if r.u32()? != 0x2e026000 {
+                    fail packs.err("item edition chunk")
+                }
+                let ver = r.u32()?
+                if ver != 7 && ver != 8 {
+                    fail packs.err("item edition version")
+                }
+                if r.u32()? != 1 {
+                    fail packs.err("non-ornament crystal item")
+                }
+                ctx.noderef(mut r) { _, mut rd, class =>
+                    if class != 0x09003000 {
+                        fail packs.err("edition crystal class $class")
+                    }
+                    rd.pos()
+                }?
+            } catch {
+                gbx.Error { msg } => fail packs.err(msg),
+                _ => ?,
+            }
+            let .Inline(cstart) = start_link else {
+                fail packs.err("non-inline edition crystal")
+            }
+            let crystal = packs.crystal.read_for_collision(ctx, cstart) { p =>
+                c.crystal_material(p)?
+            }?
+            let s = packs.crystal.collision(crystal)?
+            let model: EntModel = if s.surf is .None {
+                EntModel.None
+            } else {
+                EntModel.Static {
+                    shape: .Some(c.add_surface(move s, "${path}#crystal", l.head, path)),
+                    mesh_collidable: true,
+                    source: .None,
+                }
+            }
+            let out_models: Vec<EntModel> = [move model]
+            if !crystal.triggers.is_empty() {
+                let ts = packs.crystal.trigger(crystal)?
+                if ts.surf is .Some(_) {
+                    let shape = c.add_surface(move ts, "${path}#trigger", l.head, path)
+                    let wp = packs.spawn.item_waypoint_type(buf.view_of(), l)?
+                    out_models.push(EntModel.Trigger {
+                        waypoint: .Some(wp),
+                        shape: .Some(shape),
+                        mergeable: false,
+                        loc: .None,
+                    })
+                }
+            }
+            return Item {
+                models: move out_models,
+                material_modifier,
+                ..Item.default()
+            }
+        }
+    }
+    for i in 0..l.nodes.len() {
+        if l.nodes[i].class_id == 0x2f0bc000 {
+            let variants: Vec<Vec<EntModel>> = []
+            let ivs = ctx.item_variants(l.nodes[i].start)?
+            for vi in 0..ivs.len() {
+                let m = ivs[vi]
+                let model: EntModel = match m {
+                    .Null => EntModel.None,
+                    .External(x) => c.external_model(x),
+                    .Inline(.StaticObject(so)) => c.static_object(
+                        so.clone(),
+                        path,
+                        l.head,
+                        "${path}#variant${variants.len()}",
+                        MeshCollision.Ignored,
+                    ),
+                    .Inline(.Surface(s)) => EntModel.Surface(c.add_surface(
+                        s.clone(),
+                        "${path}#variant${variants.len()}",
+                        l.head,
+                        path,
+                    )),
+                    .Inline(.Prefab(prefab)) => {
+                        let name = "${path}#variant${variants.len()}"
+                        c.store_prefab(name, move prefab.get(), path, l.head)?
+                    },
+                    _ => fail packs.err("unsupported inline item variant"),
+                }
+                variants.push([move model])
+            }
+            return Item {
+                variants: move variants,
+                material_modifier,
+                ..Item.default()
+            }
+        }
+    }
+    for i in 0..l.nodes.len() {
+        let n = l.nodes[i]
+        if n.class_id != 0x2e027000 {
+            continue
+        }
+        if read_u32_le_opt(buf.view_of(), n.start) != .Some(0x2e027000u32) {
+            continue
+        }
+        try {
+            let r = gbx.reader.Reader.new(buf.view_of())
+            r.skip(n.start + 4)?
+            if r.u32()? < 4 {
+                continue
+            }
+            let so = ctx.noderef(mut r) { c2, mut rd, class =>
+                if class != 0x09159000 {
+                    fail packs.err("entity static object of class $class")
+                }
+                c2.static_object(mut rd)?
+            }?
+            match so {
+                .Inline(so_val) => {
+                    let m = c.static_object(
+                        move so_val,
+                        path,
+                        l.head,
+                        "${path}#entity",
+                        MeshCollision.Generated,
+                    )
+                    models.push(move m)
+                },
+                .External(x) => models.push(c.static_file(x, MeshCollision.Generated)),
+                _ => {},
+            }
+            let trigger = ctx.noderef(mut r) { c2, mut rd, class =>
+                if class != 0x0900c000 {
+                    fail packs.err("entity trigger shape of class $class")
+                }
+                c2.surface(mut rd)?
+            }?
+            let shape: Option<u64> = match trigger {
+                .Inline(s) => .Some(c.add_surface(move s, "${path}#trigger", l.head, path)),
+                .External(x) => c.shape_file(x),
+                _ => .None,
+            }
+            if shape is .Some(sid) {
+                let loc: [f32; 12] = [0.0; 12]
+                for li in 0..12u64 {
+                    loc[li] = r.f32()?
+                }
+                let wp = packs.spawn.item_waypoint_type(buf.view_of(), l)?
+                models.push(EntModel.Trigger {
+                    waypoint: .Some(wp),
+                    shape: .Some(sid),
+                    mergeable: false,
+                    loc: .Some(loc),
+                })
+            }
+        } catch {
+            gbx.Error { msg } => fail packs.err(msg),
+            _ => ?,
+        }
+    }
+    let prefab_end: u64 = 0
+    for i in 0..l.nodes.len() {
+        let n = l.nodes[i]
+        if n.class_id != 0x09145000 || n.index == 0 {
+            continue
+        }
+        if n.start < prefab_end {
+            continue
+        }
+        let r = gbx.reader.Reader.new(buf.view_of())
+        try {
+            r.skip(n.start)?
+        } catch {
+            gbx.Error { msg } => fail packs.err(msg),
+        }
+        let p = ctx.prefab(mut r)?
+        prefab_end = r.pos()
+        let name = "${path}#prefab${n.index}"
+        models.push(c.store_prefab(name, move p, path, l.head)?)
+    }
+    let ref_keys = l.head.ref_files.keys_view()
+    let refs: Vec<str> = []
+    for i in 0..ref_keys.len() {
+        if l.head.ref_path(path, ref_keys[i]) is .Some(rp) {
+            refs.push(rp)
+        }
+    }
+    refs.sort()
+    for i in 0..refs.len() {
+        let x = refs[i]
+        let lx = std.text.ascii_lower_str(x)
+        if lx.ends_with(".prefab.gbx") {
+            c.enqueue(x)
+            models.push(EntModel.Prefab(x.clone()))
+        } else if lx.ends_with(".staticobject.gbx") {
+            models.push(c.static_file(x, MeshCollision.Ignored))
+        } else if lx.ends_with(".dynaobject.gbx") || c.is_dyna_file(x) {
+            models.push(c.dyna_file(x))
+        } else if lx.ends_with(".shape.gbx") {
+            if c.shape_file(x) is .Some(id) {
+                models.push(EntModel.Surface(id))
+            }
+        } else if c.set.class_of(x) == .Some(0x2f086000) {
+            models.push(c.veget_file(x))
+        } else if lx.contains("\\modifier\\") && !lx.ends_with(".placeparam.gbx") {
+            c.modifier(x)
+            material_modifier = .Some(x.clone())
+        }
+    }
+    Item {
+        models: move models,
+        material_modifier,
+        variants: [],
+    }
+}

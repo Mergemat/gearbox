@@ -1,0 +1,131 @@
+namespace engine.vehicle
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Car {
+    Sport,
+    Snow,
+    Rally,
+    Desert,
+}
+
+pub const CAR_ALL: [Car; 4] = [Car.Sport, Car.Snow, Car.Rally, Car.Desert]
+
+pub fn Car.name(c: Car) -> str {
+    match c {
+        .Sport => "CarSport",
+        .Snow => "CarSnow",
+        .Rally => "CarRally",
+        .Desert => "CarDesert",
+    }
+}
+
+fn to_ascii_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if to_ascii_lower(a.byte(i)) != to_ascii_lower(b.byte(i)) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+pub fn Car.from_name(name: str) -> Option<Car> {
+    let i: u64 = 0
+    while i < 4 {
+        let c = CAR_ALL[i]
+        if eq_ignore_ascii_case(c.name(), name) {
+            return .Some(c)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ModelChoice {
+    Start,
+    Snow,
+    Rally,
+    Desert,
+}
+
+pub const MODEL_CHOICE_ALL: [ModelChoice; 4] = [
+    ModelChoice.Start,
+    ModelChoice.Snow,
+    ModelChoice.Rally,
+    ModelChoice.Desert,
+]
+
+pub fn ModelChoice.default() -> ModelChoice {
+    ModelChoice.Start
+}
+
+pub fn ModelChoice.to_u8(m: ModelChoice) -> u8 {
+    match m {
+        .Start => 0,
+        .Snow => 1,
+        .Rally => 2,
+        .Desert => 3,
+    }
+}
+
+pub fn ModelChoice.car(m: ModelChoice, initial: Car) -> Car {
+    match m {
+        .Start => initial,
+        .Snow => Car.Snow,
+        .Rally => Car.Rally,
+        .Desert => Car.Desert,
+    }
+}
+
+pub fn ModelChoice.effect(m: ModelChoice) -> u8 {
+    engine.gameplay.VEHICLE_TRANSFORM_RESET + m.to_u8()
+}
+
+pub fn ModelChoice.from_effect(effect: u8) -> Option<ModelChoice> {
+    if effect < engine.gameplay.VEHICLE_TRANSFORM_RESET {
+        return .None
+    }
+    let index = effect - engine.gameplay.VEHICLE_TRANSFORM_RESET
+    match index {
+        0 => .Some(ModelChoice.Start),
+        1 => .Some(ModelChoice.Snow),
+        2 => .Some(ModelChoice.Rally),
+        3 => .Some(ModelChoice.Desert),
+        _ => .None,
+    }
+}
+
+test "reset_selects_the_starting_model_even_on_non_sport_maps" {
+    let i: u64 = 0
+    while i < 4 {
+        let car = CAR_ALL[i]
+        assert Car.from_name(car.name()) == .Some(car)
+        assert ModelChoice.Start.car(car) == car
+        i = i + 1
+    }
+    let effects: [u8; 4] = [
+        engine.gameplay.VEHICLE_TRANSFORM_RESET,
+        engine.gameplay.VEHICLE_TRANSFORM_CAR_SNOW,
+        engine.gameplay.VEHICLE_TRANSFORM_CAR_RALLY,
+        engine.gameplay.VEHICLE_TRANSFORM_CAR_DESERT,
+    ]
+    let j: u64 = 0
+    while j < 4 {
+        let choice = MODEL_CHOICE_ALL[j]
+        let effect = effects[j]
+        assert choice.effect() == effect
+        assert ModelChoice.from_effect(effect) == .Some(choice)
+        j = j + 1
+    }
+    assert ModelChoice.from_effect(19) == Option<ModelChoice>.None
+    assert ModelChoice.from_effect(24) == Option<ModelChoice>.None
+}

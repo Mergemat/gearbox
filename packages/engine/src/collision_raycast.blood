@@ -1,0 +1,512 @@
+namespace engine.collision
+
+const SAFE_DIV: f32 = 3.4028233e32
+const BARY_EPS: f32 = 100_000.0
+pub const FAR: f32 = 1.00001
+
+@derive(Copy, Eq, Show)
+pub struct Ray {
+    pub origin: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub direction: engine.math.Vec3 = engine.math.VEC3_ZERO,
+}
+
+@derive(Copy, Eq, Show)
+pub struct RayHit {
+    pub fraction: f32 = 0.0,
+    pub point: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub normal: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub material: u16 = 0,
+    pub entry: engine.ids.EntryId = engine.ids.EntryId.Surface(engine.ids.SurfaceId { raw: 0 }),
+    pub triangle: u32 = 0,
+}
+
+@inline
+fn safe_div(a: f32, b: f32) -> Option<f32> {
+    let ab = std.f32.abs(b)
+    if 1.0 > ab && !(std.f32.abs(a) < ab * SAFE_DIV) {
+        return .None
+    }
+    .Some(a / b)
+}
+
+@inline
+fn bary(e1a: f32, e2a: f32, pa: f32, e1b: f32, e2b: f32, pb: f32) -> Option<(f32, f32)> {
+    let det = e1a * e2b - e2a * e1b
+    let x8 = pa * e2b - e2a * pb
+    let x2 = e1a * pb - pa * e1b
+    let lim = std.f32.abs(det) * BARY_EPS
+    if !(lim > std.f32.abs(x8)) || !(lim > std.f32.abs(x2)) {
+        return .None
+    }
+    let inv = 1.0 / det
+    .Some((inv * x8, inv * x2))
+}
+
+@inline
+pub fn raycast_triangle(
+    mesh_data: engine.static_world.Mesh,
+    ray: Ray,
+    idx: u32,
+    two_sided: bool,
+    max: f32,
+) -> Option<f32> {
+    let tri = mesh_data.cooked[idx.to_u64()]
+    let normal = tri.normal
+    let origin = ray.origin
+    let direction = ray.direction
+    let plane_distance = normal.y * origin.y + normal.x * origin.x + normal.z * origin.z + tri.offset
+    if two_sided {
+        assert false
+    }
+    if 0.0 > plane_distance {
+        return .None
+    }
+    let approach = -(normal.x * direction.x + normal.y * direction.y + normal.z * direction.z)
+    if plane_distance > approach {
+        return .None
+    }
+    let .Some(fraction) = safe_div(plane_distance, approach) else {
+        return .None
+    }
+    if fraction > max {
+        return .None
+    }
+    let v0 = mesh_data.vertices[tri.verts[0].to_u64()]
+    let v1 = mesh_data.vertices[tri.verts[1].to_u64()]
+    let v2 = mesh_data.vertices[tri.verts[2].to_u64()]
+    let projected = direction.scale(fraction).add(origin).sub(v0)
+    let edge1 = v1.sub(v0)
+    let edge2 = v2.sub(v0)
+    let absolute_normal = normal.abs()
+    let mx = if absolute_normal.y > absolute_normal.x { absolute_normal.y } else { absolute_normal.x }
+    let axis: u64 = if absolute_normal.y > absolute_normal.x { 1 } else { 0 }
+    if absolute_normal.z > mx {
+        axis = 2
+    }
+    let first_axis = (axis + 1) % 3
+    let second_axis = (axis + 2) % 3
+    let .Some(uv) = bary(
+        edge1.at(first_axis),
+        edge2.at(first_axis),
+        projected.at(first_axis),
+        edge1.at(second_axis),
+        edge2.at(second_axis),
+        projected.at(second_axis),
+    ) else {
+        return .None
+    }
+    let u = uv.0
+    let w = uv.1
+    if !(u >= 0.0) || !(w >= 0.0) || !(1.0 >= u + w) {
+        return .None
+    }
+    .Some(fraction)
+}
+
+@overflow(wrap)
+pub fn raycast_mesh(
+    mesh_data: engine.static_world.Mesh,
+    entry_id: engine.ids.EntryId,
+    iso: engine.math.Iso,
+    ray: Ray,
+    offset: engine.math.Vec3,
+    filter: QueryFilter,
+    mut hit: Option<RayHit>,
+) {
+    let rotation = iso.rot
+    let origin = ray.origin.sub(iso.pos)
+    let direction = ray.direction.sub(offset)
+    let local = Ray {
+        origin: engine.math.Vec3.new(
+            rotation.rows[0].x * origin.x + origin.y * rotation.rows[1].x + rotation.rows[2].x * origin.z,
+            origin.x * rotation.rows[0].y + origin.y * rotation.rows[1].y + origin.z * rotation.rows[2].y,
+            origin.x * rotation.rows[0].z + origin.y * rotation.rows[1].z + origin.z * rotation.rows[2].z,
+        ),
+        direction: engine.math.Vec3.new(
+            direction.y * rotation.rows[1].x
+                + rotation.rows[0].x * direction.x
+                + rotation.rows[2].x * direction.z,
+            direction.x * rotation.rows[0].y
+                + direction.y * rotation.rows[1].y
+                + direction.z * rotation.rows[2].y,
+            rotation.rows[0].z * direction.x
+                + direction.y * rotation.rows[1].z
+                + rotation.rows[2].z * direction.z,
+        ),
+    }
+    let q = engine.tree.SegmentQuery.new(engine.tree.Segment.new(local.origin, local.direction))
+    while true {
+        let .Some(idx) = q.next(mesh_data.tree.nodes) else { break }
+        let tri = mesh_data.cooked[idx.to_u64()]
+        if filter.skip_material.skips((tri.ids & 0xFF).to_u8()) {
+            continue
+        }
+        let limit = match hit {
+            .Some(h) => h.fraction,
+            .None => FAR,
+        }
+        let .Some(fraction) = raycast_triangle(mesh_data, local, idx, filter.two_sided, limit) else {
+            continue
+        }
+        let normal = tri.normal
+        hit = .Some(RayHit {
+            fraction,
+            point: engine.math.Vec3.scale_l(fraction, ray.direction).add(ray.origin),
+            normal: engine.math.Vec3.new(
+                rotation.rows[0].y * normal.y + rotation.rows[0].x * normal.x + rotation.rows[0].z * normal.z,
+                rotation.rows[1].y * normal.y + rotation.rows[1].x * normal.x + rotation.rows[1].z * normal.z,
+                rotation.rows[2].y * normal.y + rotation.rows[2].x * normal.x + rotation.rows[2].z * normal.z,
+            ),
+            material: tri.ids,
+            entry: entry_id,
+            triangle: idx,
+        })
+    }
+}
+
+@overflow(wrap)
+fn raycast_convex(
+    hull: engine.static_world.Convex,
+    material: u16,
+    entry_id: engine.ids.EntryId,
+    iso: engine.math.Iso,
+    ray: Ray,
+    filter: QueryFilter,
+    mut hit: Option<RayHit>,
+) {
+    let delta = ray.origin.sub(iso.pos)
+    let rotation = iso.rot
+    let origin = engine.math.Vec3.new(
+        delta.dot_yxz(rotation.col(0)),
+        delta.dot(rotation.col(1)),
+        delta.dot(rotation.col(2)),
+    )
+    let direction = engine.math.Vec3.new(
+        ray.direction.dot(rotation.col(0)),
+        ray.direction.dot(rotation.col(1)),
+        ray.direction.dot(rotation.col(2)),
+    )
+    let squared = direction.dot_yxz(direction)
+    let unit = direction
+    let length: f32 = 0.0
+    if squared > 1.0e-10 && std.f32.MAX > squared {
+        length = std.f32.sqrt(squared)
+        unit = direction.scale(1.0 / length)
+    }
+    let fi: u64 = 0
+    while fi < hull.faces.len() {
+        let face = hull.faces[fi]
+        let approach = unit.dot_yxz(face.normal)
+        if (!filter.two_sided && approach > 0.0) || 0.00001 > std.f32.abs(approach) {
+            fi = fi + 1
+            continue
+        }
+        let distance = -(origin.dot_yxz(face.normal) + face.offset) / approach
+        if 0.0 > distance {
+            fi = fi + 1
+            continue
+        }
+        let fraction = distance / length
+        let limit = match hit {
+            .Some(h) => h.fraction,
+            .None => FAR,
+        }
+        if fraction >= limit {
+            fi = fi + 1
+            continue
+        }
+        if !convex_inside(hull, face, unit.scale(distance).add(origin)) {
+            fi = fi + 1
+            continue
+        }
+        let point = direction.scale(fraction).add(origin)
+        let normal = face.normal
+        hit = .Some(RayHit {
+            fraction,
+            point: engine.math.Vec3.new(
+                point.dot_yxz(rotation.rows[0]),
+                point.dot_yxz(rotation.rows[1]),
+                point.dot_yxz(rotation.rows[2]),
+            ).add(iso.pos),
+            normal: engine.math.Vec3.new(
+                normal.dot_yxz(rotation.rows[0]),
+                normal.dot(rotation.rows[1]),
+                normal.dot(rotation.rows[2]),
+            ),
+            material,
+            entry: entry_id,
+            triangle: 0,
+        })
+        if !filter.two_sided {
+            break
+        }
+        fi = fi + 1
+    }
+}
+
+@overflow(wrap)
+fn convex_inside(
+    hull: engine.static_world.Convex,
+    face: engine.static_world.Face,
+    point: engine.math.Vec3,
+) -> bool {
+    let start = face.start.to_u64()
+    let count = face.count.to_u64()
+    let previous = hull.vertices[hull.indices[start].to_u64()]
+    let normal = face.normal
+    let k = count
+    while k > 0 {
+        k = k - 1
+        let index = hull.indices[start + k]
+        let next = hull.vertices[index.to_u64()]
+        let edge = previous.sub(next)
+        let delta = point.sub(next)
+        let side = (normal.z * edge.y - normal.y * edge.z) * delta.x
+            + (normal.x * edge.z - normal.z * edge.x) * delta.y
+            + (normal.y * edge.x - normal.x * edge.y) * delta.z
+        if side > 0.0 {
+            return false
+        }
+        previous = next
+    }
+    true
+}
+
+fn collect_ray_tree_surfaces(
+    world: engine.world.World,
+    state: engine.world.State,
+    range: RangeU32,
+    nodes: [engine.arrays.TreeNode],
+    segment: engine.tree.Segment,
+    filter: QueryFilter,
+    mut out: Vec<engine.ids.EntryId>,
+) {
+    let start = range.start
+    let count = range.end - range.start
+    let q = engine.tree.SegmentQuery.new(segment)
+    while true {
+        let .Some(id) = q.next(nodes) else { break }
+        assert id < count
+        let r = engine.ids.EntryId.Surface(engine.ids.SurfaceId.new(start + id))
+        if filter.accepts(world, state, entry(world, state, r).item) {
+            if out.len() >= QUERY_CAPACITY {
+                break
+            }
+            out.push(r)
+        }
+    }
+}
+
+pub fn CollisionWorld.ray_candidates(
+    cw: CollisionWorld,
+    world: engine.world.World,
+    state: engine.world.State,
+    ray: Ray,
+    filter: QueryFilter,
+) -> QueryResults {
+    let segment = engine.tree.Segment.new(ray.origin, ray.direction)
+    let out = QueryResults.default()
+    if filter.lists.contains(LISTS_SURFACES) {
+        cw.collect_warp(world, state, segment.bounds(), filter, mut out.surfaces)
+        collect_ray_tree_surfaces(
+            world,
+            state,
+            RangeU32.new(0, world.statics.surfaces.len().to_u32()),
+            world.statics.tree.nodes,
+            segment,
+            filter,
+            mut out.surfaces,
+        )
+        collect_ray_tree_surfaces(
+            world,
+            state,
+            cw.dynamic_surfaces,
+            cw.dynamic_tree_nodes,
+            segment,
+            filter,
+            mut out.surfaces,
+        )
+        collect_ray_tree_surfaces(
+            world,
+            state,
+            cw.updated_surfaces,
+            cw.updated_tree_nodes,
+            segment,
+            filter,
+            mut out.surfaces,
+        )
+    }
+    if filter.lists.contains(LISTS_CONTINUOUS) && !cw.continuous_entries.is_empty() {
+        assert false
+    }
+    if filter.lists.contains(LISTS_DISCRETE) {
+        let i = cw.shape_entries.start
+        while i < cw.shape_entries.end {
+            let e = state.shape_entry[i.to_u64()]
+            if filter.accepts(world, state, e.item) && segment.crosses(e.bounds) {
+                if out.discrete.len() >= QUERY_CAPACITY {
+                    break
+                }
+                out.discrete.push(engine.ids.EntryId.Discrete(engine.ids.ShapeEntryId.new(i)))
+            }
+            i = i + 1
+        }
+    }
+    out
+}
+
+fn raycast_geometry(
+    geom: engine.static_world.Geometry,
+    entry_id: engine.ids.EntryId,
+    iso: engine.math.Iso,
+    ray: Ray,
+    filter: QueryFilter,
+    mut hit: Option<RayHit>,
+) {
+    match geom {
+        .Mesh(m) => raycast_mesh(m, entry_id, iso, ray, engine.math.VEC3_ZERO, filter, mut hit),
+        .Convex(c) => raycast_convex(c, c.material, entry_id, iso, ray, filter, mut hit),
+        _ => { assert false },
+    }
+}
+
+fn raycast_entry(
+    world: engine.world.World,
+    state: engine.world.State,
+    r: engine.ids.EntryId,
+    ray: Ray,
+    filter: QueryFilter,
+    mut hit: Option<RayHit>,
+) {
+    let s = entry(world, state, r)
+    match s.shape {
+        .Shared(id) => raycast_geometry(world.statics.shapes[id.index()].geometry, r, s.iso, ray, filter, mut hit),
+        .Owned(id) => raycast_geometry(state.owned_shape[id.index()].geometry, r, s.iso, ray, filter, mut hit),
+        _ => { assert false },
+    }
+}
+
+@overflow(wrap)
+fn raycast_tree_surfaces(
+    world: engine.world.World,
+    state: engine.world.State,
+    range: RangeU32,
+    nodes: [engine.arrays.TreeNode],
+    segment: engine.tree.Segment,
+    ray: Ray,
+    filter: QueryFilter,
+    post_filter: u64,
+    mut surf_count: u64,
+    mut hit: Option<RayHit>,
+) {
+    let start = range.start
+    let count = range.end - range.start
+    let q = engine.tree.SegmentQuery.new(segment)
+    while true {
+        let .Some(id) = q.next(nodes) else { break }
+        assert id < count
+        let r = engine.ids.EntryId.Surface(engine.ids.SurfaceId.new(start + id))
+        if filter.accepts(world, state, entry(world, state, r).item) {
+            if surf_count >= QUERY_CAPACITY {
+                break
+            }
+            assert post_filter == 0
+            raycast_entry(world, state, r, ray, filter, mut hit)
+            surf_count = surf_count + 1
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn CollisionWorld.raycast(
+    cw: CollisionWorld,
+    world: engine.world.World,
+    state: engine.world.State,
+    ray: Ray,
+    filter: QueryFilter,
+) -> Option<RayHit> {
+    let segment = engine.tree.Segment.new(ray.origin, ray.direction)
+    let hit: Option<RayHit> = .None
+    if filter.lists.contains(LISTS_SURFACES) {
+        let surf_count: u64 = 0
+        let seg_bounds = segment.bounds()
+        if filter.accepts(world, state, cw.warp_item) && !engine.tree.inside(seg_bounds, cw.warp_bounds) {
+            let first = cw.warp_surfaces.start
+            let count = cw.warp_surfaces.len().to_u64()
+            let i: u64 = 0
+            while i < count {
+                if engine.tree.overlap(cw.warp_boxes[i], seg_bounds) {
+                    if surf_count >= QUERY_CAPACITY {
+                        break
+                    }
+                    assert cw.post_filter == 0
+                    let r = engine.ids.EntryId.Surface(engine.ids.SurfaceId.new(first + i.to_u32()))
+                    raycast_entry(world, state, r, ray, filter, mut hit)
+                    surf_count = surf_count + 1
+                }
+                i = i + 1
+            }
+        }
+        raycast_tree_surfaces(
+            world,
+            state,
+            RangeU32.new(0, world.statics.surfaces.len().to_u32()),
+            world.statics.tree.nodes,
+            segment,
+            ray,
+            filter,
+            cw.post_filter,
+            mut surf_count,
+            mut hit,
+        )
+        if !cw.dynamic_tree_nodes.is_empty() {
+            raycast_tree_surfaces(
+                world,
+                state,
+                cw.dynamic_surfaces,
+                cw.dynamic_tree_nodes,
+                segment,
+                ray,
+                filter,
+                cw.post_filter,
+                mut surf_count,
+                mut hit,
+            )
+        }
+        if !cw.updated_tree_nodes.is_empty() {
+            raycast_tree_surfaces(
+                world,
+                state,
+                cw.updated_surfaces,
+                cw.updated_tree_nodes,
+                segment,
+                ray,
+                filter,
+                cw.post_filter,
+                mut surf_count,
+                mut hit,
+            )
+        }
+    }
+    if filter.lists.contains(LISTS_CONTINUOUS) && !cw.continuous_entries.is_empty() {
+        assert false
+    }
+    if filter.lists.contains(LISTS_DISCRETE) {
+        let disc_count: u64 = 0
+        let i = cw.shape_entries.start
+        while i < cw.shape_entries.end {
+            let e = state.shape_entry[i.to_u64()]
+            if filter.accepts(world, state, e.item) && segment.crosses(e.bounds) {
+                if disc_count >= QUERY_CAPACITY {
+                    break
+                }
+                assert cw.post_filter == 0
+                let r = engine.ids.EntryId.Discrete(engine.ids.ShapeEntryId.new(i))
+                raycast_entry(world, state, r, ray, filter, mut hit)
+                disc_count = disc_count + 1
+            }
+            i = i + 1
+        }
+    }
+    hit
+}

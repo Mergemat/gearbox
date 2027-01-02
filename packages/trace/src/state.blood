@@ -1,0 +1,422 @@
+namespace trace
+
+pub const STATE_VERSION: u32 = 1
+pub const WORDS: u64 = 65
+
+pub struct Error {
+    pub message: str = "",
+}
+
+pub fn Error.new(message: str) -> Error {
+    Error { message: message.clone() }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct F32 {
+    pub raw: u32 = 0,
+}
+
+pub fn F32.new(x: f32) -> F32 {
+    F32 { raw: std.f32.to_bits(x) }
+}
+
+pub fn F32.get(f: F32) -> f32 {
+    std.f32.from_bits(f.raw)
+}
+
+fn hex_u32(v: u32) -> str {
+    let digits = "0123456789abcdef"
+    let s = "0x"
+    let shift: u32 = 28
+    for _ in 0..8u64 {
+        let nib = ((v >> shift) & 0xf).to_u64()
+        let ch = digits[nib..nib + 1]
+        s = "${s}${ch}"
+        if shift >= 4 {
+            shift = shift - 4
+        }
+    }
+    s
+}
+
+pub fn F32.format(f: F32) -> str {
+    let v = f.get()
+    let h = hex_u32(f.raw)
+    "${v} (${h})"
+}
+
+@derive(Copy, Eq, Show)
+pub struct Body {
+    pub rotation: [F32; 9] = [F32 {}, F32 {}, F32 {}, F32 {}, F32 {}, F32 {}, F32 {}, F32 {}, F32 {}],
+    pub position: [F32; 3] = [F32 {}, F32 {}, F32 {}],
+    pub quaternion: [F32; 4] = [F32 {}, F32 {}, F32 {}, F32 {}],
+    pub linear_velocity: [F32; 3] = [F32 {}, F32 {}, F32 {}],
+    pub angular_velocity: [F32; 3] = [F32 {}, F32 {}, F32 {}],
+}
+
+pub fn Body.from_floats(f: [f32; 22]) -> Body {
+    Body {
+        rotation: [
+            F32.new(f[0]), F32.new(f[1]), F32.new(f[2]),
+            F32.new(f[3]), F32.new(f[4]), F32.new(f[5]),
+            F32.new(f[6]), F32.new(f[7]), F32.new(f[8]),
+        ],
+        position: [F32.new(f[9]), F32.new(f[10]), F32.new(f[11])],
+        quaternion: [F32.new(f[12]), F32.new(f[13]), F32.new(f[14]), F32.new(f[15])],
+        linear_velocity: [F32.new(f[16]), F32.new(f[17]), F32.new(f[18])],
+        angular_velocity: [F32.new(f[19]), F32.new(f[20]), F32.new(f[21])],
+    }
+}
+
+pub fn Body.floats(b: Body) -> [f32; 22] {
+    [
+        b.rotation[0].get(), b.rotation[1].get(), b.rotation[2].get(),
+        b.rotation[3].get(), b.rotation[4].get(), b.rotation[5].get(),
+        b.rotation[6].get(), b.rotation[7].get(), b.rotation[8].get(),
+        b.position[0].get(), b.position[1].get(), b.position[2].get(),
+        b.quaternion[0].get(), b.quaternion[1].get(), b.quaternion[2].get(), b.quaternion[3].get(),
+        b.linear_velocity[0].get(), b.linear_velocity[1].get(), b.linear_velocity[2].get(),
+        b.angular_velocity[0].get(), b.angular_velocity[1].get(), b.angular_velocity[2].get(),
+    ]
+}
+
+@derive(Copy, Eq, Show)
+pub struct Wheel {
+    pub contact: u32 = 0,
+    pub material: u8 = 0,
+    pub spin: F32 = F32 {},
+    pub spin_rate: F32 = F32 {},
+    pub steer: F32 = F32 {},
+    pub suspension: F32 = F32 {},
+    pub position: [F32; 3] = [F32 {}, F32 {}, F32 {}],
+}
+
+@derive(Copy, Eq, Show)
+pub struct Vehicle {
+    pub contact_flags: u32 = 0,
+    pub contact_normal: [F32; 3] = [F32 {}, F32 {}, F32 {}],
+    pub rpm: F32 = F32 {},
+    pub gear: u32 = 0,
+    pub wheels: [Wheel; 4] = [Wheel {}, Wheel {}, Wheel {}, Wheel {}],
+}
+
+@derive(Eq, Show)
+pub struct Race {
+    pub checkpoints: Vec<u32> = [],
+    pub laps: u32 = 0,
+    pub finish: Option<u32> = .None,
+    pub waypoints: Vec<u32> = [],
+}
+
+@derive(Eq, Show)
+pub struct TickState {
+    pub race_ms: i32 = 0,
+    pub body: Body = Body {},
+    pub vehicle: Vehicle = Vehicle {},
+    pub race: Option<Race> = .None,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ValueType {
+    F32,
+    U32,
+    I32,
+    U8,
+}
+
+@derive(Eq, Show)
+pub struct Name {
+    pub path: str = "",
+    pub index: Option<u8> = .None,
+    pub leaf: str = "",
+}
+
+pub fn Name.format(n: Name) -> str {
+    let s = n.path.clone()
+    if n.index is .Some(i) {
+        s = "${s}[${i}]"
+    }
+    if n.leaf.len() > 0 {
+        s = "${s}.${n.leaf}"
+    }
+    s
+}
+
+const XYZ: [str; 3] = ["x", "y", "z"]
+const POS: [str; 3] = ["position.x", "position.y", "position.z"]
+const MAT_NAMES: [str; 9] = ["m00", "m01", "m02", "m10", "m11", "m12", "m20", "m21", "m22"]
+const QUAT_NAMES: [str; 4] = ["q0", "q1", "q2", "q3"]
+
+fn mk_name(path: str, index: Option<u8>, leaf: str) -> Name {
+    Name { path: path.clone(), index, leaf: leaf.clone() }
+}
+
+pub fn TickState.walk(mut s: TickState, f: |Name, ValueType, mut u32| -> ()) {
+    let w_race = s.race_ms.to_u32()
+    f(mk_name("race_ms", .None, ""), ValueType.I32, mut w_race)
+    s.race_ms = w_race.to_i32()
+    for i in 0..9u64 {
+        let w = s.body.rotation[i].raw
+        f(mk_name("body.rotation", .None, MAT_NAMES[i]), ValueType.F32, mut w)
+        s.body.rotation[i].raw = w
+    }
+    for i in 0..3u64 {
+        let w = s.body.position[i].raw
+        f(mk_name("body.position", .None, XYZ[i]), ValueType.F32, mut w)
+        s.body.position[i].raw = w
+    }
+    for i in 0..4u64 {
+        let w = s.body.quaternion[i].raw
+        f(mk_name("body.quaternion", .None, QUAT_NAMES[i]), ValueType.F32, mut w)
+        s.body.quaternion[i].raw = w
+    }
+    for i in 0..3u64 {
+        let w = s.body.linear_velocity[i].raw
+        f(mk_name("body.linear_velocity", .None, XYZ[i]), ValueType.F32, mut w)
+        s.body.linear_velocity[i].raw = w
+    }
+    for i in 0..3u64 {
+        let w = s.body.angular_velocity[i].raw
+        f(mk_name("body.angular_velocity", .None, XYZ[i]), ValueType.F32, mut w)
+        s.body.angular_velocity[i].raw = w
+    }
+    let cf = s.vehicle.contact_flags
+    f(mk_name("vehicle.contact_flags", .None, ""), ValueType.U32, mut cf)
+    s.vehicle.contact_flags = cf
+    for i in 0..3u64 {
+        let w = s.vehicle.contact_normal[i].raw
+        f(mk_name("vehicle.contact_normal", .None, XYZ[i]), ValueType.F32, mut w)
+        s.vehicle.contact_normal[i].raw = w
+    }
+    let rpm = s.vehicle.rpm.raw
+    f(mk_name("vehicle.rpm", .None, ""), ValueType.F32, mut rpm)
+    s.vehicle.rpm.raw = rpm
+    let gear = s.vehicle.gear
+    f(mk_name("vehicle.gear", .None, ""), ValueType.U32, mut gear)
+    s.vehicle.gear = gear
+    for k in 0..4u64 {
+        let ko = Option<u8>.Some(k.to_u8())
+        let wh = s.vehicle.wheels[k]
+        f(mk_name("wheels", ko, "contact"), ValueType.U32, mut wh.contact)
+        let mat = wh.material.to_u32()
+        f(mk_name("wheels", ko, "material"), ValueType.U8, mut mat)
+        wh.material = mat.to_u8()
+        f(mk_name("wheels", ko, "spin"), ValueType.F32, mut wh.spin.raw)
+        f(mk_name("wheels", ko, "spin_rate"), ValueType.F32, mut wh.spin_rate.raw)
+        f(mk_name("wheels", ko, "steer"), ValueType.F32, mut wh.steer.raw)
+        f(mk_name("wheels", ko, "suspension"), ValueType.F32, mut wh.suspension.raw)
+        for i in 0..3u64 {
+            let pw = wh.position[i].raw
+            f(mk_name("wheels", ko, POS[i]), ValueType.F32, mut pw)
+            wh.position[i].raw = pw
+        }
+        s.vehicle.wheels[k] = wh
+    }
+}
+
+pub fn TickState.words(s: TickState) -> [u32; 65] {
+    let out: [u32; 65] = [0u32; 65]
+    out[0] = s.race_ms.to_u32()
+    for i in 0..9u64 { out[1 + i] = s.body.rotation[i].raw }
+    for i in 0..3u64 { out[10 + i] = s.body.position[i].raw }
+    for i in 0..4u64 { out[13 + i] = s.body.quaternion[i].raw }
+    for i in 0..3u64 { out[17 + i] = s.body.linear_velocity[i].raw }
+    for i in 0..3u64 { out[20 + i] = s.body.angular_velocity[i].raw }
+    out[23] = s.vehicle.contact_flags
+    for i in 0..3u64 { out[24 + i] = s.vehicle.contact_normal[i].raw }
+    out[27] = s.vehicle.rpm.raw
+    out[28] = s.vehicle.gear
+    for k in 0..4u64 {
+        let base = 29 + k * 9
+        let wh = s.vehicle.wheels[k]
+        out[base] = wh.contact
+        out[base + 1] = wh.material.to_u32()
+        out[base + 2] = wh.spin.raw
+        out[base + 3] = wh.spin_rate.raw
+        out[base + 4] = wh.steer.raw
+        out[base + 5] = wh.suspension.raw
+        out[base + 6] = wh.position[0].raw
+        out[base + 7] = wh.position[1].raw
+        out[base + 8] = wh.position[2].raw
+    }
+    out
+}
+
+pub fn TickState.from_words(words: [u32; 65], move race: Option<Race>) -> TickState {
+    let s = TickState { race: move race, ..TickState {} }
+    s.race_ms = words[0].to_i32()
+    for i in 0..9u64 { s.body.rotation[i].raw = words[1 + i] }
+    for i in 0..3u64 { s.body.position[i].raw = words[10 + i] }
+    for i in 0..4u64 { s.body.quaternion[i].raw = words[13 + i] }
+    for i in 0..3u64 { s.body.linear_velocity[i].raw = words[17 + i] }
+    for i in 0..3u64 { s.body.angular_velocity[i].raw = words[20 + i] }
+    s.vehicle.contact_flags = words[23]
+    for i in 0..3u64 { s.vehicle.contact_normal[i].raw = words[24 + i] }
+    s.vehicle.rpm.raw = words[27]
+    s.vehicle.gear = words[28]
+    for k in 0..4u64 {
+        let base = 29 + k * 9
+        let wh = s.vehicle.wheels[k]
+        wh.contact = words[base]
+        wh.material = words[base + 1].to_u8()
+        wh.spin.raw = words[base + 2]
+        wh.spin_rate.raw = words[base + 3]
+        wh.steer.raw = words[base + 4]
+        wh.suspension.raw = words[base + 5]
+        wh.position[0].raw = words[base + 6]
+        wh.position[1].raw = words[base + 7]
+        wh.position[2].raw = words[base + 8]
+        s.vehicle.wheels[k] = wh
+    }
+    s
+}
+
+pub fn TickState.names() -> Vec<(Name, ValueType)> {
+    let out = Vec.with_capacity<(Name, ValueType)>(WORDS)
+    let s = TickState {}
+    s.walk(|n: Name, k: ValueType, mut _w: u32| -> () {
+        out.push((n.clone(), k))
+    })
+    out
+}
+
+fn show_word(kind: ValueType, w: u32) -> str {
+    match kind {
+        .F32 => F32 { raw: w }.format(),
+        .U32 => {
+            let h = hex_u32(w)
+            "${w} (${h})"
+        },
+        .I32 => {
+            let signed = w.to_i32()
+            "${signed}"
+        },
+        .U8 => "${w}",
+    }
+}
+
+@derive(Eq, Show)
+pub struct FieldDiff {
+    pub field: str = "",
+    pub expected: str = "",
+    pub actual: str = "",
+}
+
+pub fn FieldDiff.format(d: FieldDiff) -> str {
+    "${d.field}: expected ${d.expected}, actual ${d.actual}"
+}
+
+pub fn first_diff(expected: TickState, actual: TickState) -> Option<FieldDiff> {
+    if expected == actual {
+        return .None
+    }
+    let e = expected.words()
+    let a = actual.words()
+    let names = TickState.names()
+    for i in 0..WORDS {
+        if e[i] != a[i] {
+            let n = names[i].0
+            let k = names[i].1
+            return .Some(FieldDiff {
+                field: n.format(),
+                expected: show_word(k, e[i]),
+                actual: show_word(k, a[i]),
+            })
+        }
+    }
+    match expected.race {
+        .Some(x) => match actual.race {
+            .Some(y) => {
+                if x.checkpoints != y.checkpoints {
+                    return .Some(FieldDiff {
+                        field: "race.checkpoints",
+                        expected: "${x.checkpoints}",
+                        actual: "${y.checkpoints}",
+                    })
+                }
+                if x.laps != y.laps {
+                    return .Some(FieldDiff {
+                        field: "race.laps",
+                        expected: "${x.laps}",
+                        actual: "${y.laps}",
+                    })
+                }
+                if x.finish != y.finish {
+                    return .Some(FieldDiff {
+                        field: "race.finish",
+                        expected: "${x.finish}",
+                        actual: "${y.finish}",
+                    })
+                }
+                .Some(FieldDiff {
+                    field: "race.waypoints",
+                    expected: "${x.waypoints}",
+                    actual: "${y.waypoints}",
+                })
+            },
+            .None => .Some(FieldDiff {
+                field: "race",
+                expected: "${expected.race}",
+                actual: "${actual.race}",
+            }),
+        },
+        .None => .Some(FieldDiff {
+            field: "race",
+            expected: "${expected.race}",
+            actual: "${actual.race}",
+        }),
+    }
+}
+
+test "walk_covers_every_word_once_with_distinct_names" {
+    let names = TickState.names()
+    assert names.len() == WORDS
+    let seen: std.Map<str, bool> = std.Map.new()
+    for i in 0..WORDS {
+        let s = names[i].0.format()
+        let _ = seen.insert(s, true)
+    }
+    assert seen.len() == WORDS
+    let words: [u32; 65] = [0u32; 65]
+    for i in 0..WORDS {
+        words[i] = 0x1000u32 + i.to_u32()
+        if names[i].1 == ValueType.U8 {
+            words[i] = 200u32 + (i.to_u32() % 50u32)
+        }
+    }
+    assert TickState.from_words(words, .None).words() == words
+}
+
+test "body_floats_keep_integrator_order" {
+    let f: [f32; 22] = [
+        0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0,
+        9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0,
+        16.0, 17.0, 18.0, 19.0, 20.0, 21.0,
+    ]
+    let b = Body.from_floats(f)
+    assert b.position[0].get() == 9.0
+    assert b.quaternion[3].get() == 15.0
+    assert b.linear_velocity[0].get() == 16.0
+    assert b.angular_velocity[2].get() == 21.0
+    assert b.floats() == f
+}
+
+test "first_diff_names_the_field_and_ignores_nothing_bitwise" {
+    let a = TickState { race_ms: 20, race: .Some(Race {}), ..TickState {} }
+    let b = a.clone()
+    b.vehicle.wheels[2].spin = F32.new(-0.0)
+    let .Some(d) = first_diff(a, b) else { assert false; return }
+    assert d.field == "wheels[2].spin"
+    assert d.actual.contains("0x80000000")
+    let c = a.clone()
+    let r = Race { waypoints: [3], ..Race {} }
+    c.race = .Some(move r)
+    let .Some(dc) = first_diff(a, c) else { assert false; return }
+    assert dc.field == "race.waypoints"
+    let e = a.clone()
+    e.body.position[1] = F32 { raw: 1 }
+    e.race = .None
+    let .Some(de) = first_diff(a, e) else { assert false; return }
+    assert de.field == "body.position.y"
+    assert first_diff(a, a.clone()) is .None
+}

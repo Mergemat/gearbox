@@ -1,0 +1,46 @@
+namespace packs.reader_math
+
+@inline
+pub fn angle_approx(a: f32, b: f32) -> f32 {
+    engine.math.angle_approx(a, b)
+}
+
+@inline
+pub fn cvtt(x: f32) -> i32 {
+    engine.math.cvtt(x)
+}
+
+@inline
+pub fn maxss(a: f32, b: f32) -> f32 {
+    engine.math.maxss(a, b)
+}
+
+@inline
+pub fn minss(a: f32, b: f32) -> f32 {
+    engine.math.minss(a, b)
+}
+
+@inline
+pub fn sincos_value(a: f32) -> (f32, f32) {
+    engine.math.sincos(a)
+}
+
+@inline
+pub fn sincos_precise(x: f32) -> (f32, f32) {
+    engine.math.sincos_precise(x)
+}
+
+@inline
+pub fn matrix_to_quat_values(r: [f32; 9]) -> [f32; 4] {
+    engine.math.Quat.from_mat3(engine.math.Mat3.from_array(r)).to_array()
+}
+
+@inline
+pub fn quat_matrix(q: [f32; 4]) -> [f32; 9] {
+    engine.math.Quat.from_array(q).to_mat3().to_array()
+}
+
+@inline
+pub fn angles_quat(a: f32, b: f32, c: f32) -> [f32; 4] {
+    engine.math.Quat.from_angles(a, b, c).to_array()
+}

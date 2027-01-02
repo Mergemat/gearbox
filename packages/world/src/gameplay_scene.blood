@@ -1,0 +1,27 @@
+namespace world.gameplay
+
+@derive(Copy, Eq, Show)
+pub enum EntityKind {
+    Node,
+    Vehicle,
+    Character,
+}
+
+pub fn EntityKind.is_kind(k: EntityKind, expected: EntityKind) -> bool {
+    k == expected || (k == EntityKind.Character && expected == EntityKind.Node)
+}
+
+@derive(Copy, Eq, Show)
+pub struct EntityBinding {
+    pub handle: u32 = 0,
+    pub kind: EntityKind = EntityKind.Node,
+    pub index: u32 = 0,
+}
+
+pub fn build_scene(now: u32) -> engine.arena.Scene {
+    engine.arena.Scene {
+        updates_collision: true,
+        time: now,
+        ..engine.arena.Scene {}
+    }
+}

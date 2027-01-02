@@ -1,0 +1,461 @@
+namespace engine.dyna.solver
+
+@derive(Copy, Eq, Show)
+pub struct Bounds {
+    pub min: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub max: engine.math.Vec3 = engine.math.VEC3_ZERO,
+}
+
+@inline
+pub fn Bounds.default() -> Bounds {
+    Bounds { min: engine.math.VEC3_ZERO, max: engine.math.VEC3_ZERO }
+}
+
+@inline
+pub fn Bounds.from_aabb(bounds: engine.math.Aabb) -> Bounds {
+    Bounds {
+        min: bounds.center.sub(bounds.half),
+        max: bounds.half.add(bounds.center),
+    }
+}
+
+@derive(Eq, Show)
+pub struct RadixSorter {
+    pub size: u32 = 0,
+    pub ranks: Vec<u32> = [],
+    pub spare: Vec<u32> = [],
+    pub calls: u32 = 0,
+    pub hits: u32 = 0,
+}
+
+@inline
+pub fn RadixSorter.default() -> RadixSorter {
+    RadixSorter { size: 0, ranks: [], spare: [], calls: 0, hits: 0 }
+}
+
+@inline
+fn key_byte(key: f32, b: u64) -> u64 {
+    ((std.f32.to_bits(key) >> (b * 8).to_u32()) & 0xffu32).to_u64()
+}
+
+fn swap_ranks(mut sorter: RadixSorter) {
+    let tmp = std.mem.replace(mut sorter.ranks, [])
+    sorter.ranks = std.mem.replace(mut sorter.spare, move tmp)
+}
+
+@inline(never)
+@overflow(wrap)
+pub fn RadixSorter.sort(mut sorter: RadixSorter, keys: [f32]) {
+    let n = keys.len().to_u32()
+    if n == 0u32 || (n & 0x80000000u32) != 0u32 {
+        return
+    }
+    sorter.calls = sorter.calls + 1u32
+    let old = sorter.size & 0x7fffffffu32
+    if n != old {
+        if n > old {
+            let ranks: Vec<u32> = []
+            let spare: Vec<u32> = []
+            let k: u32 = 0u32
+            while k < n {
+                ranks.push(0u32)
+                spare.push(0u32)
+                k = k + 1u32
+            }
+            sorter.ranks = move ranks
+            sorter.spare = move spare
+        }
+        sorter.size = n | 0x80000000u32
+    }
+    let invalid = (sorter.size & 0x80000000u32) != 0u32
+    let p: u64 = 0
+    let sorted = true
+    let first: u64 = if invalid { 0 } else { sorter.ranks[0].to_u64() }
+    let prev = keys[first]
+    while p < keys.len() {
+        let index = if invalid { p } else { sorter.ranks[p].to_u64() }
+        let v = keys[index]
+        if prev > v {
+            sorted = false
+            break
+        }
+        prev = v
+        p = p + 1
+    }
+    if sorted {
+        sorter.hits = sorter.hits + 1u32
+        if invalid {
+            let i: u32 = 0u32
+            while i < n {
+                sorter.ranks[i.to_u64()] = i
+                i = i + 1u32
+            }
+        }
+        return
+    }
+    let hist: [[u32; 256]; 4] = [[0u32; 256]; 4]
+    p = 0
+    while p < keys.len() {
+        let b: u64 = 0
+        while b < 4 {
+            let idx = key_byte(keys[p], b)
+            hist[b][idx] = hist[b][idx] + 1u32
+            b = b + 1
+        }
+        p = p + 1
+    }
+    let link: [u32; 256] = [0u32; 256]
+    let j: u64 = 0
+    while j < 4 {
+        let first_byte = key_byte(keys[0], j)
+        if j != 3 {
+            if hist[j][first_byte] == n {
+                j = j + 1
+                continue
+            }
+            link[0] = 0u32
+            let b: u64 = 1
+            while b < 256 {
+                link[b] = link[b - 1] + hist[j][b - 1]
+                b = b + 1
+            }
+            let inv = (sorter.size & 0x80000000u32) != 0u32
+            let i: u64 = 0
+            while i < keys.len() {
+                let id = if inv { i.to_u32() } else { sorter.ranks[i] }
+                let bv = key_byte(keys[id.to_u64()], j)
+                sorter.spare[link[bv].to_u64()] = id
+                link[bv] = link[bv] + 1u32
+                i = i + 1
+            }
+            if inv {
+                sorter.size = sorter.size & 0x7fffffffu32
+            }
+            swap_ranks(mut sorter)
+        } else if hist[3][first_byte] != n {
+            let negative: u32 = 0u32
+            let b: u64 = 128
+            while b < 256 {
+                negative = negative + hist[3][b]
+                b = b + 1
+            }
+            link[0] = negative
+            b = 1
+            while b < 128 {
+                link[b] = link[b - 1] + hist[3][b - 1]
+                b = b + 1
+            }
+            link[255] = 0u32
+            let r: u64 = 0
+            while r < 127 {
+                link[254 - r] = hist[3][255 - r] + link[255 - r]
+                r = r + 1
+            }
+            b = 128
+            while b < 256 {
+                link[b] = link[b] + hist[3][b]
+                b = b + 1
+            }
+            let inv = (sorter.size & 0x80000000u32) != 0u32
+            let i: u64 = 0
+            while i < keys.len() {
+                let id = if inv { i.to_u32() } else { sorter.ranks[i] }
+                let bv = key_byte(keys[id.to_u64()], 3)
+                if bv < 128 {
+                    sorter.spare[link[bv].to_u64()] = id
+                    link[bv] = link[bv] + 1u32
+                } else {
+                    link[bv] = link[bv] - 1u32
+                    sorter.spare[link[bv].to_u64()] = id
+                }
+                i = i + 1
+            }
+            if inv {
+                sorter.size = sorter.size & 0x7fffffffu32
+            }
+            swap_ranks(mut sorter)
+        } else if first_byte >= 128 {
+            let inv = sorter.size.to_i32() < 0i32
+            let i: u32 = 0u32
+            while i < n {
+                sorter.spare[i.to_u64()] = if inv {
+                    n - i - 1u32
+                } else {
+                    sorter.ranks[(n - i - 1u32).to_u64()]
+                }
+                i = i + 1u32
+            }
+            if inv {
+                sorter.size = sorter.size & 0x7fffffffu32
+            }
+            swap_ranks(mut sorter)
+        }
+        j = j + 1
+    }
+}
+
+@inline
+fn union_axis(ac: f32, ah: f32, bc: f32, bh: f32) -> (f32, f32) {
+    let lo = engine.math.minss(bc - bh, ac - ah)
+    let hi = engine.math.maxss(bh + bc, ac + ah)
+    ((hi + lo) * 0.5, (hi - lo) * 0.5)
+}
+
+pub fn union_box(mut a: engine.math.Aabb, b: engine.math.Aabb) {
+    if 0.0 > a.half.x {
+        a = b
+        return
+    }
+    if 0.0 > b.half.x {
+        return
+    }
+    let x = union_axis(a.center.x, a.half.x, b.center.x, b.half.x)
+    let y = union_axis(a.center.y, a.half.y, b.center.y, b.half.y)
+    let z = union_axis(a.center.z, a.half.z, b.center.z, b.half.z)
+    a = engine.math.Aabb.new(
+        engine.math.Vec3.new(x.0, y.0, z.0),
+        engine.math.Vec3.new(x.1, y.1, z.1),
+    )
+}
+
+@derive(Copy, Eq, Show)
+struct PruningEntry {
+    min: u32 = 0,
+    max: u32 = 0,
+    yz: [f32; 4] = [0.0, 0.0, 0.0, 0.0],
+    id: u32 = 0,
+}
+
+@derive(Eq, Show)
+pub struct Workspace {
+    pub boxes: Vec<Bounds> = [],
+    pub indices: Vec<u32> = [],
+    keys: Vec<f32> = [],
+    groups: [Vec<PruningEntry>; 5] = [[], [], [], [], []],
+}
+
+@inline
+pub fn Workspace.default() -> Workspace {
+    Workspace {
+        boxes: [],
+        indices: [],
+        keys: [],
+        groups: [[], [], [], [], []],
+    }
+}
+
+@overflow(wrap)
+pub fn Workspace.clear(mut ws: Workspace) {
+    ws.boxes.clear()
+    ws.indices.clear()
+    ws.keys.clear()
+    let g: u64 = 0
+    while g < 5 {
+        ws.groups[g].clear()
+        g = g + 1
+    }
+}
+
+@inline
+fn query_lanes(b: [f32; 4]) -> [f32; 4] {
+    [b[2] * -1.0, b[3] * -1.0, b[0] * -1.0, b[1] * -1.0]
+}
+
+@inline
+fn yz_overlap(b: [f32; 4], q: [f32; 4]) -> bool {
+    !(b[0] < q[0]) && !(b[1] < q[1]) && !(b[2] < q[2]) && !(b[3] < q[3])
+}
+
+@overflow(wrap)
+fn complete(group: [PruningEntry], mut pairs: Vec<(u32, u32)>) {
+    let running: u64 = 0
+    let ai: u64 = 0
+    while ai < group.len() {
+        let a = group[ai]
+        while group[running].min < a.min {
+            running = running + 1
+        }
+        running = running + 1
+        let query = query_lanes(a.yz)
+        let bi = running
+        while bi < group.len() {
+            let b = group[bi]
+            if b.min > a.max {
+                break
+            }
+            if yz_overlap(b.yz, query) {
+                pairs.push((a.id, b.id))
+            }
+            bi = bi + 1
+        }
+        if running >= group.len() {
+            break
+        }
+        ai = ai + 1
+    }
+}
+
+@overflow(wrap)
+fn bipartite(strict: bool, a: [PruningEntry], b: [PruningEntry], mut pairs: Vec<(u32, u32)>) {
+    let running: u64 = 0
+    let ai: u64 = 0
+    while ai < a.len() {
+        let entry = a[ai]
+        while running < b.len() {
+            let next = b[running]
+            let beyond_min = if strict { next.min >= entry.min } else { next.min > entry.min }
+            if beyond_min {
+                break
+            }
+            running = running + 1
+        }
+        if running >= b.len() {
+            break
+        }
+        let query = query_lanes(entry.yz)
+        let bi = running
+        while bi < b.len() {
+            let other = b[bi]
+            if other.min > entry.max {
+                break
+            }
+            if yz_overlap(other.yz, query) {
+                pairs.push((entry.id, other.id))
+            }
+            bi = bi + 1
+        }
+        ai = ai + 1
+    }
+}
+
+@inline
+fn encode_coord(v: f32) -> u32 {
+    let bits = std.f32.to_bits(v)
+    bits ^ ((bits.to_i32() >> 31i32).to_u32() | 0x80000000u32)
+}
+
+pub fn box_pruning(mut sorter: RadixSorter, boxes: [Bounds]) -> Vec<(u32, u32)> {
+    let pairs: Vec<(u32, u32)> = []
+    let keys: Vec<f32> = []
+    let groups: [Vec<PruningEntry>; 5] = [[], [], [], [], []]
+    prune_boxes(mut sorter, boxes, mut keys, mut groups, mut pairs)
+    pairs
+}
+
+pub fn Workspace.prune(mut ws: Workspace, mut sorter: RadixSorter, mut pairs: Vec<(u32, u32)>) {
+    prune_boxes(mut sorter, ws.boxes.view_of(), mut ws.keys, mut ws.groups, mut pairs)
+    ws.keys.clear()
+    let g: u64 = 0
+    while g < 5 {
+        ws.groups[g].clear()
+        g = g + 1
+    }
+}
+
+@overflow(wrap)
+fn prune_boxes(
+    mut sorter: RadixSorter,
+    boxes: [Bounds],
+    mut keys: Vec<f32>,
+    mut groups: [Vec<PruningEntry>; 5],
+    mut pairs: Vec<(u32, u32)>,
+) {
+    if boxes.len() == 0 {
+        return
+    }
+    let first = boxes[0]
+    let lo: [f32; 2] = [first.min.y, first.min.z]
+    let hi: [f32; 2] = [first.max.y, first.max.z]
+    keys.push(first.min.x)
+    let i: u64 = 1
+    while i < boxes.len() {
+        let b = boxes[i]
+        keys.push(b.min.x)
+        lo = [engine.math.minss(lo[0], b.min.y), engine.math.minss(lo[1], b.min.z)]
+        hi = [engine.math.maxss(hi[0], b.max.y), engine.math.maxss(hi[1], b.max.z)]
+        i = i + 1
+    }
+    keys.push(std.f32.MAX)
+    sorter.sort(keys.view_of())
+    let cy = (lo[0] + hi[0]) * 0.5
+    let cz = (lo[1] + hi[1]) * 0.5
+    i = 0
+    while i < boxes.len() {
+        let rank = sorter.ranks[i]
+        let b = boxes[rank.to_u64()]
+        let b3: u64 = if cz > b.max.z { 1 } else { 0 }
+        let b2: u64 = if b.min.z > cz { 1 } else { 0 }
+        let b1: u64 = if cy > b.max.y { 1 } else { 0 }
+        let b0: u64 = if b.min.y > cy { 1 } else { 0 }
+        let code = (b3 << 3) | (b2 << 2) | (b1 << 1) | b0
+        let g_idx = SPLIT_GROUP[code].to_u64()
+        groups[g_idx].push(PruningEntry {
+            min: encode_coord(b.min.x + 0.0),
+            max: encode_coord(b.max.x + 0.0),
+            yz: [-b.min.y, -b.min.z, b.max.y, b.max.z],
+            id: rank,
+        })
+        i = i + 1
+    }
+    let g: u64 = 0
+    while g < 5 {
+        complete(groups[g].view_of(), mut pairs)
+        g = g + 1
+    }
+    g = 0
+    while g < 4 {
+        if groups[g].is_empty() || groups[4].is_empty() {
+            g = g + 1
+            continue
+        }
+        bipartite(true, groups[g].view_of(), groups[4].view_of(), mut pairs)
+        bipartite(false, groups[4].view_of(), groups[g].view_of(), mut pairs)
+        g = g + 1
+    }
+}
+
+const SPLIT_GROUP: [u8; 16] = [4, 4, 4, 0xff, 4, 3, 2, 0xff, 4, 1, 0, 0xff, 0xff, 0xff, 0xff, 0xff]
+
+fn test_cube_bounds(x: f32, y: f32, z: f32, side: f32) -> Bounds {
+    let min = engine.math.Vec3.new(x, y, z)
+    Bounds { min, max: min.add(engine.math.Vec3.new(side, side, side)) }
+}
+
+test "ordered_pairs_survive_group_and_count_changes" {
+    let low = test_cube_bounds(-2.0, -3.0, -3.0, 2.0)
+    let middle = test_cube_bounds(-2.0, -2.0, -2.0, 4.0)
+    let high = test_cube_bounds(1.0, 1.0, 1.0, 2.0)
+    let sorter = RadixSorter.default()
+    let work = Workspace.default()
+    let pairs: Vec<(u32, u32)> = []
+
+    work.boxes = [high, middle, low, low]
+    pairs.clear()
+    work.prune(mut sorter, mut pairs)
+    assert pairs == [(3u32, 2u32), (3u32, 1u32), (2u32, 1u32), (1u32, 0u32)]
+
+    work.boxes = [high, middle, low, low]
+    pairs.clear()
+    work.prune(mut sorter, mut pairs)
+    assert pairs == [(3u32, 2u32), (3u32, 1u32), (2u32, 1u32), (1u32, 0u32)]
+
+    work.boxes = []
+    pairs.clear()
+    work.prune(mut sorter, mut pairs)
+    assert pairs.is_empty()
+
+    work.boxes = [low]
+    pairs.clear()
+    work.prune(mut sorter, mut pairs)
+    assert pairs.is_empty()
+
+    work.boxes = [high, low]
+    pairs.clear()
+    work.prune(mut sorter, mut pairs)
+    assert pairs.is_empty()
+
+    work.boxes = [low, middle, high]
+    pairs.clear()
+    work.prune(mut sorter, mut pairs)
+    assert pairs == [(0u32, 1u32), (1u32, 2u32)]
+}

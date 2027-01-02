@@ -1,0 +1,795 @@
+namespace engine.vehicle.post
+
+const STRONG_IMPACT: f32 = 0.2
+const HARD_BODY_IMPACT: f32 = 0.85
+const LOUD_IMPACT: f32 = 0.95
+const WATER_RADIUS_FRACTION: f32 = 0.01
+const LOW_GRIP_SLIP: f32 = 0.085
+const BUMP_AMPLITUDE_LIMIT: f32 = 0.15
+const BUMP_FOLLOW_TOLERANCE: f32 = 0.05
+const FREE_WHEEL_SHAKE: f32 = 0.45
+const WHEEL_SHAKE: f32 = 0.65
+const SHAKE_SLOPE: f32 = 0.33999997
+const SHAKE_BASE: f32 = 0.66
+const DAMAGE_THRESHOLD: f32 = 0.8
+const SPIN_LIMIT: f32 = 18.849556
+const IDLE_MOVEMENT_SQUARED: f32 = 0.0009
+
+@derive(Eq, Show)
+pub struct Model {
+    pub wheel_impact_range: [f32; 2] = [0.0, 0.0],
+    pub body_impact_range: [f32; 2] = [0.0, 0.0],
+    pub impact_delays: [u32; 4] = [0, 0, 0, 0],
+    pub spring_stiffness: f32 = 0.0,
+    pub spring_damping: f32 = 0.0,
+    pub spring_drive_limit: f32 = 0.0,
+    pub spring_drive_scale: f32 = 0.0,
+    pub spring_value_limit: f32 = 0.0,
+    pub layer_build_by_speed: engine.curve.Curve = engine.curve.Curve {},
+    pub layer_clear_by_speed: engine.curve.Curve = engine.curve.Curve {},
+    pub layer_materials: Vec<bool> = [],
+    pub damage_threshold: f32 = 0.0,
+    pub detach_delay: [u32; 2] = [0, 0],
+}
+
+@derive(Copy, Eq, Show)
+pub struct ImpactEvent {
+    pub category: engine.vehicle.Category,
+    pub tick: u32,
+    pub tag: u8,
+    pub vehicle: u32,
+    pub point: engine.math.Vec3,
+    pub normal: engine.math.Vec3,
+    pub material: u8,
+    pub strength: f32,
+    pub free: bool,
+    pub flags: u32,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Event {
+    Impact(ImpactEvent),
+    Exit(engine.arena.StateExitEvent),
+}
+
+@derive(Copy, Eq, Show)
+pub struct PostParams {
+    pub tick: u32 = 0,
+    pub dt: f32 = 0.0,
+    pub parts_count: u32 = 0,
+    pub record_events: bool = false,
+}
+
+pub fn ramp(value: f32, middle: f32, high: f32) -> f32 {
+    let phase = if value <= middle {
+        ((value - middle * STRONG_IMPACT) * 0.5) / (middle - middle * STRONG_IMPACT)
+    } else {
+        ((value - middle) * 0.5) / (high - middle) + 0.5
+    }
+    let result: f32 = 0.0
+    if 0.0 < phase {
+        result = 1.0
+        if phase < 1.0 {
+            result = phase * 3.0 * phase - (phase + phase) * phase * phase
+        }
+    }
+    result
+}
+
+pub fn follow(value: f32, target: f32, tolerance: f32) -> f32 {
+    if target + tolerance < value {
+        value - tolerance
+    } else if value < target - tolerance {
+        value + tolerance
+    } else {
+        target
+    }
+}
+
+pub fn spring_step(mut value: f32, target: f32, mut velocity: f32, stiffness: f32, damping: f32, dt: f32) {
+    let acceleration = (target - value) * stiffness - velocity * damping
+    velocity = velocity + acceleration * dt
+    value = value + velocity * dt
+}
+
+pub fn idle_update(mut vehicle: engine.vehicle.Vehicle, tick: u32) {
+    vehicle.suspension_requires_all_contacts = 0
+    let last = tick
+    if vehicle.controls.gas != 0.0 || vehicle.controls.brake != 0.0 || vehicle.controls.steer != 0.0 {
+        last = tick
+    }
+    if tick == (tick / 1000) * 1000 {
+        vehicle.idle_position_x = vehicle.pos.x
+        vehicle.idle_position_y = vehicle.pos.y
+        vehicle.idle_position_z = vehicle.pos.z
+    }
+    let half = engine.numeric.wrap_add_u32(tick, 500)
+    if half == (half / 1000) * 1000 {
+        let previous = engine.math.Vec3.new(vehicle.idle_position_x, vehicle.idle_position_y, vehicle.idle_position_z)
+        let delta = vehicle.pos.sub(previous)
+        if IDLE_MOVEMENT_SQUARED < (delta.y * delta.y + delta.x * delta.x + delta.z * delta.z) * 4.0 {
+            last = tick
+        }
+    }
+    vehicle.suspension_requires_all_contacts = if 1000 < engine.numeric.wrap_sub_u32(last, tick) { 1 } else { 0 }
+}
+
+pub fn vehicle_post_step_with_model(
+    mut vehicle: engine.vehicle.Vehicle,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    model: Model,
+    dyna: engine.dyna.Dyna,
+    water: engine.world_water.Water,
+    params: PostParams,
+    mut rng: u32,
+    mut events: Vec<Event>,
+) {
+    if vehicle.body == std.u32.MAX {
+        return
+    }
+    idle_update(mut vehicle, params.tick)
+    assert !(tuning.model_kind == 9 || tuning.model_kind == 15)
+    let target: f32 = if engine.vehicle.forces.vehicle_effect_mode_is(vehicle, engine.vehicle.forces.PedalMode.Cut) {
+        0.0
+    } else if engine.vehicle.forces.vehicle_effect_mode_is(vehicle, engine.vehicle.forces.PedalMode.Full) {
+        1.0
+    } else {
+        let pedal = if vehicle.cached_gear == 0 { vehicle.controls.brake } else { vehicle.controls.gas }
+        let enabled: f32 = if vehicle.shift_remaining > 0.0 { 0.0 } else { 1.0 }
+        enabled * pedal
+    }
+    vehicle.smoothed_pedal = engine.vehicle.forces.clamp01(
+        ((target - vehicle.smoothed_pedal) * 5.0) * params.dt + vehicle.smoothed_pedal,
+    )
+    let state = dyna.state(engine.dyna.BodyHandle.new(vehicle.body))
+    let rotation = state.rot.to_array()
+    let forward = (state.vel.y * rotation[5] + rotation[2] * state.vel.x) + state.vel.z * rotation[8]
+    let strengths = impact_events(mut vehicle, model, params, mut events)
+    suspension(mut vehicle, model, state, params.dt)
+    let n_wheels = geometry.wheels.len()
+    if n_wheels <= 4 {
+        let wet_arr: [bool; 4] = [false, false, false, false]
+        wet_wheels_into(geometry, water, state.pose(), mut wet_arr)
+        let wet_slice = wet_arr[0..n_wheels]
+        surface_summary(mut vehicle, tuning, geometry, forward, wet_slice)
+        shake(mut vehicle, strengths)
+        layers(mut vehicle, model, params.dt, forward, wet_slice)
+    } else {
+        let wet = wet_wheels(geometry, water, state.pose())
+        surface_summary(mut vehicle, tuning, geometry, forward, wet.view_of())
+        shake(mut vehicle, strengths)
+        layers(mut vehicle, model, params.dt, forward, wet.view_of())
+    }
+    wear_states(mut vehicle, model, params, mut rng, mut events)
+    engine.vehicle.maintenance.parts_update(params.parts_count.to_u64())
+    if (strengths[1] >= LOUD_IMPACT && !engine.surface.is_soft(vehicle.free_wheel_impact_material))
+        || (strengths[0] >= LOUD_IMPACT && !engine.surface.is_soft(vehicle.wheel_impact_material))
+    {
+        vehicle.recent_events[0] = params.tick
+    }
+}
+
+pub fn vehicle_post_step(
+    mut vehicle: engine.vehicle.Vehicle,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    model_opt: Option<Model>,
+    dyna: engine.dyna.Dyna,
+    water: engine.world_water.Water,
+    params: PostParams,
+    mut rng: u32,
+    mut events: Vec<Event>,
+) {
+    if model_opt is .Some(model) {
+        vehicle_post_step_with_model(mut vehicle, tuning, geometry, model, dyna, water, params, mut rng, mut events)
+        return
+    }
+    if vehicle.body == std.u32.MAX {
+        return
+    }
+    idle_update(mut vehicle, params.tick)
+    assert !(tuning.model_kind == 9 || tuning.model_kind == 15)
+    let target: f32 = if engine.vehicle.forces.vehicle_effect_mode_is(vehicle, engine.vehicle.forces.PedalMode.Cut) {
+        0.0
+    } else if engine.vehicle.forces.vehicle_effect_mode_is(vehicle, engine.vehicle.forces.PedalMode.Full) {
+        1.0
+    } else {
+        let pedal = if vehicle.cached_gear == 0 { vehicle.controls.brake } else { vehicle.controls.gas }
+        let enabled: f32 = if vehicle.shift_remaining > 0.0 { 0.0 } else { 1.0 }
+        enabled * pedal
+    }
+    vehicle.smoothed_pedal = engine.vehicle.forces.clamp01(
+        ((target - vehicle.smoothed_pedal) * 5.0) * params.dt + vehicle.smoothed_pedal,
+    )
+}
+
+fn impact_events(
+    mut vehicle: engine.vehicle.Vehicle,
+    model: Model,
+    params: PostParams,
+    mut events: Vec<Event>,
+) -> [f32; 3] {
+    let range = model.wheel_impact_range
+    let strengths: [f32; 3] = [
+        ramp(vehicle.wheel_impact_peak * engine.vehicle.forces.KMH, range[0], range[1]),
+        ramp(vehicle.free_wheel_impact_peak * engine.vehicle.forces.KMH, range[0], range[1]),
+        ramp(vehicle.body_impact_peak * engine.vehicle.forces.KMH, model.body_impact_range[0], model.body_impact_range[1]),
+    ]
+    let body_delay = model.impact_delays[0]
+    let wheel_delay = model.impact_delays[1]
+    let free_delay = model.impact_delays[2]
+    let separation = model.impact_delays[3]
+    let wheel_last = vehicle.wheel_impact_last_event
+    let free_last = vehicle.free_wheel_impact_last_event
+    let conditions: [bool; 3] = [
+        params.tick > engine.numeric.wrap_add_u32(wheel_delay, wheel_last)
+            && params.tick >= engine.numeric.wrap_add_u32(free_last, separation),
+        params.tick > engine.numeric.wrap_add_u32(free_last, free_delay)
+            && params.tick >= engine.numeric.wrap_add_u32(wheel_last, separation),
+        params.tick > engine.numeric.wrap_add_u32(vehicle.body_impact_last_event, body_delay),
+    ]
+    let cats: [engine.vehicle.Category; 3] = [
+        engine.vehicle.Category.Wheel,
+        engine.vehicle.Category.FreeWheel,
+        engine.vehicle.Category.Body,
+    ]
+    for index in 0..3u64 {
+        let category = cats[index]
+        let value = vehicle.impact(category)
+        if strengths[index] >= STRONG_IMPACT && conditions[index] {
+            average(mut value)
+            emit_impact(vehicle, params, category, value, strengths[index], mut events)
+            match category {
+                .Wheel => { vehicle.wheel_impact_last_event = params.tick },
+                .FreeWheel => { vehicle.free_wheel_impact_last_event = params.tick },
+                .Body => { vehicle.body_impact_last_event = params.tick },
+            }
+        }
+        value.count = 0
+        value.point = engine.math.VEC3_ZERO
+        value.normal = engine.math.VEC3_ZERO
+        value.gripping = 0
+        value.peak = 0.0
+        vehicle.set_impact(category, value)
+    }
+    vehicle.impact_flags = 0
+    vehicle.hard_impact = if strengths[2] >= HARD_BODY_IMPACT && strengths[1] + strengths[0] >= 1.5 { 1 } else { 0 }
+    strengths
+}
+
+fn average(mut value: engine.vehicle.Accumulator) {
+    let normal = value.normal
+    let squared = (normal.x * normal.x + normal.y * normal.y) + normal.z * normal.z
+    let n = if squared > engine.vehicle.forces.TINY && std.f32.MAX > squared {
+        engine.math.Vec3.scale_l(1.0 / std.f32.sqrt(squared), normal)
+    } else {
+        engine.math.Vec3.new(0.0, 1.0, 0.0)
+    }
+    value.normal = engine.math.Vec3.new(-n.x, -n.y, -n.z)
+    let inverse = 1.0 / value.count.to_f32()
+    value.point = engine.math.Vec3.scale_l(inverse, value.point)
+}
+
+fn emit_impact(
+    vehicle: engine.vehicle.Vehicle,
+    params: PostParams,
+    category: engine.vehicle.Category,
+    value: engine.vehicle.Accumulator,
+    strength: f32,
+    mut events: Vec<Event>,
+) {
+    if !params.record_events
+        || engine.vehicle.race_flags.RaceFlags.new(vehicle.flags).contains(engine.vehicle.race_flags.MUTED)
+        || vehicle.tag == std.u8.MAX
+    {
+        return
+    }
+    let material = if category == engine.vehicle.Category.Body {
+        vehicle.body_impact_material
+    } else {
+        vehicle.free_wheel_impact_material
+    }
+    events.push(Event.Impact(ImpactEvent {
+        category,
+        tick: params.tick,
+        vehicle: vehicle.key,
+        tag: vehicle.tag,
+        point: vehicle.quat.rotate(value.point).add(vehicle.pos),
+        normal: value.normal,
+        material,
+        strength,
+        free: category != engine.vehicle.Category.Body && value.gripping == 0,
+        flags: vehicle.impact_flags,
+    }))
+}
+
+fn clamp_symmetric(value: f32, limit: f32) -> f32 {
+    if value >= -limit { engine.math.minss(value, limit) } else { -limit }
+}
+
+fn suspension(
+    mut vehicle: engine.vehicle.Vehicle,
+    model: Model,
+    state: engine.dyna.BodyState,
+    dt: f32,
+) {
+    let delta = state.vel.sub(vehicle.previous_body_velocity)
+    let rotation = vehicle.suspension_frame.to_array()
+    let lateral = (delta.y * rotation[3] + delta.x * rotation[0]) + delta.z * rotation[6]
+    let forward = (delta.y * rotation[5] + delta.x * rotation[2]) + delta.z * rotation[8]
+    vehicle.previous_body_velocity = state.vel
+    vehicle.suspension_frame = state.rot
+    spring_filter(
+        mut vehicle.lateral_spring_value,
+        vehicle.lateral_spring_target,
+        mut vehicle.lateral_spring_velocity,
+        lateral,
+        model,
+        dt,
+    )
+    spring_filter(
+        mut vehicle.forward_spring_value,
+        vehicle.forward_spring_target,
+        mut vehicle.forward_spring_velocity,
+        forward,
+        model,
+        dt,
+    )
+}
+
+fn spring_filter(
+    mut value: f32,
+    target: f32,
+    mut velocity: f32,
+    drive: f32,
+    model: Model,
+    dt: f32,
+) {
+    spring_step(mut value, target, mut velocity, model.spring_stiffness, model.spring_damping, dt)
+    let input0 = clamp_symmetric(-drive, model.spring_drive_limit)
+    let input = input0 / model.spring_drive_limit * model.spring_drive_scale
+    value = clamp_symmetric(value, model.spring_value_limit)
+    velocity = clamp_symmetric(input + velocity, model.spring_drive_scale)
+}
+
+fn wet_wheels_into(
+    geometry: engine.vehicle.ForceGeometry,
+    water: engine.world_water.Water,
+    pose: engine.math.Iso,
+    mut out: [bool; 4],
+) {
+    for i in 0..geometry.wheels.len() {
+        let wheel = geometry.wheels[i]
+        let point = pose.rot.transform_y_first(wheel.anchor).add(pose.pos)
+        let bottom = point.y - wheel.radius
+        let height = (wheel.radius + point.y) - bottom
+        let q = engine.water.query(water, engine.math.Vec3.new(point.x, bottom, point.z), height, true)
+        out[i] = q.hit && q.depth > wheel.radius * WATER_RADIUS_FRACTION + bottom
+    }
+}
+
+fn wet_wheels(
+    geometry: engine.vehicle.ForceGeometry,
+    water: engine.world_water.Water,
+    pose: engine.math.Iso,
+) -> Vec<bool> {
+    let out = Vec.with_capacity<bool>(geometry.wheels.len())
+    for wheel in geometry.wheels {
+        let point = pose.rot.transform_y_first(wheel.anchor).add(pose.pos)
+        let bottom = point.y - wheel.radius
+        let height = (wheel.radius + point.y) - bottom
+        let q = engine.water.query(water, engine.math.Vec3.new(point.x, bottom, point.z), height, true)
+        out.push(q.hit && q.depth > wheel.radius * WATER_RADIUS_FRACTION + bottom)
+    }
+    out
+}
+
+fn surface_summary(
+    mut vehicle: engine.vehicle.Vehicle,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    forward: f32,
+    wet: [bool],
+) {
+    let fixed = if vehicle.fixed_wheel_spin != 0 {
+        true
+    } else {
+        engine.vehicle.forces.vehicle_effect_mode_is_free(vehicle)
+            && engine.race.countdown.ControlFlags.new(vehicle.control_flags).phase()
+                == engine.race.countdown.ControlPhase.Countdown
+            && vehicle.in_water == 0
+            && forward * engine.vehicle.forces.KMH > tuning.fixed_spin_minimum_speed
+            && tuning.fixed_spin_maximum_speed > forward * engine.vehicle.forces.KMH
+            && vehicle.controls.gas > 0.0
+    }
+    let mode = fixed && !engine.vehicle.EFFECT_FLAGS_FRAGILE.contains_in(vehicle.effect_flags)
+    let n = geometry.wheels.len()
+    let sides: [SideSummary; 2] = if n <= 4 {
+        let rec_arr: [engine.vehicle.VisualWheel; 4] = [
+            engine.vehicle.VisualWheel {},
+            engine.vehicle.VisualWheel {},
+            engine.vehicle.VisualWheel {},
+            engine.vehicle.VisualWheel {},
+        ]
+        for index in 0..n {
+            let wheel = vehicle.wheels[index]
+            let coefficient = vehicle.wheel_grip[index]
+            let flags = engine.vehicle.WheelFlags {}
+            flags.set(engine.vehicle.WHEEL_FLAGS_WET, wet[index])
+            flags.set(
+                engine.vehicle.WHEEL_FLAGS_CONTACT,
+                wheel.contact != 0 && engine.vehicle.forces.vehicle_level_consistent(vehicle),
+            )
+            flags.set(engine.vehicle.WHEEL_FLAGS_BOOST, engine.vehicle.ToggleFlags.new(wheel.boost_contact).enabled())
+            let slip = if tuning.low_grip_threshold >= coefficient { LOW_GRIP_SLIP } else { wheel.slip }
+            rec_arr[index] = engine.vehicle.VisualWheel {
+                flags: flags.raw,
+                slip,
+                material: wheel.material.to_u16() | (wheel.surface.to_u16() << 8),
+                ..engine.vehicle.VisualWheel {}
+            }
+        }
+        contact_summary(geometry.wheels.view_of(), rec_arr[0..n], false, mode)
+    } else {
+        let records = Vec.with_capacity<engine.vehicle.VisualWheel>(n)
+        for index in 0..n {
+            let wheel = vehicle.wheels[index]
+            let coefficient = vehicle.wheel_grip[index]
+            let flags = engine.vehicle.WheelFlags {}
+            flags.set(engine.vehicle.WHEEL_FLAGS_WET, wet[index])
+            flags.set(
+                engine.vehicle.WHEEL_FLAGS_CONTACT,
+                wheel.contact != 0 && engine.vehicle.forces.vehicle_level_consistent(vehicle),
+            )
+            flags.set(engine.vehicle.WHEEL_FLAGS_BOOST, engine.vehicle.ToggleFlags.new(wheel.boost_contact).enabled())
+            let slip = if tuning.low_grip_threshold >= coefficient { LOW_GRIP_SLIP } else { wheel.slip }
+            records.push(engine.vehicle.VisualWheel {
+                flags: flags.raw,
+                slip,
+                material: wheel.material.to_u16() | (wheel.surface.to_u16() << 8),
+                ..engine.vehicle.VisualWheel {}
+            })
+        }
+        contact_summary(geometry.wheels.view_of(), records.view_of(), false, mode)
+    }
+    let mat_id = if sides[1].count > sides[0].count { sides[1].material } else { sides[0].material }
+    if mat_id == 80 {
+        return
+    }
+    let material = geometry.material(mat_id)
+    let speed = std.f32.abs(forward)
+    let amplitude0 = if vehicle.angular_freeze == 0 {
+        0.0
+    } else {
+        engine.math.minss(speed * material.bump_scale, material.bump_limit)
+    }
+    let amplitude = amplitude0 * material.bump_amplitude_scale
+    vehicle.bump_frequency = follow(vehicle.bump_frequency, speed / material.bump_speed_period, 0.5)
+    vehicle.bump_amplitude = follow(
+        vehicle.bump_amplitude,
+        engine.math.minss(amplitude, BUMP_AMPLITUDE_LIMIT),
+        BUMP_FOLLOW_TOLERANCE,
+    )
+}
+
+fn shake(mut vehicle: engine.vehicle.Vehicle, strengths: [f32; 3]) {
+    let wheel = strengths[1] * FREE_WHEEL_SHAKE + strengths[0] * WHEEL_SHAKE
+    let strength = engine.math.maxss(strengths[2], wheel)
+    if !(strength >= 0.5) {
+        return
+    }
+    let excess = strength - 0.5
+    let freq0 = 4.0 - ((excess + excess) + (excess + excess))
+    let amp0 = (excess * SHAKE_SLOPE + excess * SHAKE_SLOPE) + SHAKE_BASE
+    let frequency: f32 = if !(freq0 >= 4.0) {
+        4.0
+    } else if 2.0 >= freq0 {
+        freq0
+    } else {
+        2.0
+    }
+    let amplitude: f32 = if !(amp0 >= SHAKE_BASE) {
+        SHAKE_BASE
+    } else if 1.0 >= amp0 {
+        amp0
+    } else {
+        1.0
+    }
+    vehicle.bump_frequency = engine.math.maxss(vehicle.bump_frequency, frequency)
+    vehicle.bump_amplitude = engine.math.maxss(vehicle.bump_amplitude, amplitude)
+}
+
+fn layers(
+    mut vehicle: engine.vehicle.Vehicle,
+    model: Model,
+    dt: f32,
+    forward: f32,
+    wet: [bool],
+) {
+    let speed = std.f32.abs(forward * engine.vehicle.forces.KMH)
+    let build = model.layer_build_by_speed.eval(speed)
+    let clear = model.layer_clear_by_speed.eval(speed)
+    let wheel_layers = vehicle.wheel_layers
+    let builds: u32 = 0
+    for index in 0..wet.len() {
+        let wheel = vehicle.wheels[index]
+        let material: u8 = if wet[index] {
+            13
+        } else {
+            if wheel.contact == 0 || wheel.material == 255 {
+                continue
+            }
+            wheel.material
+        }
+        if model.layer_materials[material.to_u64()] {
+            builds = builds + 1
+            wheel_layers[index] = engine.vehicle.forces.clamp01(dt * build + wheel_layers[index])
+        } else {
+            wheel_layers[index] = engine.vehicle.forces.clamp01(wheel_layers[index] - dt * clear)
+        }
+    }
+    vehicle.wheel_layers = wheel_layers
+    if builds != 0 {
+        vehicle.surface_layer = engine.vehicle.forces.clamp01(dt * build + vehicle.surface_layer)
+    } else if vehicle.in_water != 0 {
+        vehicle.surface_layer = engine.vehicle.forces.clamp01(vehicle.surface_layer - dt * clear)
+    }
+}
+
+pub fn grid_reduce(wear: [f32; 9], all: bool) -> [f32; 4] {
+    if all {
+        let maximum: f32 = 0.0
+        for i in 0..9u64 {
+            maximum = engine.math.maxss(maximum, wear[i])
+        }
+        return [maximum, maximum, maximum, maximum]
+    }
+    [
+        engine.math.maxss((wear[6] + wear[4]) * 0.5, wear[5]),
+        engine.math.maxss((wear[0] + wear[2]) * 0.5, wear[1]),
+        engine.math.maxss(wear[2], engine.math.maxss(wear[3], wear[4])),
+        engine.math.maxss(wear[0], engine.math.maxss(wear[7], wear[6])),
+    ]
+}
+
+pub fn wheel_flags(wear: [f32; 9], parts: [f32; 4]) -> [u32; 5] {
+    let all = DAMAGE_THRESHOLD < wear[8]
+    let last: u32 = if wear[7] <= DAMAGE_THRESHOLD && !all { 0 } else { 2 }
+    [
+        if DAMAGE_THRESHOLD < parts[0] || all { 2 } else { 0 },
+        if DAMAGE_THRESHOLD < parts[1] || all { 2 } else { 0 },
+        if DAMAGE_THRESHOLD < wear[3] || all { 2 } else { 0 },
+        last,
+        last,
+    ]
+}
+
+fn map_layer_states(vals: [u32; 5]) -> [engine.arena.LayerState; 5] {
+    [
+        engine.arena.LayerState.from_code(vals[0]),
+        engine.arena.LayerState.from_code(vals[1]),
+        engine.arena.LayerState.from_code(vals[2]),
+        engine.arena.LayerState.from_code(vals[3]),
+        engine.arena.LayerState.from_code(vals[4]),
+    ]
+}
+
+fn wear_states(
+    mut vehicle: engine.vehicle.Vehicle,
+    model: Model,
+    params: PostParams,
+    mut rng: u32,
+    mut events: Vec<Event>,
+) {
+    let wear = vehicle.wear
+    let parts = grid_reduce(wear, false)
+    let flags = wheel_flags(wear, parts)
+    let detached = vehicle.detached_parts
+    let delays = vehicle.detach_delays
+    for index in 0..4u64 {
+        if detached[index] == 0 && !(model.damage_threshold > parts[index]) {
+            detached[index] = 1
+            delays[index] = engine.numeric.random_range(mut rng, model.detach_delay[0], model.detach_delay[1])
+        }
+    }
+    vehicle.detached_parts = detached
+    vehicle.detach_delays = delays
+    let previous = vehicle.damage_flags
+    let exit_events = engine.arena.state_exit_events(
+        vehicle,
+        params.tick,
+        params.record_events,
+        map_layer_states(flags),
+        map_layer_states(previous),
+    )
+    if params.record_events {
+        for ev in exit_events {
+            events.push(Event.Exit(ev))
+        }
+    }
+    vehicle.damage_flags = flags
+}
+
+@derive(Copy, Eq, Show)
+pub struct SideSummary {
+    pub sum: f32 = 0.0,
+    pub count: u32 = 0,
+    pub material: u8 = 80,
+    pub weighted: f32 = 0.0,
+}
+
+pub fn contact_summary(
+    wheels: [engine.vehicle.WheelDefinition],
+    records: [engine.vehicle.VisualWheel],
+    select_x: bool,
+    mode: bool,
+) -> [SideSummary; 2] {
+    let sides: [SideSummary; 2] = [SideSummary {}, SideSummary {}]
+    if records.len() == 0 || wheels.len() == 0 {
+        return sides
+    }
+    let counts: [u32; 2] = [0, 0]
+    let last: [u8; 2] = [0, 0]
+    let n = if wheels.len() < records.len() { wheels.len() } else { records.len() }
+    for i in 0..n {
+        let wheel = wheels[i]
+        let record = records[i]
+        let selected = if select_x { wheel.anchor.x } else { wheel.anchor.z }
+        let side: u64 = if !(selected > 0.0) { 1 } else { 0 }
+        counts[side] = counts[side] + 1
+        let summary = sides[side]
+        let wf = engine.vehicle.WheelFlags.new(record.flags)
+        if wf.contains(engine.vehicle.WHEEL_FLAGS_CONTACT) {
+            summary.count = summary.count + 1
+            if summary.material != 13 {
+                summary.material = record.material.to_u8()
+            }
+            summary.sum = summary.sum + record.slip
+            summary.weighted = summary.weighted + wheel.radius * record.spin
+        } else {
+            last[side] = record.material.to_u8()
+        }
+        if wf.contains(engine.vehicle.WHEEL_FLAGS_WET) {
+            summary.material = 13
+        }
+        sides[side] = summary
+    }
+    if mode {
+        if sides[1].count != 0 { sides[0].sum = 2.0 }
+        if sides[0].count != 0 { sides[1].sum = 2.0 }
+    } else {
+        for side in 0..2u64 {
+            if counts[1 - side] != 0 {
+                sides[side].sum = sides[side].sum * (1.0 / counts[1 - side].to_f32())
+            }
+        }
+    }
+    for side in 0..2u64 {
+        if counts[1 - side] != 0 {
+            sides[side].weighted = sides[side].weighted * (1.0 / counts[1 - side].to_f32())
+        }
+        if sides[side].material >= 80 {
+            sides[side].material = last[side]
+        }
+    }
+    sides
+}
+
+pub fn post_with_model(
+    mut vehicle: engine.vehicle.Vehicle,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    model: Model,
+    dyna: engine.dyna.Dyna,
+    water: engine.world_water.Water,
+    params: PostParams,
+    mut rng: u32,
+    mut events: Vec<Event>,
+    recent_event_duration: u32,
+    fast: bool,
+) {
+    if engine.race.countdown.ControlFlags.new(vehicle.control_flags).phase()
+        != engine.race.countdown.ControlPhase.Forced
+        && (vehicle.zone_mode == 0 || vehicle.zone_mode == 3)
+    {
+        vehicle.previous_body_velocity = vehicle.vel
+        let previous = engine.math.Iso.from_quat_pos(vehicle.quat, vehicle.pos)
+        vehicle.suspension_frame = previous.rot
+        vehicle.slow_start_forward_threshold =
+            engine.math.Quat.new(vehicle.quat.w, -vehicle.quat.x, -vehicle.quat.y, -vehicle.quat.z)
+                .rotate(vehicle.vel)
+                .z
+        if vehicle.body != std.u32.MAX {
+            let state = dyna.state(engine.dyna.BodyHandle.new(vehicle.body))
+            vehicle.quat = state.quat
+            vehicle.pos = state.pos
+            vehicle.vel = state.vel
+            vehicle.ang_vel = state.ang_vel
+        } else if vehicle.frozen_until == std.u32.MAX || params.tick > vehicle.frozen_until {
+            vehicle.vel = engine.math.VEC3_ZERO
+            vehicle.ang_vel = engine.math.VEC3_ZERO
+        }
+        assert !(tuning.model_kind == 9 || tuning.model_kind == 14 || tuning.model_kind == 15)
+        let front = 0.0 + vehicle.front_spin
+        let rear = 0.0 + vehicle.rear_spin
+        assert (-SPIN_LIMIT <= front && front < SPIN_LIMIT) && (-SPIN_LIMIT <= rear && rear < SPIN_LIMIT)
+        vehicle.front_spin = front
+        vehicle.rear_spin = rear
+        vehicle_post_step_with_model(mut vehicle, tuning, geometry, model, dyna, water, params, mut rng, mut events)
+        assert vehicle.gear_effect_active == 0
+        assert !(vehicle.replica != 0 && engine.vehicle.BodyFlags.new(vehicle.body_enabled).enabled())
+    }
+    if fast {
+        engine.vehicle.vis.vehicle_vis_fast(mut vehicle)
+    } else {
+        engine.vehicle.vis.vehicle_vis(
+            mut vehicle,
+            dyna,
+            tuning,
+            geometry,
+            engine.vehicle.vis.VisMeta { tick: params.tick, recent_event_duration },
+            1,
+        )
+    }
+    assert !(vehicle.zone_mode == 3 && vehicle.zone_bounds != 0)
+}
+
+pub fn post(
+    mut vehicle: engine.vehicle.Vehicle,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    model_opt: Option<Model>,
+    dyna: engine.dyna.Dyna,
+    water: engine.world_water.Water,
+    params: PostParams,
+    mut rng: u32,
+    mut events: Vec<Event>,
+    recent_event_duration: u32,
+    fast: bool,
+) {
+    if engine.race.countdown.ControlFlags.new(vehicle.control_flags).phase()
+        != engine.race.countdown.ControlPhase.Forced
+        && (vehicle.zone_mode == 0 || vehicle.zone_mode == 3)
+    {
+        vehicle.previous_body_velocity = vehicle.vel
+        let previous = engine.math.Iso.from_quat_pos(vehicle.quat, vehicle.pos)
+        vehicle.suspension_frame = previous.rot
+        vehicle.slow_start_forward_threshold =
+            engine.math.Quat.new(vehicle.quat.w, -vehicle.quat.x, -vehicle.quat.y, -vehicle.quat.z)
+                .rotate(vehicle.vel)
+                .z
+        if vehicle.body != std.u32.MAX {
+            let state = dyna.state(engine.dyna.BodyHandle.new(vehicle.body))
+            vehicle.quat = state.quat
+            vehicle.pos = state.pos
+            vehicle.vel = state.vel
+            vehicle.ang_vel = state.ang_vel
+        } else if vehicle.frozen_until == std.u32.MAX || params.tick > vehicle.frozen_until {
+            vehicle.vel = engine.math.VEC3_ZERO
+            vehicle.ang_vel = engine.math.VEC3_ZERO
+        }
+        assert !(tuning.model_kind == 9 || tuning.model_kind == 14 || tuning.model_kind == 15)
+        let front = 0.0 + vehicle.front_spin
+        let rear = 0.0 + vehicle.rear_spin
+        assert (-SPIN_LIMIT <= front && front < SPIN_LIMIT) && (-SPIN_LIMIT <= rear && rear < SPIN_LIMIT)
+        vehicle.front_spin = front
+        vehicle.rear_spin = rear
+        vehicle_post_step(mut vehicle, tuning, geometry, model_opt, dyna, water, params, mut rng, mut events)
+        assert vehicle.gear_effect_active == 0
+        assert !(vehicle.replica != 0 && engine.vehicle.BodyFlags.new(vehicle.body_enabled).enabled())
+    }
+    if fast {
+        engine.vehicle.vis.vehicle_vis_fast(mut vehicle)
+    } else {
+        engine.vehicle.vis.vehicle_vis(
+            mut vehicle,
+            dyna,
+            tuning,
+            geometry,
+            engine.vehicle.vis.VisMeta { tick: params.tick, recent_event_duration },
+            1,
+        )
+    }
+    assert !(vehicle.zone_mode == 3 && vehicle.zone_bounds != 0)
+}

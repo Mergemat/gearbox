@@ -1,0 +1,121 @@
+namespace world.car
+
+const VEHICLE_LAYER: u8 = 4
+const NO_ENTRY: u16 = std.u16.MAX
+
+@derive(Copy)
+pub struct VehicleStart {
+    pub pose: engine.math.Iso = engine.math.ISO_IDENTITY,
+    pub entity: u32 = 0,
+    pub class_id: u32 = 0,
+    pub collision_manager: u64 = 0,
+}
+
+fn collision_item(
+    shape: engine.ids.ShapeId,
+    start: VehicleStart,
+    w: engine.world.World,
+    mut state: engine.world.State,
+) -> engine.ids.DynamicItemId {
+    let idx = state.dynamic_item.len().to_u32()
+    let result = engine.ids.DynamicItemId { raw: idx }
+    let q = engine.math.Quat.from_mat3(start.pose.rot)
+    let item = engine.collision.DynamicItem {
+        class: start.class_id,
+        kind: 2,
+        layer: VEHICLE_LAYER,
+        shape,
+        iso: engine.math.Iso.new(engine.math.Mat3.from_quat(q), start.pose.pos),
+        quat: q,
+        pos: start.pose.pos,
+        id: (w.statics.items.len() + state.dynamic_item.len()).to_u32(),
+        entry_start: NO_ENTRY,
+        receives_triggers: true,
+        ..engine.collision.DynamicItem {}
+    }
+    state.dynamic_item.push(item)
+    state.collision_world[start.collision_manager].discrete_items.push(result)
+    result
+}
+
+pub fn new_vehicle(
+    assets: CarAssets,
+    start: VehicleStart,
+    mut w: engine.world.World,
+    mut state: engine.world.State,
+    mut dyna: engine.dyna.Dyna,
+) -> engine.vehicle.Vehicle fails { world.Error } {
+    if start.collision_manager >= state.collision_world.len() {
+        fail world.Error.new("missing vehicle collision manager")
+    }
+    let template = assets.collision_template(state)?
+    let shape = instance_compound(template.base, move template.transforms, move template.tags, mut state)
+    let vehicle = engine.vehicle.spawn.constructed(start.entity)
+    vehicle.shape = .Some(shape)
+    vehicle.quat = engine.math.Quat.from_mat3(start.pose.rot)
+    vehicle.pos = start.pose.pos
+    vehicle.wheel_count = 4
+    vehicle.thrust_scale = assets.geometry.thrust_scale
+    vehicle.steering_scale = assets.geometry.steering_scale
+    vehicle.gravity_scale = assets.geometry.gravity_scale
+    vehicle.grip_scale = assets.geometry.grip_scale
+    let item = collision_item(shape, start, w, mut state)
+    vehicle.item = .Some(item)
+    let params = engine.dyna.BodyParams {
+        model: assets.body,
+        item: .Some(item),
+        forces: engine.dyna.ForceModels.Vehicle,
+        ..engine.dyna.BodyParams.default()
+    }
+    let pose = engine.math.Iso.new(engine.math.Mat3.from_quat(vehicle.quat), vehicle.pos)
+    let handle = engine.collision.with_dyna_collision(mut w, mut state, start.collision_manager, |mut dc| {
+        dyna.register(params, pose, mut dc)
+    })
+    vehicle.body = handle.raw
+    vehicle.body_enabled = 1
+    dyna.bodies[handle.raw.to_u64()].record.coefficient = vehicle.gravity
+    for index in 0..assets.geometry.wheels.len() {
+        vehicle.wheel_poses[index].transform = engine.math.Iso.new(
+            engine.math.MAT3_IDENTITY,
+            assets.geometry.wheels[index].anchor,
+        )
+    }
+    let m = engine.math.Mat3.from_quat(vehicle.quat)
+    vehicle.world_inverse_inertia = engine.vehicle.spawn.post_product(
+        engine.vehicle.spawn.transpose_product(m, assets.geometry.local_inverse_inertia),
+        m,
+    )
+    vehicle
+}
+
+pub fn spawn_vehicle(
+    assets: CarAssets,
+    start: VehicleStart,
+    mut world: engine.world.World,
+    mut state: engine.world.State,
+    mut dyna: engine.dyna.Dyna,
+    vis_meta: engine.vehicle.vis.VisMeta,
+) -> (engine.vehicle.Vehicle, engine.vehicle.spawn.EffectRing) fails { world.Error } {
+    let pose = start.pose
+    let vehicle = new_vehicle(assets, start, mut world, mut state, mut dyna)?
+    let ring = engine.vehicle.spawn.EffectRing {}
+    let tuning = assets.tuning()
+    let geometry = assets.geometry
+    let events: Vec<engine.vehicle.effects.Event> = []
+    engine.vehicle.spawn.respawn(
+        mut vehicle,
+        assets.spawn,
+        mut dyna,
+        pose,
+        engine.vehicle.spawn.RESET_FULL,
+        world,
+        mut state,
+        mut ring,
+        false,
+        mut events,
+        |mut v, d, _| {
+            engine.vehicle.vis.vehicle_vis(mut v, d, tuning, geometry, vis_meta, 1)
+        },
+    )
+    (vehicle, ring)
+}

@@ -1,0 +1,182 @@
+namespace world.statics.packs
+
+@derive(Eq, Hash)
+pub struct ShapeKey {
+    pub surface: u64 = 0,
+    pub materials: Vec<Option<packs.material.MaterialIds>> = [],
+    pub scale: u32 = 0,
+    pub preserve_ids: bool = false,
+    pub mergeable: bool = false,
+}
+
+fn preserve_ids(role: packs.assets.Role) -> bool {
+    match role {
+        .BlockSpecialTrigger | .BlockTrigger(_) => true,
+        _ => false,
+    }
+}
+
+pub fn gameplay_effect(placed: packs.assets.PlacedSurface) -> Option<u8> {
+    if !placed.materials.is_empty() {
+        if placed.materials[0] is .Some((_, ids)) {
+            return .Some(ids.gameplay)
+        }
+    }
+    if !placed.surface.material_ids.is_empty() {
+        return .Some((placed.surface.material_ids[0] >> 8).to_u8())
+    }
+    .None
+}
+
+pub fn game_triangle(triangle: packs.surface.MeshTri, placed: packs.assets.PlacedSurface) -> engine.arrays.Triangle {
+    let surf = triangle.flags[0]
+    let game = triangle.flags[1]
+    if !preserve_ids(placed.role) && triangle.material >= 0 {
+        let slot = triangle.material.to_u64()
+        if slot < placed.materials.len() {
+            if placed.materials[slot] is .Some((_, ids)) {
+                surf = ids.surface
+                game = ids.gameplay
+            }
+        }
+    }
+    engine.arrays.Triangle {
+        verts: [triangle.v[0].to_u32(), triangle.v[1].to_u32(), triangle.v[2].to_u32()],
+        surface: surf,
+        gameplay: game,
+        tie_break: triangle.material.to_u16(),
+    }
+}
+
+pub fn PackSource.shape(mut src: PackSource, placed: packs.assets.PlacedSurface) -> u32 fails { world.Error } {
+    src.shape_scaled(placed, 1.0)?
+}
+
+pub fn PackSource.shape_scaled(
+    mut src: PackSource,
+    placed: packs.assets.PlacedSurface,
+    scale: f32,
+) -> u32 fails { world.Error } {
+    let .Some(node) = placed.surface.surf else {
+        fail world.Error.new("surface without surf")
+    }
+    let mats: Vec<Option<packs.material.MaterialIds>> = Vec.with_capacity(placed.materials.len())
+    for m in placed.materials {
+        match m {
+            .Some((_, ids)) => mats.push(.Some(ids)),
+            .None => mats.push(.None),
+        }
+    }
+    let key = ShapeKey {
+        surface: placed.id,
+        materials: mats,
+        scale: std.f32.to_bits(scale),
+        preserve_ids: preserve_ids(placed.role),
+        mergeable: placed.mergeable,
+    }
+    if src.shape_cache.lookup(key) is .Some(sh) {
+        return sh
+    }
+    if scale != 1.0 {
+        if !(node.surf is .Mesh { .. }) {
+            fail world.Error.new("scaled tree collision other than mesh")
+        }
+    }
+    let shape = src.build_surf(node, placed, scale)?
+    if gameplay_effect(placed) is .Some(effect) {
+        src.gameplay.insert(shape, world.gameplay.gates.Properties { effect, mergeable: placed.mergeable })
+    }
+    src.shape_cache.insert(move key, shape)
+    shape
+}
+
+fn PackSource.build_surf(
+    mut src: PackSource,
+    node: packs.surface.SurfNode,
+    placed: packs.assets.PlacedSurface,
+    scale: f32,
+) -> u32 fails { world.Error } {
+    let dir = node.gameplay_main_dir ?? [0.0f32, 0.0, 1.0]
+    match node.surf {
+        .Mesh { vertices, triangles, .. } => {
+            let tris: Vec<engine.arrays.Triangle> = Vec.with_capacity(triangles.len())
+            for t in triangles {
+                tris.push(game_triangle(t, placed))
+            }
+            world.statics.shapes.mesh_create(mut src.shapes, vertices.view_of(), move tris, dir, scale)?
+        },
+        .Compound { surfs, locs, joints } => {
+            if surfs.len() != locs.len() {
+                fail world.Error.new("compound collision requires a location per child")
+            }
+            let children: Vec<u32> = Vec.with_capacity(surfs.len())
+            for c in surfs {
+                children.push(src.build_surf(c, placed, 1.0)?)
+            }
+            world.statics.shapes.compound_create(mut src.shapes, children.view_of(), locs.view_of(), joints.view_of(), dir)
+        },
+        .ConvexPolyhedron { raw, material, .. } => {
+            let slot = material.to_u16().to_u64()
+            let ids_opt: Option<u16> = .None
+            if slot < placed.materials.len() {
+                if placed.materials[slot] is .Some((_, ids)) {
+                    ids_opt = .Some(ids.surface.to_u16() | (ids.gameplay.to_u16() << 8))
+                }
+            }
+            if ids_opt.is_none() && slot < placed.surface.material_ids.len() {
+                ids_opt = .Some(placed.surface.material_ids[slot])
+            }
+            let .Some(ids) = ids_opt else {
+                fail world.Error.new("convex material slot $slot absent")
+            }
+            world.statics.shapes.convex_create(mut src.shapes, raw.view_of(), ids, dir)?
+        },
+        _ => fail world.Error.new("surf kind ${node.kind} not built yet"),
+    }
+}
+
+test "block_triggers_keep_archived_flags_even_with_a_material_override" {
+    let surface = packs.surface.Surface {
+        version: 0,
+        surf_version: 0,
+        surf: .None,
+        materials: [],
+        material_ids: [],
+    }
+    let placed = packs.assets.PlacedSurface {
+        id: 0,
+        role: packs.assets.Role.Collision,
+        surface,
+        loc: packs.assets.LOC_IDENTITY,
+        chain: [],
+        materials: [.Some(("road", packs.material.MaterialIds { surface: 7, gameplay: 2 }))],
+        modified: true,
+        mergeable: false,
+        vertex_loc: .None,
+    }
+    let tri = packs.surface.MeshTri { v: [1, 2, 0], flags: [5, 6], material: 0 }
+    let collision = game_triangle(tri, placed)
+    assert collision.surface == 7 && collision.gameplay == 2
+    assert collision.verts == [1u32, 2, 0]
+    let roles: [packs.assets.Role; 3] = [
+        packs.assets.Role.BlockTrigger(.None),
+        packs.assets.Role.BlockTrigger(.Some(1u32)),
+        packs.assets.Role.BlockSpecialTrigger,
+    ]
+    for ri in 0..3u64 {
+        placed.role = roles[ri]
+        let trigger = game_triangle(tri, placed)
+        assert trigger.surface == 5 && trigger.gameplay == 6
+    }
+    placed.role = packs.assets.Role.Collision
+    let unmapped = game_triangle(packs.surface.MeshTri { v: [1, 2, 0], flags: [5, 6], material: -1 }, placed)
+    assert unmapped.surface == 5 && unmapped.gameplay == 6 && unmapped.tie_break == std.u16.MAX
+}
+
+test "malformed_mesh_indices_do_not_register_a_shape" {
+    let shapes: Vec<engine.static_world.Shape> = []
+    let bad = engine.arrays.Triangle { verts: [0, 1, std.u32.MAX], ..engine.arrays.Triangle {} }
+    let verts: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+    assert (try world.statics.shapes.mesh_create(mut shapes, verts, [bad], [0.0, 0.0, 0.0], 1.0)).is_err()
+    assert shapes.is_empty()
+}

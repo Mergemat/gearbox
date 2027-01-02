@@ -1,0 +1,245 @@
+namespace engine.vehicle.contacts
+
+pub const CONTACT_CAPACITY: u64 = 500
+const HARD_CONTACT_SQUARED: f32 = 0.010000001
+const NS_PER_MS: i64 = 1000000
+
+@derive(Copy, Eq, Show)
+pub struct ContactFlags {
+    pub raw: u32 = 0,
+}
+
+pub const CONTACT_FLAGS_HARD: ContactFlags = ContactFlags { raw: 512 }
+pub const CONTACT_FLAGS_PIPE: ContactFlags = ContactFlags { raw: 1024 }
+pub const CONTACT_FLAGS_OPPOSING: ContactFlags = ContactFlags { raw: 2048 }
+pub const CONTACT_FLAGS_SOLVED: ContactFlags = ContactFlags { raw: 4096 }
+
+pub fn ContactFlags.new(raw: u32) -> ContactFlags { ContactFlags { raw } }
+
+pub fn ContactFlags.contains(f: ContactFlags, flag: ContactFlags) -> bool {
+    (f.raw & flag.raw) == flag.raw
+}
+
+pub fn ContactFlags.set(mut f: ContactFlags, flag: ContactFlags, enabled: bool) {
+    if enabled {
+        f.raw = f.raw | flag.raw
+    } else {
+        f.raw = f.raw & (flag.raw ^ std.u32.MAX)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct TriggerContact {
+    pub item: engine.ids.ItemId,
+    pub time: u32,
+    pub contact: engine.collision.Contact,
+}
+
+@derive(Eq, Show)
+pub struct Output {
+    pub pushes: Vec<engine.math.Vec3> = [],
+    pub triggers: Vec<TriggerContact> = [],
+}
+
+pub fn vehicle_contacts(
+    world: engine.world.World,
+    state: engine.world.State,
+    mut vehicle: engine.vehicle.Vehicle,
+    mut dyna: engine.dyna.Dyna,
+    step: engine.vehicle.forces.ForceStep,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    model: engine.vehicle.ImpactModel,
+    mut list: engine.collision.ContactList,
+) -> Output {
+    list.sort(world, state)
+    let initial_yaw: f32 = if tuning.impact_yaw_enabled != 0 {
+        engine.vehicle.forces.body_local_angular_velocity(dyna, step).y
+    } else {
+        0.0
+    }
+    let pushes = std.mem.replace(mut dyna.work.pushes, [])
+    pushes.clear()
+    let out = Output { pushes: move pushes, triggers: [] }
+    let contacts = std.mem.replace(mut dyna.work.impulses, [])
+    let weights = std.mem.replace(mut dyna.work.weights, [])
+    contacts.clear()
+    weights.clear()
+    let solve = false
+    let volume_contact = false
+    let used = list.len()
+    for i in 0..used {
+        let source = list.records[i]
+        let .Some(other) = engine.collision.entry(world, state, source.other_entry()).item else {
+            assert false
+            continue
+        }
+        let item_b = engine.collision.item(world, state, other)
+        hard_contact(mut vehicle, source.penetration, item_b.layer)
+        if other is .Dynamic(id) {
+            assert !state.dynamic_item[id.index()].has_contact_callback
+        }
+        match item_b.layer {
+            1 => {
+                if receives_triggers(world, state, other) {
+                    let time = trigger_time(world, state, dyna, step, other, source)
+                    source.event_time = time
+                    list.records[i] = source
+                    out.triggers.push(TriggerContact { item: other, time, contact: source })
+                }
+            },
+            2 | 16 | 18 | 21 => {
+                assert tuning.model_kind <= 5
+                let result = engine.vehicle.contact_response.absorb_contact(
+                    world,
+                    state,
+                    mut vehicle,
+                    mut dyna,
+                    step,
+                    tuning,
+                    geometry,
+                    model,
+                    source,
+                )
+                volume_contact = volume_contact || result.volume_contact
+                solve = solve || result.solve
+                assert out.pushes.len() < CONTACT_CAPACITY
+                out.pushes.push(result.push)
+                if source.material_b.to_u8() != 13 {
+                    let other_body: Option<engine.dyna.BodyHandle> = if item_b.dynamic {
+                        .Some(engine.dyna.BodyHandle.new(item_b.body))
+                    } else {
+                        .None
+                    }
+                    contacts.push(engine.dyna.solver.ImpulseContact {
+                        point: source.point,
+                        normal: source.normal,
+                        other: other_body,
+                    })
+                    weights.push(result.weight)
+                }
+            },
+            22 => { gate_contact(mut vehicle, world, other) },
+            _ => {},
+        }
+    }
+    let flags = ContactFlags.new(vehicle.flags)
+    flags.set(CONTACT_FLAGS_SOLVED, false)
+    vehicle.contact_solve_residual = 0.0
+    if solve {
+        let inertia = geometry.local_inverse_inertia
+        let inverse = engine.math.Vec3.new(inertia.rows[0].x, inertia.rows[1].y, inertia.rows[2].z)
+        let residual = dyna.contact_impulses(
+            step.body_handle,
+            contacts.view_of(),
+            weights.view_of(),
+            1.0 / geometry.mass,
+            inverse,
+        )
+        flags.set(CONTACT_FLAGS_SOLVED, true)
+        vehicle.contact_solve_residual = std.f32.abs(residual)
+    }
+    contacts.clear()
+    weights.clear()
+    dyna.work.impulses = move contacts
+    dyna.work.weights = move weights
+    vehicle.flags = flags.raw
+    let controls = engine.race.countdown.ControlFlags.new(vehicle.control_flags)
+    controls.set(engine.race.countdown.CONTROL_FLAGS_VOLUME_CONTACT, volume_contact)
+    vehicle.control_flags = controls.raw
+    spin_bookkeeping(mut vehicle, dyna, step, tuning, initial_yaw, volume_contact)
+    out
+}
+
+fn hard_contact(mut vehicle: engine.vehicle.Vehicle, displacement: engine.math.Vec3, other_layer: u8) {
+    let squared = displacement.x * displacement.x + displacement.y * displacement.y + displacement.z * displacement.z
+    if !(squared > HARD_CONTACT_SQUARED) {
+        return
+    }
+    let flags = ContactFlags.new(vehicle.flags)
+    if !flags.contains(CONTACT_FLAGS_HARD) {
+        flags.set(CONTACT_FLAGS_HARD, true)
+        vehicle.contact_normal = displacement
+        flags.set(CONTACT_FLAGS_PIPE, other_layer == 21)
+    } else {
+        let normal = vehicle.contact_normal
+        let dot = displacement.y * normal.y + displacement.x * normal.x + displacement.z * normal.z
+        if 0.0 > dot && (other_layer == 21 || flags.contains(CONTACT_FLAGS_PIPE)) {
+            flags.set(CONTACT_FLAGS_OPPOSING, true)
+        }
+    }
+    vehicle.flags = flags.raw
+}
+
+fn receives_triggers(world: engine.world.World, state: engine.world.State, item: engine.ids.ItemId) -> bool {
+    match item {
+        .Static(id) => !(world.statics.items[id.index()].entity is .None),
+        .Dynamic(id) => state.dynamic_item[id.index()].receives_triggers,
+    }
+}
+
+fn trigger_time(
+    world: engine.world.World,
+    state: engine.world.State,
+    dyna: engine.dyna.Dyna,
+    step: engine.vehicle.forces.ForceStep,
+    item: engine.ids.ItemId,
+    source: engine.collision.Contact,
+) -> u32 {
+    let timed = match item {
+        .Static(id) => world.statics.items[id.index()].flags,
+        .Dynamic(id) => state.dynamic_item[id.index()].event_flags,
+    }
+    if timed.contains(engine.collision.ITEM_EVENTS_CONTACT_TIME) {
+        dyna.contact_time_ms(
+            step.body_handle,
+            step.time_ns,
+            step.dt,
+            source.point,
+            source.penetration,
+            engine.collision.item(world, state, item).iso,
+        ).to_u32()
+    } else {
+        step.tick
+    }
+}
+
+fn gate_contact(mut vehicle: engine.vehicle.Vehicle, world: engine.world.World, item: engine.ids.ItemId) {
+    let .Static(id) = item else { return }
+    let .Gate(index) = world.statics.items[id.index()].entity else { return }
+    let record = world.gate_record[index.to_u64()]
+    vehicle.surface_contact_effect = record.effect
+    vehicle.surface_contact_item = .Some(item)
+    vehicle.surface_contact_normal = record.dir
+    vehicle.surface_contact_gate = record.id
+}
+
+@overflow(wrap)
+fn spin_bookkeeping(
+    mut vehicle: engine.vehicle.Vehicle,
+    dyna: engine.dyna.Dyna,
+    step: engine.vehicle.forces.ForceStep,
+    tuning: engine.vehicle.Tuning,
+    initial_yaw: f32,
+    volume_contact: bool,
+) {
+    if tuning.impact_yaw_enabled != 0 && volume_contact {
+        if vehicle.impact_yaw_begin == std.u32.MAX {
+            vehicle.impact_yaw_begin = step.tick
+        }
+        let yaw = engine.vehicle.forces.body_local_angular_velocity(dyna, step).y
+        vehicle.impact_yaw_change = vehicle.impact_yaw_change + std.f32.abs(initial_yaw - yaw)
+    }
+    let start = vehicle.impact_yaw_begin
+    if start == std.u32.MAX || step.tick <= start + 400u32 {
+        return
+    }
+    let cur_until = vehicle.impact_thrust_until.to_i64()
+    let base = if cur_until > step.time_ns { cur_until } else { step.time_ns }
+    let duration = engine.math.cvtt64(tuning.impact_yaw_duration.eval(vehicle.impact_yaw_change)).to_u32().to_i64()
+    let deadline = duration * NS_PER_MS + base
+    let limit = tuning.impact_thrust_limit_ms.to_i64() * NS_PER_MS + step.time_ns
+    vehicle.impact_thrust_until = (if deadline < limit { deadline } else { limit }).to_u64()
+    vehicle.impact_yaw_begin = std.u32.MAX
+    vehicle.impact_yaw_change = 0.0
+}

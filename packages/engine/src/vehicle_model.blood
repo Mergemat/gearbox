@@ -1,0 +1,86 @@
+namespace engine.vehicle
+
+@derive(Eq, Show)
+pub struct SurfaceMaterial {
+    pub speed_limit_scale: f32 = 0.0,
+    pub thrust_scale: f32 = 0.0,
+    pub brake_scale: f32 = 0.0,
+    pub grip_scale: f32 = 0.0,
+    pub rolling_response: f32 = 0.0,
+    pub sliding_response: f32 = 0.0,
+    pub contact_response: f32 = 0.0,
+    pub lateral_drag: f32 = 0.0,
+    pub lateral_thrust: f32 = 0.0,
+    pub yaw_drag: f32 = 0.0,
+    pub gripping: u32 = 0,
+    pub immersion_brake_drain: f32 = 0.0,
+    pub steering_rate: f32 = 0.0,
+    pub steering_visual_rate: f32 = 0.0,
+    pub pivot_enabled: u32 = 0,
+    pub bump_scale: f32 = 0.0,
+    pub bump_limit: f32 = 0.0,
+    pub bumps_enabled: u32 = 0,
+    pub bump_period_x: f32 = 0.0,
+    pub bump_period_z: f32 = 0.0,
+    pub index: u8 = 0,
+    pub thrust_by_speed: engine.curve.Curve = engine.curve.Curve { flags: 0, keys: [] },
+    pub steering_angle_by_speed: engine.curve.Curve = engine.curve.Curve { flags: 0, keys: [] },
+    pub steering_by_speed: engine.curve.Curve = engine.curve.Curve { flags: 0, keys: [] },
+    pub grip_by_immersion: engine.curve.Curve = engine.curve.Curve { flags: 0, keys: [] },
+    pub thrust_by_alignment: engine.curve.Curve = engine.curve.Curve { flags: 0, keys: [] },
+    pub bump_speed_period: f32 = 0.0,
+    pub bump_amplitude_scale: f32 = 0.0,
+}
+
+@derive(Eq, Show)
+pub struct CarShape {
+    pub bounds: engine.math.Aabb = engine.math.AABB_ZERO,
+    pub wheel_radius: [f32; 2] = [0.0, 0.0],
+    pub wheel_width: [f32; 2] = [0.0, 0.0],
+    pub water_bounds: engine.math.Aabb = engine.math.AABB_ZERO,
+    pub manual_wheel_positions: u32 = 0,
+    pub wheel_height: f32 = 0.0,
+    pub front_axle: f32 = 0.0,
+    pub rear_axle: f32 = 0.0,
+    pub front_half_track: f32 = 0.0,
+    pub rear_half_track: f32 = 0.0,
+    pub lateral_offset: f32 = 0.0,
+}
+
+@derive(Copy, Eq, Show)
+pub struct WheelDefinition {
+    pub steers: bool = false,
+    pub radius: f32 = 0.0,
+    pub anchor: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub contact_flag: bool = false,
+    pub transform_index: Option<u64> = Option<u64>.None,
+    pub contact_radius: f32 = 0.0,
+}
+
+@derive(Eq, Show)
+pub struct ForceGeometry {
+    pub mass: f32 = 0.0,
+    pub center_of_mass: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub water_box: engine.math.Aabb = engine.math.AABB_ZERO,
+    pub contact_box: engine.math.Aabb = engine.math.AABB_ZERO,
+    pub wheels: Vec<WheelDefinition> = [],
+    pub materials: Vec<SurfaceMaterial> = [],
+    pub material14_alias: bool = false,
+    pub thrust_scale: f32 = 0.0,
+    pub steering_scale: f32 = 0.0,
+    pub gravity_scale: f32 = 0.0,
+    pub grip_scale: f32 = 0.0,
+    pub reference_center: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub local_inverse_inertia: engine.math.Mat3 = engine.math.MAT3_IDENTITY,
+    pub axle_span: f32 = 0.0,
+    pub effect_contacts: Vec<bool> = [],
+}
+
+pub fn ForceGeometry.material_index(g: ForceGeometry, material: u8) -> u64 {
+    if g.material14_alias && material == 14 { 0 } else { material.to_u64() }
+}
+
+pub fn ForceGeometry.material(g: ForceGeometry, material: u8) -> view SurfaceMaterial from { g } {
+    let index = g.material_index(material)
+    g.materials[index]
+}

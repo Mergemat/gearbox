@@ -8,10 +8,12 @@ repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
 publish = false
-description = "Trackmania 2020 physics on typed values"
+description = "Thin Rust FFI bridge to Blood engine package"
 
 [dependencies]
-serde = { version = "1", features = ["derive"], optional = true }
+anyhow = "1"
+gearbox-ffi = { path = "../ffi" }
+gearbox-packs = { path = "../packs" }
 
 [lints]
 workspace = true

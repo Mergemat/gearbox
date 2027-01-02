@@ -1,0 +1,319 @@
+namespace gbx.record
+
+pub const CLASS_VEHICLE_VIS: u32 = 0x0A018000
+
+pub struct RecordData {
+    pub version: u32,
+    pub start_ms: i32,
+    pub end_ms: i32,
+    pub descs: Vec<u32>,
+    pub entities: Vec<Entity>,
+}
+
+pub struct Entity {
+    pub class_id: u32,
+    pub start_ms: i32,
+    pub end_ms: i32,
+    pub samples: Vec<Sample>,
+}
+
+pub struct Sample {
+    pub time_ms: i32,
+    pub vehicle: Option<VehicleSample>,
+    pub raw: Vec<u8>,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Motion {
+    pub sequence: u8,
+    pub position: [f32; 3],
+    pub angle: u16,
+    pub axis_heading: i16,
+    pub axis_pitch: i16,
+    pub speed: i16,
+    pub velocity_heading: i8,
+    pub velocity_pitch: i8,
+}
+
+pub struct VehicleSample {
+    pub position: [f32; 3],
+    pub rotation: [f32; 4],
+    pub speed: f32,
+    pub velocity: [f32; 3],
+    pub side_speed: f32,
+    pub steer: f32,
+    pub gas: f32,
+    pub brake: f32,
+    pub rpm: u8,
+    pub gear: u8,
+    pub turbo_time: f32,
+    pub is_turbo: bool,
+    pub ground_contact: bool,
+    pub top_contact: bool,
+    pub wheel_materials: [u8; 4],
+    pub wheel_damper: [f32; 4],
+    pub wheel_slip: [bool; 4],
+    pub wheel_icing: [f32; 4],
+    pub wheel_dirt: [f32; 4],
+    pub reactor_flags: u8,
+    pub sim_time_coef: f32,
+}
+
+pub fn Sample.motion(s: Sample) -> Option<Motion> {
+    decode_motion(s.raw.view_of())
+}
+
+fn f32_le(d: [u8], i: u64) -> f32 {
+    let bits = d[i].to_u32()
+        | (d[i + 1].to_u32() << 8)
+        | (d[i + 2].to_u32() << 16)
+        | (d[i + 3].to_u32() << 24)
+    std.f32.from_bits(bits)
+}
+
+fn u16_le(d: [u8], i: u64) -> u16 {
+    d[i].to_u16() | (d[i + 1].to_u16() << 8)
+}
+
+fn i16_le(d: [u8], i: u64) -> i16 {
+    u16_le(d, i).to_i16()
+}
+
+pub fn decode_motion(d: [u8]) -> Option<Motion> {
+    if d.len() < 69 {
+        return .None
+    }
+    .Some(Motion {
+        sequence: d[43] >> 4,
+        position: [f32_le(d, 47), f32_le(d, 51), f32_le(d, 55)],
+        angle: u16_le(d, 59),
+        axis_heading: i16_le(d, 61),
+        axis_pitch: i16_le(d, 63),
+        speed: i16_le(d, 65),
+        velocity_heading: d[67].to_i8(),
+        velocity_pitch: d[68].to_i8(),
+    })
+}
+
+pub fn parse_node_chunks(mut r: gbx.reader.Reader) -> RecordData fails { gbx.Error } {
+    let out: Option<RecordData> = .None
+    r.chunks("CPlugEntRecordData") { mut r, id, _ =>
+        if id != 0x0911F000 {
+            return false
+        }
+        let version = r.u32()?
+        if version < 5 {
+            fail gbx.err("record data version $version is pre-TM2020 and not supported")
+        }
+        let uncompressed = r.len()?
+        let compressed = r.data_vec()?
+        let opts = std.compress.deflate.Options {
+            max_out: uncompressed + 1,
+            ..std.compress.deflate.Options.default()
+        }
+        let payload = try {
+            std.compress.deflate.inflate_zlib(compressed, opts)?
+        } catch {
+            e => fail gbx.err("zlib: $e"),
+        }
+        if payload.len() != uncompressed {
+            fail gbx.err("zlib size mismatch: expected $uncompressed, got ${payload.len()}")
+        }
+        out = .Some(parse_payload(move payload, version)?)
+        true
+    }?
+    match move out {
+        .Some(v) => v,
+        .None => fail gbx.err("record data chunk missing"),
+    }
+}
+
+fn parse_payload(move buf: Vec<u8>, version: u32) -> RecordData fails { gbx.Error } {
+    let r = gbx.reader.Reader.from_vec(move buf)
+    let start_ms = r.i32()?
+    let end_ms = r.i32()?
+
+    let n = r.count(24)?
+    let descs = Vec.with_capacity<u32>(n)
+    for _ in 0..n {
+        descs.push(r.u32()?)
+        let _ = r.i32()?
+        let _ = r.i32()?
+        let _ = r.i32()?
+        let _ = r.data()?
+        let _ = r.i32()?
+    }
+    let notices = r.len()?
+    for _ in 0..notices {
+        let _ = r.i32()?
+        let _ = r.i32()?
+        if version >= 4 {
+            let _ = r.u32()?
+        }
+    }
+
+    let entities: Vec<Entity> = []
+    let has_next = r.bool8()?
+    while has_next {
+        let ty = r.len()?
+        if ty >= descs.len() {
+            fail gbx.err("entity type out of range")
+        }
+        let class_id = descs[ty]
+        let _ = r.i32()?
+        let e_start = r.i32()?
+        let e_end = r.i32()?
+        if version >= 6 {
+            let _ = r.i32()?
+        }
+        let raw_samples = if version < 11 {
+            read_deltas(mut r)?
+        } else {
+            read_columnar(mut r)?
+        }
+        let samples = Vec.with_capacity<Sample>(raw_samples.len())
+        for item in move raw_samples {
+            let (time_ms, raw) = move item
+            let vehicle: Option<VehicleSample> = if class_id == CLASS_VEHICLE_VIS {
+                decode_vehicle(raw)
+            } else {
+                .None
+            }
+            samples.push(Sample { time_ms, vehicle, raw })
+        }
+        entities.push(Entity {
+            class_id,
+            start_ms: e_start,
+            end_ms: e_end,
+            samples,
+        })
+
+        has_next = r.bool8()?
+        if version >= 2 {
+            while r.bool8()? {
+                let _ = r.i32()?
+                let _ = r.i32()?
+                let _ = r.data()?
+            }
+        }
+    }
+    RecordData { version, start_ms, end_ms, descs, entities }
+}
+
+fn read_deltas(mut r: gbx.reader.Reader) -> Vec<(i32, Vec<u8>)> fails { gbx.Error } {
+    let out: Vec<(i32, Vec<u8>)> = []
+    while r.bool8()? {
+        let t = r.i32()?
+        let d = r.data_vec()?
+        out.push((t, move d))
+    }
+    out
+}
+
+@overflow(wrap)
+fn add_u8_wrap(a: u8, b: u8) -> u8 {
+    a + b
+}
+
+pub fn read_columnar(mut r: gbx.reader.Reader) -> Vec<(i32, Vec<u8>)> fails { gbx.Error } {
+    let count = r.count(4)?
+    if count == 0 {
+        return []
+    }
+    let size = r.len()?
+    if size + 4 > r.remaining() / count {
+        fail gbx.err("truncated sample columns")
+    }
+    let time: i64 = 0
+    let out = Vec.with_capacity<(i32, Vec<u8>)>(count)
+    for _ in 0..count {
+        let delta = r.i32()?
+        time = time + delta.to_i64()
+        if time < std.i32.MIN.to_i64() || time > std.i32.MAX.to_i64() {
+            fail gbx.err("sample time overflow")
+        }
+        out.push((time.to_i32(), Vec.filled<u8>(size, 0u8)))
+    }
+    for col in 0..size {
+        let slice = r.bytes_vec(count)?
+        let acc: u8 = 0
+        for row in 0..count {
+            acc = add_u8_wrap(acc, slice[row])
+            out[row].1[col] = acc
+        }
+    }
+    out
+}
+
+fn unit(b: u8) -> f32 {
+    b.to_f32() / 255.0
+}
+
+fn signed_byte(b: u8) -> f32 {
+    (b.to_f32() / 255.0 - 0.5) * 2.0
+}
+
+fn decode_vehicle(d: [u8]) -> Option<VehicleSample> {
+    if d.len() < 103 {
+        return .None
+    }
+    let .Some(m) = decode_motion(d) else { return .None }
+    let pi = std.f32.PI
+    let angle = m.angle.to_f32() * pi / std.u16.MAX.to_f32()
+    let axis_heading = m.axis_heading.to_f32() * pi / std.i16.MAX.to_f32()
+    let axis_pitch = m.axis_pitch.to_f32() / std.i16.MAX.to_f32() * pi / 2.0
+    let speed = std.f64.exp(m.speed.to_f64() / 1000.0).to_f32()
+    let vel_heading = m.velocity_heading.to_f32() / std.i8.MAX.to_f32() * pi
+    let vel_pitch = m.velocity_pitch.to_f32() / std.i8.MAX.to_f32() * pi / 2.0
+    let (sa, ca) = std.f32.sin_cos(angle)
+    let cp = std.f32.cos(axis_pitch)
+    let rotation = [
+        sa * cp * std.f32.cos(axis_heading),
+        sa * cp * std.f32.sin(axis_heading),
+        sa * std.f32.sin(axis_pitch),
+        ca,
+    ]
+    let vcp = std.f32.cos(vel_pitch)
+    let velocity = [
+        speed * vcp * std.f32.cos(vel_heading),
+        speed * vcp * std.f32.sin(vel_heading),
+        speed * std.f32.sin(vel_pitch),
+    ]
+
+    let slip1 = d[32]
+    let slip2 = d[33]
+    let side_speed = ((u16_le(d, 2).to_f64() / 65536.0 - 0.5) * 2000.0).to_f32()
+    .Some(VehicleSample {
+        position: m.position,
+        rotation,
+        speed,
+        velocity,
+        side_speed,
+        steer: signed_byte(d[14]),
+        gas: unit(d[15]) + unit(d[18]),
+        brake: unit(d[18]),
+        rpm: d[5],
+        gear: d[91],
+        turbo_time: unit(d[21]),
+        is_turbo: (d[31] & 0x82) != 0,
+        ground_contact: (d[89] & 0x1) != 0,
+        top_contact: (d[76] & 0x20) != 0,
+        wheel_materials: [d[24], d[26], d[28], d[30]],
+        wheel_damper: [
+            signed_byte(d[23]) * 2.0,
+            signed_byte(d[25]) * 2.0,
+            signed_byte(d[27]) * 2.0,
+            signed_byte(d[29]) * 2.0,
+        ],
+        wheel_slip: [
+            (slip1 & 0x40) != 0,
+            (slip2 & 0x1) != 0,
+            (slip2 & 0x4) != 0,
+            (slip2 & 0x10) != 0,
+        ],
+        wheel_icing: [unit(d[81]), unit(d[82]), unit(d[83]), unit(d[84])],
+        wheel_dirt: [unit(d[93]), unit(d[95]), unit(d[97]), unit(d[99])],
+        reactor_flags: d[89] & (std.u8.MAX ^ 0x1),
+        sim_time_coef: unit(d[102]),
+    })
+}

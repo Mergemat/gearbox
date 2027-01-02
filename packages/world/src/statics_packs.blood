@@ -1,0 +1,625 @@
+namespace world.statics.packs
+
+@derive(Eq, Hash)
+pub struct ModSlot {
+    pub path: str = "",
+    pub folder: Option<str> = .None,
+    pub keep_track_wall: bool = false,
+}
+
+@derive(Eq, Hash)
+pub struct ModsPair {
+    pub first: Option<ModSlot> = .None,
+    pub second: Option<ModSlot> = .None,
+}
+
+@derive(Eq, Hash)
+struct ModelCacheKey {
+    key: world.statics.model.BlockKey = world.statics.model.BlockKey {},
+    mods: ModsPair = ModsPair {},
+}
+
+@derive(Copy, Eq, Hash)
+struct FreeBits {
+    px: u32 = 0,
+    py: u32 = 0,
+    pz: u32 = 0,
+    ax: u32 = 0,
+    ay: u32 = 0,
+    az: u32 = 0,
+}
+
+@derive(Eq, Hash)
+struct ModsKey {
+    name: str = "",
+    skin: Option<str> = .None,
+    cx: i32 = 0,
+    cy: i32 = 0,
+    cz: i32 = 0,
+    dir: u8 = 0,
+    flags: u32 = 0,
+    free_bits: Option<FreeBits> = .None,
+}
+
+struct CachedBlock {
+    model: world.statics.model.BlockModel = world.statics.model.BlockModel {},
+    trees: Vec<packs.assets.PlacedSurface> = [],
+}
+
+pub fn environment(map: gbx.map.Map) -> str fails { world.Error } {
+    let col: Option<str> = match map.collection {
+        .Some(c) => .Some(c.clone()),
+        .None => map.decoration_collection.clone(),
+    }
+    collection_environment(col)?
+}
+
+pub fn decoration_environment(map: gbx.map.Map) -> str fails { world.Error } {
+    let col: Option<str> = match map.decoration_collection {
+        .Some(c) => .Some(c.clone()),
+        .None => map.collection.clone(),
+    }
+    collection_environment(col)?
+}
+
+pub fn decoration(assets: packs.assets.Assets, map: gbx.map.Map) -> Option<packs.catalog.Decoration> {
+    let .Some(name) = map.decoration else { return .None }
+    let env_res = try decoration_environment(map)
+    let .Ok(env) = env_res else { return .None }
+    assets.decoration(name, env)
+}
+
+fn collection_environment(c: Option<str>) -> str fails { world.Error } {
+    match packs.packs.environment(c) {
+        .Some(e) => e,
+        .None => fail world.Error.new("collection not mapped to an environment yet"),
+    }
+}
+
+pub fn map_cell(assets: packs.assets.Assets, map: gbx.map.Map) -> [f32; 3] {
+    let c = packs.placement.CELL
+    let y0: f32 = match decoration(assets, map) {
+        .Some(d) => match d.level0 {
+            .Some(n) => -(n.to_f32()) * c[1],
+            .None => c[2],
+        },
+        .None => c[2],
+    }
+    [c[0], c[1], y0]
+}
+
+fn iso_of(l: packs.assets.Loc) -> packs.placement.Iso {
+    let q = l.rotation
+    packs.placement.Iso { q: [q[3], q[0], q[1], q[2]], p: l.position }
+}
+
+pub fn chain_iso(chain: [packs.assets.Loc]) -> packs.placement.Iso {
+    if chain.is_empty() {
+        return packs.placement.IDENTITY
+    }
+    let i = chain.len() - 1
+    let acc = iso_of(chain[i])
+    while i > 0 {
+        i = i - 1
+        acc = packs.placement.compose(iso_of(chain[i]), acc)
+    }
+    acc
+}
+
+pub struct PackSource {
+    pub catalog: world.statics.model.Catalog,
+    pub env: str,
+    pub shapes: Vec<engine.static_world.Shape>,
+    pub gameplay: Map<u32, world.gameplay.gates.Properties>,
+    pub shape_cache: Map<ShapeKey, u32>,
+    tree_scales: Map<(u64, i32), f32>,
+    cached_blocks: Vec<CachedBlock>,
+    models: Map<ModelCacheKey, Result<u64, str>>,
+    mods_cache: Map<ModsKey, ModsPair>,
+}
+
+pub fn PackSource.with_catalog(
+    move catalog: world.statics.model.Catalog,
+    env: str,
+) -> PackSource {
+    PackSource {
+        catalog: move catalog,
+        env: env.clone(),
+        shapes: [],
+        gameplay: Map.new(),
+        shape_cache: Map.new(),
+        tree_scales: Map.new(),
+        cached_blocks: [],
+        models: Map.new(),
+        mods_cache: Map.new(),
+    }
+}
+
+pub fn PackSource.for_map(
+    map_assets: world.statics.MapAssets,
+    map: gbx.map.Map,
+) -> PackSource needs { std.sys.Fs } fails { world.Error } {
+    let catalog = map_assets.geometry(map)?
+    let env = environment(map)?
+    PackSource.with_catalog(move catalog, env)
+}
+
+fn dir_prefix(path: str) -> str {
+    let idx: Option<u64> = .None
+    let i = path.len()
+    while i > 0 {
+        i = i - 1
+        if path.byte(i) == 92u8 { // '\\'
+            idx = .Some(i + 1)
+            break
+        }
+    }
+    match idx {
+        .Some(pos) => path[0..pos].clone(),
+        .None => "",
+    }
+}
+
+fn PackSource.modifiers(
+    mut src: PackSource,
+    assets: packs.assets.Assets,
+    map: gbx.map.Map,
+    grid: world.statics.instancing.Grid,
+    bref: world.statics.instancing.BlockRef,
+    depth: u64,
+) -> ModsPair fails { world.Error } {
+    if depth > 256 {
+        fail world.Error.new("modifier parents nested too deep")
+    }
+    let block = world.statics.instancing.grid_block(map, bref)
+    let skin_first: Option<str> = match block.skin {
+        .Some(s) => if !s.is_empty() { .Some(s[0].clone()) } else { .None },
+        .None => .None,
+    }
+    let free_bits: Option<FreeBits> = match block.free {
+        .Some(ft) => .Some(FreeBits {
+            px: std.f32.to_bits(ft.position[0]),
+            py: std.f32.to_bits(ft.position[1]),
+            pz: std.f32.to_bits(ft.position[2]),
+            ax: std.f32.to_bits(ft.rotation[0]),
+            ay: std.f32.to_bits(ft.rotation[1]),
+            az: std.f32.to_bits(ft.rotation[2]),
+        }),
+        .None => .None,
+    }
+    let memo = ModsKey {
+        name: block.name.clone(),
+        skin: skin_first.clone(),
+        cx: block.coord[0],
+        cy: block.coord[1],
+        cz: block.coord[2],
+        dir: block.dir,
+        flags: block.flags,
+        free_bits,
+    }
+    if src.mods_cache.lookup(memo) is .Some(cached) {
+        return cached
+    }
+    let .Some(info) = assets.block_in(block.name, src.env).block() else {
+        return ModsPair {}
+    }
+    let key = world.statics.model.BlockKey.of(block)
+    let is_clip = packs.blockinfo.is_clip(info.class_id)
+    let geometry = src.catalog.geometry(key)
+    let inherited = ModsPair {}
+    if is_clip && info.clip_type != 0 && info.material_modifier.is_none() {
+        if geometry is .Some(geom) {
+            if world.statics.instancing.clip_parent(map, grid, bref, geom)? is .Some(parent_ref) {
+                inherited = src.modifiers(assets, map, grid, parent_ref, depth + 1)?
+            }
+        }
+    }
+    let s0: Option<ModSlot> = match info.material_modifier {
+        .Some(p) => .Some(ModSlot { path: p.clone(), folder: .None, keep_track_wall: false }),
+        .None => inherited.first,
+    }
+    let s1: Option<ModSlot> = match info.material_modifier2 {
+        .Some(p) => .Some(ModSlot { path: p.clone(), folder: .None, keep_track_wall: false }),
+        .None => inherited.second,
+    }
+    let non_empty_skin: Option<str> = match skin_first {
+        .Some(s) => if !s.is_empty() { .Some(s) } else { .None },
+        .None => .None,
+    }
+    if info.material_modifier.is_some() {
+        if s0 is .Some(slot) {
+            if slot.folder.is_none() {
+                if non_empty_skin is .Some(s) {
+                    let ns = slot.clone()
+                    ns.folder = .Some("${dir_prefix(ns.path)}$s")
+                    s0 = .Some(move ns)
+                }
+            }
+        }
+    }
+    if info.material_modifier2.is_some() {
+        if s1 is .Some(slot) {
+            if slot.folder.is_none() {
+                if non_empty_skin is .Some(s) {
+                    let ns = slot.clone()
+                    ns.folder = .Some("${dir_prefix(ns.path)}$s")
+                    s1 = .Some(move ns)
+                }
+            }
+        }
+    }
+    if s0 is .Some(slot) {
+        let keep = match map.flags {
+            .Some(f) => (f & 4) == 0,
+            .None => false,
+        }
+        let ns = slot.clone()
+        ns.keep_track_wall = keep
+        s0 = .Some(move ns)
+    }
+    let out = ModsPair { first: s0, second: s1 }
+    src.mods_cache.insert(move memo, out.clone())
+    out
+}
+
+fn PackSource.surfaces(
+    src: PackSource,
+    assets: packs.assets.Assets,
+    key: world.statics.model.BlockKey,
+    mods: ModsPair,
+) -> Vec<packs.assets.PlacedSurface> fails { world.Error } {
+    let .Some(block) = assets.block_in(key.name, src.env).block() else {
+        fail world.Error.new("unknown block")
+    }
+    let (variant, prefab) = key.resolve(block)?
+    let mod_refs: Vec<packs.assets.ModifierRef> = []
+    if mods.first is .Some(m) {
+        mod_refs.push(packs.assets.ModifierRef {
+            path: m.path.clone(),
+            folder: m.folder.clone(),
+            keep_track_wall: m.keep_track_wall,
+        })
+    }
+    if mods.second is .Some(m) {
+        mod_refs.push(packs.assets.ModifierRef {
+            path: m.path.clone(),
+            folder: m.folder.clone(),
+            keep_track_wall: m.keep_track_wall,
+        })
+    }
+    if assets.index.collection_modifiers.get_view(src.env) is .Some(p) {
+        mod_refs.push(packs.assets.ModifierRef { path: p.to_owned(), folder: .None, keep_track_wall: false })
+    }
+    let out: Vec<packs.assets.PlacedSurface> = match prefab {
+        .Some(pf) => match try assets.prefab_surfaces_with(pf, mod_refs.view_of()) {
+            .Ok(v) => v,
+            .Err(e) => fail world.Error.new(e.msg),
+        },
+        .None => [],
+    }
+    if variant.waypoint_trigger_surface is .Some(id) {
+        let role = if key.has_waypoint || block.waypoint.is_some() {
+            packs.assets.Role.Waypoint(std.u32.MAX)
+        } else {
+            packs.assets.Role.BlockTrigger(.None)
+        }
+        out.push(assets.place(id, role, [], mod_refs.view_of()))
+    } else if variant.waypoint_trigger.is_some() {
+        fail world.Error.new("waypoint trigger shape not extracted")
+    }
+    out
+}
+
+fn part_kind_rank(k: world.statics.items.Kind) -> i32 {
+    match k {
+        .Solid => 0,
+        .Gate => 1,
+        .Waypoint(_) | .DecorationWaypoint => 2,
+    }
+}
+
+fn PackSource.build_cached(
+    mut src: PackSource,
+    assets: packs.assets.Assets,
+    key: world.statics.model.BlockKey,
+    mods: ModsPair,
+) -> CachedBlock fails { world.Error } {
+    let .Some(geometry) = src.catalog.geometry(key) else {
+        fail world.Error.new("no placement metadata")
+    }
+    let parts: Vec<world.statics.model.Part> = []
+    let trees: Vec<packs.assets.PlacedSurface> = []
+    let surfs = src.surfaces(assets, key, mods)?
+    for placed_in in move surfs {
+        let placed = move placed_in
+        if placed.role == packs.assets.Role.BlockTrigger(.None) {
+            if (placed.surface.materials.is_empty() && placed.surface.material_ids.is_empty())
+                || gameplay_effect(placed) == .Some(0u8)
+            {
+                continue
+            }
+        }
+        if placed.role == packs.assets.Role.SpecialTrigger {
+            placed.role = packs.assets.Role.BlockSpecialTrigger
+        }
+        if assets.index.surfaces[placed.id].tree.is_some() {
+            trees.push(move placed)
+            continue
+        }
+        let kind: world.statics.items.Kind = match placed.role {
+            .Collision | .DynaStaticShape => world.statics.items.Kind.Solid,
+            .Waypoint(_) | .BlockTrigger(.Some(_)) => world.statics.items.Kind.Waypoint(.None),
+            .SpecialTrigger | .BlockSpecialTrigger | .BlockTrigger(.None) => world.statics.items.Kind.Gate,
+            .DynaShape => continue,
+        }
+        let shape = src.shape(placed)?
+        let local = chain_iso(placed.chain.view_of())
+        let is_bt = match placed.role {
+            .BlockTrigger(_) => true,
+            _ => false,
+        }
+        let is_wp = match kind {
+            .Waypoint(_) => true,
+            _ => false,
+        }
+        let loc = if is_bt || (is_wp && local == packs.placement.IDENTITY) {
+            world.statics.model.PartLocation.Block
+        } else {
+            world.statics.model.PartLocation.Local(local)
+        }
+        parts.push(world.statics.model.Part { shape, location: loc, kind })
+    }
+    // Stable sort by kind rank (matching engine.numeric.quicksort with tie-breaker index)
+    let indexed: Vec<(i32, u64, world.statics.model.Part)> = Vec.with_capacity(parts.len())
+    for i in 0..parts.len() {
+        indexed.push((part_kind_rank(parts[i].kind), i, parts[i]))
+    }
+    engine.numeric.quicksort(mut indexed, |a, b| {
+        if a.0 < b.0 { -1 } else if a.0 > b.0 { 1 } else if a.1 < b.1 { -1 } else if a.1 > b.1 { 1 } else { 0 }
+    })
+    let sorted_parts: Vec<world.statics.model.Part> = Vec.with_capacity(indexed.len())
+    for item in indexed {
+        sorted_parts.push(item.2)
+    }
+    CachedBlock {
+        model: world.statics.model.BlockModel { geometry, parts: sorted_parts },
+        trees,
+    }
+}
+
+fn PackSource.tree_instance(
+    mut src: PackSource,
+    assets: packs.assets.Assets,
+    placed: packs.assets.PlacedSurface,
+    pose_in: packs.placement.Iso,
+    orientation: world.statics.veget.Orientation,
+) -> (packs.placement.Iso, u32) fails { world.Error } {
+    let .Some(params) = assets.index.surfaces[placed.id].tree else {
+        fail world.Error.new("tree parameters missing")
+    }
+    let (pose, scale_raw) = world.statics.veget.placement(pose_in, params, orientation)
+    let bin = engine.numeric.lroundf(((scale_raw - params.scale_variation) / (1.0 - params.scale_variation)) * 7.0)
+    if bin < 0 || bin >= 8 {
+        fail world.Error.new("tree scale cache slot $bin")
+    }
+    let scale: f32 = if bin == 7 {
+        1.0
+    } else {
+        match src.tree_scales.lookup((placed.id, bin)) {
+            .Some(v) => v,
+            .None => {
+                src.tree_scales.insert((placed.id, bin), scale_raw)
+                scale_raw
+            },
+        }
+    }
+    let sh = src.shape_scaled(placed, scale)?
+    (pose, sh)
+}
+
+fn role_sort_rank(r: packs.assets.Role) -> i32 {
+    match r {
+        .Waypoint(_) => 1,
+        .SpecialTrigger => 2,
+        _ => 0,
+    }
+}
+
+pub fn PackSource.item_parts(
+    mut src: PackSource,
+    assets: packs.assets.Assets,
+    anchored: gbx.map.Item,
+    iso: packs.placement.Iso,
+    location: ([f32; 9], [f32; 3]),
+) -> Vec<(packs.assets.Role, u32, engine.math.Iso)> fails { world.Error } {
+    let .Some(name) = anchored.model else {
+        fail world.Error.new("item without a model")
+    }
+    let .Some(path) = assets.find_anchored_item(anchored, src.env) else {
+        fail world.Error.new("unknown item $name")
+    }
+    let variant = (anchored.flags >> 8).to_u64()
+    let .Some(item) = assets.index.items.get_view(path) else {
+        fail world.Error.new("unknown item $name")
+    }
+    let models = item.models_for(variant)
+    for mi in 0..models.len() {
+        if models[mi] is .Vehicle { .. } {
+            fail world.Error.new("$path: parked vehicle body not simulated")
+        }
+    }
+    if item.models.is_empty() && item.variants.is_empty() {
+        let why = "item physics model not extracted"
+        for err in assets.index.errors {
+            if err.starts_with(path) {
+                why = err
+                break
+            }
+        }
+        fail world.Error.new("$path: $why")
+    }
+    let all_none = true
+    for mi in 0..models.len() {
+        if !(models[mi] is .None) {
+            all_none = false
+            break
+        }
+    }
+    let placed_list = match try assets.item_model_variant(path, variant) {
+        .Ok(v) => v,
+        .Err(e) => fail world.Error.new(e.msg),
+    }
+    let out: Vec<(packs.assets.Role, u32, engine.math.Iso)> = []
+    let dynamic = false
+    for placed in move placed_list {
+        match placed.role {
+            .Collision | .SpecialTrigger | .Waypoint(_) | .DynaStaticShape => {},
+            .BlockSpecialTrigger | .BlockTrigger(_) => fail world.Error.new("block trigger used as an anchored item"),
+            .DynaShape => {
+                dynamic = true
+                continue
+            },
+        }
+        let has_local = !placed.chain.is_empty()
+        let pose = if has_local {
+            packs.placement.compose(iso, chain_iso(placed.chain.view_of()))
+        } else {
+            iso
+        }
+        let raw_tr: [u32; 12] = [0u32; 12]
+        let shape: u32 = 0
+        if assets.index.surfaces[placed.id].tree.is_some() {
+            let orient = if !has_local {
+                world.statics.veget.Orientation.Random
+            } else {
+                world.statics.veget.Orientation.Kept
+            }
+            let (tp, sh) = src.tree_instance(assets, placed, pose, orient)?
+            raw_tr = packs.placement.transform(tp)
+            shape = sh
+        } else {
+            raw_tr = if !has_local {
+                packs.placement.transform_matrix(location)
+            } else {
+                packs.placement.transform(pose)
+            }
+            shape = src.shape(placed)?
+        }
+        let arr: [f32; 12] = [0.0f32; 12]
+        for k in 0..12u64 {
+            arr[k] = std.f32.from_bits(raw_tr[k])
+        }
+        out.push((placed.role, shape, engine.math.Iso.from_array(arr)))
+    }
+    let indexed: Vec<(i32, u64, (packs.assets.Role, u32, engine.math.Iso))> = Vec.with_capacity(out.len())
+    for i in 0..out.len() {
+        indexed.push((role_sort_rank(out[i].0), i, out[i]))
+    }
+    engine.numeric.quicksort(mut indexed, |a, b| {
+        if a.0 < b.0 { -1 } else if a.0 > b.0 { 1 } else if a.1 < b.1 { -1 } else if a.1 > b.1 { 1 } else { 0 }
+    })
+    let sorted: Vec<(packs.assets.Role, u32, engine.math.Iso)> = Vec.with_capacity(indexed.len())
+    for it in indexed {
+        sorted.push(it.2)
+    }
+    if sorted.is_empty() && !dynamic && !all_none {
+        fail world.Error.new("$path: item has no decoded collision parts (mesh-collidable Solid2Model or unsupported item model)")
+    }
+    let filtered: Vec<(packs.assets.Role, u32, engine.math.Iso)> = []
+    for entry in sorted {
+        let skip = match entry.0 {
+            .Waypoint(w) => w == 0 || w == 3 || w == 5,
+            _ => false,
+        }
+        if !skip {
+            filtered.push(entry)
+        }
+    }
+    filtered
+}
+
+fn PackSource.model_index(
+    mut src: PackSource,
+    assets: packs.assets.Assets,
+    key: world.statics.model.BlockKey,
+    mods: ModsPair,
+) -> u64 fails { world.Error } {
+    let ck = ModelCacheKey { key: key.clone(), mods: mods.clone() }
+    if src.models.get_view(ck) is .Some(res) {
+        match res {
+            .Ok(idx) => return idx,
+            .Err(msg) => fail world.Error.new(msg.clone()),
+        }
+    }
+    let res = try src.build_cached(assets, key, mods)
+    match move res {
+        .Ok(b) => {
+            let idx = src.cached_blocks.len()
+            src.cached_blocks.push(move b)
+            src.models.insert(move ck, .Ok(idx))
+            idx
+        },
+        .Err(e) => {
+            let msg = e.message
+            src.models.insert(move ck, .Err(msg.clone()))
+            fail world.Error.new(msg)
+        },
+    }
+}
+
+pub fn PackSource.null_block(src: PackSource, assets: packs.assets.Assets, block: gbx.map.Block) -> bool {
+    assets.is_null_block(block.name)
+}
+
+pub fn PackSource.block_model(
+    mut src: PackSource,
+    assets: packs.assets.Assets,
+    key: world.statics.model.BlockKey,
+) -> world.statics.model.BlockModel fails { world.Error } {
+    let info = assets.block_in(key.name, src.env).block()
+    let s0: Option<ModSlot> = match info {
+        .Some(b) => match b.material_modifier {
+            .Some(p) => .Some(ModSlot { path: p.clone(), folder: .None, keep_track_wall: false }),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let s1: Option<ModSlot> = match info {
+        .Some(b) => match b.material_modifier2 {
+            .Some(p) => .Some(ModSlot { path: p.clone(), folder: .None, keep_track_wall: false }),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let idx = src.model_index(assets, key, ModsPair { first: s0, second: s1 })?
+    src.cached_blocks[idx].model.clone()
+}
+
+pub fn PackSource.block_model_at(
+    mut src: PackSource,
+    assets: packs.assets.Assets,
+    map: gbx.map.Map,
+    grid: world.statics.instancing.Grid,
+    bref: world.statics.instancing.BlockRef,
+) -> world.statics.model.BlockModel fails { world.Error } {
+    let b = world.statics.instancing.grid_block(map, bref)
+    let key = world.statics.model.BlockKey.of(b)
+    let mods = src.modifiers(assets, map, grid, bref, 0)?
+    let idx = src.model_index(assets, key, mods)?
+    let model = src.cached_blocks[idx].model.clone()
+    let tree_count = src.cached_blocks[idx].trees.len()
+    if tree_count > 0 {
+        let parent = world.statics.model.block_iso_with(b, model.geometry)
+        for ti in 0..tree_count {
+            let placed = src.cached_blocks[idx].trees[ti].clone()
+            let pose = packs.placement.compose(parent, chain_iso(placed.chain.view_of()))
+            let (tp, shape) = src.tree_instance(assets, placed, pose, world.statics.veget.Orientation.Kept)?
+            model.parts.push(world.statics.model.Part {
+                shape,
+                location: world.statics.model.PartLocation.World(tp),
+                kind: world.statics.items.Kind.Solid,
+            })
+        }
+    }
+    model
+}

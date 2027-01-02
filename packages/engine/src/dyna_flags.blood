@@ -1,0 +1,84 @@
+namespace engine.dyna
+
+@derive(Copy, Eq, Show)
+pub struct BodyOptions {
+    pub raw: u8 = 0,
+}
+
+pub const BODY_OPTIONS_EMPTY: BodyOptions = BodyOptions { raw: 0 }
+pub const BODY_OPTIONS_FIXED: BodyOptions = BodyOptions { raw: 1 }
+pub const BODY_OPTIONS_SPECIAL: BodyOptions = BodyOptions { raw: 2 }
+pub const BODY_OPTIONS_NO_STATIC_COLLISION: BodyOptions = BodyOptions { raw: 4 }
+pub const BODY_OPTIONS_KINEMATIC: BodyOptions = BodyOptions { raw: 8 }
+
+@inline
+pub fn BodyOptions.default() -> BodyOptions {
+    BodyOptions { raw: 0 }
+}
+
+@inline
+pub fn BodyOptions.from_bits(bits: u8) -> BodyOptions {
+    BodyOptions { raw: bits }
+}
+
+@inline
+pub fn BodyOptions.bits(f: BodyOptions) -> u8 {
+    f.raw
+}
+
+@inline
+pub fn BodyOptions.contains(f: BodyOptions, flag: BodyOptions) -> bool {
+    (f.raw & flag.raw) == flag.raw
+}
+
+@inline
+pub fn BodyOptions.set(mut f: BodyOptions, flag: BodyOptions, enabled: bool) {
+    if enabled {
+        f.raw = f.raw | flag.raw
+    } else {
+        f.raw = f.raw & (flag.raw ^ std.u8.MAX)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SolverFlags {
+    pub raw: u8 = 0,
+}
+
+pub const SOLVER_FLAGS_EMPTY: SolverFlags = SolverFlags { raw: 0 }
+pub const SOLVER_FLAGS_EXTERNAL: SolverFlags = SolverFlags { raw: 1 }
+pub const SOLVER_FLAGS_SKIP_FORCES: SolverFlags = SolverFlags { raw: 2 }
+pub const SOLVER_FLAGS_SKIP_STATIC_COLLISION: SolverFlags = SolverFlags { raw: 4 }
+pub const SOLVER_FLAGS_SPECIAL_STEP: SolverFlags = SolverFlags { raw: 8 }
+pub const SOLVER_FLAGS_SKIP_INTEGRATION: SolverFlags = SolverFlags { raw: 16 }
+pub const SOLVER_FLAGS_SPECIAL: SolverFlags = SolverFlags { raw: 32 }
+pub const SOLVER_FLAGS_IN_WATER: SolverFlags = SolverFlags { raw: 64 }
+
+@inline
+pub fn SolverFlags.default() -> SolverFlags {
+    SolverFlags { raw: 0 }
+}
+
+@inline
+pub fn SolverFlags.from_bits(bits: u8) -> SolverFlags {
+    SolverFlags { raw: bits }
+}
+
+@inline
+pub fn SolverFlags.bits(f: SolverFlags) -> u8 {
+    f.raw
+}
+
+@inline
+pub fn SolverFlags.contains(f: SolverFlags, flag: SolverFlags) -> bool {
+    (f.raw & flag.raw) == flag.raw
+}
+
+@inline
+pub fn SolverFlags.set(mut f: SolverFlags, flag: SolverFlags, enabled: bool) {
+    if enabled {
+        f.raw = f.raw | flag.raw
+    } else {
+        f.raw = f.raw & (flag.raw ^ std.u8.MAX)
+    }
+}

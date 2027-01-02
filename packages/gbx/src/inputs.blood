@@ -1,0 +1,248 @@
+namespace gbx.inputs
+
+pub const TICK_MS: i32 = 10
+
+pub struct PlayerInputs {
+    pub version: i32,
+    pub start_offset_ms: Option<i32>,
+    pub ticks: u64,
+    pub data: Vec<u8>,
+}
+
+@derive(Copy, Eq, Show)
+pub struct TickInput {
+    pub steer: i8 = 0,
+    pub gas: bool = false,
+    pub brake: bool = false,
+}
+
+pub fn TickInput.default() -> TickInput {
+    TickInput { steer: 0, gas: false, brake: false }
+}
+
+@derive(Copy, Eq, Show)
+pub enum EventKind {
+    Respawn,
+    SecondaryRespawn,
+    Horn(bool),
+}
+
+@derive(Copy, Eq, Show)
+pub struct Event {
+    pub tick: u64,
+    pub kind: EventKind,
+}
+
+@derive(Copy, Eq, Show)
+pub struct StateWord {
+    pub tick: u64,
+    pub word: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ExtraWord {
+    pub tick: u64,
+    pub word: u32,
+}
+
+pub struct DecodedInputs {
+    pub start_offset_ms: i32,
+    pub ticks: Vec<TickInput>,
+    pub events: Vec<Event>,
+    pub truncated_at: Option<u64>,
+    pub state_words: Vec<StateWord>,
+    pub extra_words: Vec<ExtraWord>,
+}
+
+struct Bits {
+    data: [u8],
+    pos: u64,
+}
+
+struct OutOfBits {}
+
+@derive(Copy, Eq)
+enum Mode {
+    NotStarted,
+    Character,
+    Vehicle,
+}
+
+@derive(Copy, Eq)
+enum Incomplete {
+    State,
+    Extra,
+    Controls,
+}
+
+fn Bits.bit(mut b: Bits) -> bool fails { OutOfBits } {
+    let idx = b.pos / 8
+    if idx >= b.data.len() {
+        fail OutOfBits {}
+    }
+    let byte = b.data[idx]
+    let shift = (b.pos % 8).to_u8()
+    let v = (byte & (1u8 << shift)) != 0
+    b.pos = b.pos + 1
+    v
+}
+
+fn Bits.num(mut b: Bits, bits: u32) -> u64 fails { OutOfBits } {
+    let v: u64 = 0
+    for i in 0..bits.to_u64() {
+        let bit = if b.bit()? { 1u64 } else { 0u64 }
+        v = v | (bit << i)
+    }
+    v
+}
+
+fn Bits.state(mut b: Bits, previous: u64, width: u32) -> Option<u64> fails { OutOfBits } {
+    let held = previous & 0x07FFFFEF
+    if b.bit()? {
+        if held != previous { .Some(held) } else { .None }
+    } else if b.bit()? {
+        let mask: u64 = std.u64.MAX ^ (3u64 << 5)
+        .Some((held & mask) | (b.num(2)? << 5))
+    } else {
+        .Some(b.num(width)?)
+    }
+}
+
+fn Bits.extra(mut b: Bits) -> Option<u32> fails { OutOfBits } {
+    if b.bit()? {
+        .None
+    } else {
+        .Some(b.num(32)?.to_u32())
+    }
+}
+
+fn Bits.controls(mut b: Bits, mode: Mode, previous: TickInput) -> TickInput fails { OutOfBits } {
+    match mode {
+        .Vehicle => {
+            if b.bit()? {
+                previous
+            } else {
+                let steer = b.num(8)?.to_u8().to_i8()
+                let gas = b.bit()?
+                let brake = b.bit()?
+                TickInput { steer, gas, brake }
+            }
+        },
+        .Character => {
+            if !b.bit()? {
+                let _ = b.num(8)?
+            }
+            TickInput.default()
+        },
+        .NotStarted => TickInput.default(),
+    }
+}
+
+fn Bits.rest_is_zero(b: Bits) -> bool {
+    let total = b.data.len() * 8
+    for p in b.pos..total {
+        let shift = (p % 8).to_u8()
+        if (b.data[p / 8] & (1u8 << shift)) != 0 {
+            return false
+        }
+    }
+    true
+}
+
+fn DecodedInputs.truncate(mut out: DecodedInputs, section: Incomplete, total: u64) {
+    let tick = out.ticks.len()
+    let state_tick = if section is .State { tick } else { tick + 1 }
+    let extra_tick = if section is .Controls { tick + 1 } else { tick }
+    out.state_words.push(StateWord { tick: state_tick, word: 0 })
+    out.extra_words.push(ExtraWord { tick: extra_tick, word: 0 })
+    out.truncated_at = .Some(tick)
+    while out.ticks.len() < total {
+        out.ticks.push(TickInput.default())
+    }
+}
+
+pub fn PlayerInputs.decode(p: PlayerInputs) -> DecodedInputs fails { gbx.Error } {
+    if p.version <= 8 {
+        fail gbx.err("input version ${p.version} is ShootMania-style and not supported")
+    }
+    let start_offset_ms = p.start_offset_ms ?? 0
+    let max_ticks_i64 = (std.i32.MAX.to_i64() - start_offset_ms.to_i64()) / TICK_MS.to_i64()
+    if max_ticks_i64 < 0 || p.ticks > max_ticks_i64.to_u64() {
+        fail gbx.err("input duration exceeds i32 race time")
+    }
+    let state_bits: u32 = if p.version == 11 { 33 } else { 34 }
+    let r = Bits { data: p.data.view_of(), pos: 0 }
+    let horn = false
+    let state: u64 = 0
+    let out = DecodedInputs {
+        start_offset_ms,
+        ticks: Vec.with_capacity<TickInput>(p.ticks),
+        events: [],
+        truncated_at: .None,
+        state_words: [],
+        extra_words: [],
+    }
+
+    for tick in 0..p.ticks {
+        let update_res: Result<Option<u64>, OutOfBits> = try r.state(state, state_bits)
+        let update = match update_res {
+            .Ok(u) => u,
+            .Err(_) => {
+                out.truncate(.State, p.ticks)
+                break
+            },
+        }
+        if update is .Some(word) {
+            state = word
+            out.state_words.push(StateWord { tick, word: state })
+        }
+        let kind = state & 0xF
+        let mode = match kind {
+            0 => Mode.NotStarted,
+            2 | 4 => Mode.Vehicle,
+            0xC | 0xD => fail gbx.err("input kind $kind (float steering) at tick $tick is not decoded yet"),
+            _ => Mode.Character,
+        }
+        let pressed = (state & (1u64 << 6)) != 0
+        if mode == Mode.Vehicle && pressed != horn {
+            horn = pressed
+            out.events.push(Event { tick, kind: .Horn(horn) })
+        }
+        if (state & (1u64 << 31)) != 0 {
+            out.events.push(Event { tick, kind: .Respawn })
+        }
+        if (state & (1u64 << 33)) != 0 {
+            out.events.push(Event { tick, kind: .SecondaryRespawn })
+        }
+        let extra_res: Result<Option<u32>, OutOfBits> = try r.extra()
+        let extra = match extra_res {
+            .Ok(e) => e,
+            .Err(_) => {
+                out.truncate(.Extra, p.ticks)
+                break
+            },
+        }
+        if extra is .Some(word) {
+            out.extra_words.push(ExtraWord { tick, word })
+        }
+        let previous = if out.ticks.is_empty() {
+            TickInput.default()
+        } else {
+            out.ticks[out.ticks.len() - 1]
+        }
+        let ctrl_res: Result<TickInput, OutOfBits> = try r.controls(mode, previous)
+        let controls = match ctrl_res {
+            .Ok(c) => c,
+            .Err(_) => {
+                out.truncate(.Controls, p.ticks)
+                break
+            },
+        }
+        out.ticks.push(controls)
+    }
+
+    if out.truncated_at is .None && !r.rest_is_zero() {
+        fail gbx.err("input bitstream has ${p.data.len() * 8 - r.pos} unread non-zero bits")
+    }
+    out
+}

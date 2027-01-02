@@ -1,0 +1,78 @@
+namespace engine.vehicle.forces
+
+const NEGATIVE_PEDAL_THRESHOLD: f32 = -PEDAL_THRESHOLD
+const MINIMUM_FORWARD_SPEED: f32 = 6.0
+const SIDE_ALIGNMENT_SCALE: f32 = 20.0
+const FRONT_LATERAL_SCALE: f32 = 1.5
+
+pub fn steer_grip_forces(
+    vehicle: engine.vehicle.Vehicle,
+    mut dyna: engine.dyna.Dyna,
+    step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    blend: f32,
+) {
+    if MINIMUM_FORWARD_SPEED >= step.local_velocity.z || EPS > blend {
+        return
+    }
+    let lateral_speed = step.local_velocity.x
+    let vertical_speed = step.local_velocity.y
+    let forward_speed = step.local_velocity.z
+    let squared_speed = vertical_speed * vertical_speed + lateral_speed * lateral_speed + forward_speed * forward_speed
+    let lateral_alignment = lateral_speed
+    if squared_speed > TINY && std.f32.MAX > squared_speed {
+        lateral_alignment = (1.0 / std.f32.sqrt(squared_speed)) * lateral_speed
+    }
+    let brake = vehicle.controls.brake
+    let braking = brake > PEDAL_THRESHOLD
+    let gassing = vehicle.controls.gas > PEDAL_THRESHOLD
+    if !vehicle_has_effect_flag(vehicle, 4) && braking {
+        let k = blend * NEGATIVE_PEDAL_THRESHOLD
+        body_add_local_force(mut dyna, step, engine.math.Vec3.new(lateral_speed * k, vertical_speed * k, forward_speed * k))
+    }
+    let full_pedal = vehicle_effect_mode_is(vehicle, PedalMode.Full)
+    let cut_pedal = vehicle_effect_mode_is(vehicle, PedalMode.Cut)
+    let front_force = engine.math.VEC3_ZERO
+    let rear_force = engine.math.VEC3_ZERO
+    let pedal: Option<f32> = if cut_pedal {
+        .None
+    } else if gassing && !braking {
+        .Some(if full_pedal { 1.0 } else { vehicle.controls.gas })
+    } else if full_pedal {
+        .Some(1.0)
+    } else {
+        .None
+    }
+    if pedal is .Some(p) {
+        let lateral_scale = p * tuning.special_grip_lateral_scale
+        let steering_scale = p * tuning.special_grip_steering_scale + 1.0
+        let speed_divisor0 = std.f32.abs(step.local_velocity.z) + 1.0
+        let speed_divisor = speed_divisor0 * speed_divisor0
+        let side_alignment = std.f32.abs(lateral_alignment)
+        let side_scale = side_alignment * SIDE_ALIGNMENT_SCALE + 1.0
+        let yaw_scale = tuning.special_grip_yaw_scale
+        let yaw_damping = tuning.special_grip_yaw_damping
+        front_force = engine.math.Vec3.new(
+            (yaw_scale * lateral_alignment) / steering_scale * blend,
+            blend * 0.0,
+            lateral_scale * FRONT_LATERAL_SCALE * side_alignment * side_scale * yaw_damping / speed_divisor * blend,
+        )
+        rear_force = engine.math.Vec3.new(
+            lateral_alignment * -1.0 * yaw_scale / steering_scale * blend,
+            blend * 0.0,
+            lateral_scale * side_alignment * side_scale * yaw_damping / speed_divisor * blend,
+        )
+    }
+    for index in 0..geometry.wheels.len() {
+        let brk = vehicle.controls.brake > PEDAL_THRESHOLD
+        let slipping = vehicle.wheels[index].slipping != 0
+        let anchor = geometry.wheels[index].anchor
+        if index <= 1 && !brk && slipping {
+            body_add_local_force_at(mut dyna, step, front_force, anchor)
+        }
+        if index >= 2 && index <= 3 && !brk && slipping {
+            body_add_local_force_at(mut dyna, step, rear_force, anchor)
+        }
+    }
+}

@@ -8,14 +8,12 @@ repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
 publish = false
-description = "Golden traces: the per-tick state an engine must reproduce bit for bit, and the check against them"
+description = "Thin Rust FFI bridge to Blood trace package"
 
 [dependencies]
-serde = { version = "1", features = ["derive"] }
-tempfile = "3"
-zstd = "0.14"
-gearbox-engine = { path = "../engine", features = ["serde"] }
-gearbox-run = { path = "../run" }
+anyhow = "1"
+gearbox-engine = { path = "../engine" }
+gearbox-ffi = { path = "../ffi" }
 gearbox-world = { path = "../world" }
 
 [lints]

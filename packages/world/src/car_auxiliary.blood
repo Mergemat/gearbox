@@ -1,0 +1,106 @@
+namespace world.car
+
+pub struct Auxiliary {
+    pub visual: engine.vehicle.VisModel = engine.vehicle.VisModel {},
+    pub shared: engine.vehicle.VisShared = engine.vehicle.VisShared {},
+    pub geometry: engine.vehicle.VisGeom = engine.vehicle.VisGeom {},
+    pub groups: Vec<Vec<u32>> = [],
+    pub materials: Vec<engine.vehicle.SurfaceMaterial> = [],
+    pub material_slots: [u32; 80] = [0u32; 80],
+}
+
+fn check_curve(source: engine.curve.Curve) -> engine.curve.Curve fails { world.Error } {
+    if (source.flags & engine.curve.CURVE_SPLINE) != 0 {
+        fail world.Error.new("unsupported spline car auxiliary curve")
+    }
+    source.clone()
+}
+
+pub fn build_auxiliary(source: packs.car_aux.Aux) -> Auxiliary fails { world.Error } {
+    if source.curves.len() != 4 {
+        fail world.Error.new("unsupported car visual curve count")
+    }
+    let visual = engine.vehicle.VisModel {
+        wheel_impact_max: source.wheel_impact_max,
+        wheel_impact_min: source.wheel_impact_min,
+        body_impact_max: source.body_impact_max,
+        body_impact_min: source.body_impact_min,
+    }
+    let shared = build_shared(source)?
+    let geometry = engine.vehicle.VisGeom { impact_event_threshold: 20.0 }
+    let (materials, material_slots) = build_materials(source)?
+    Auxiliary {
+        visual,
+        shared,
+        geometry,
+        groups: source.groups.clone(),
+        materials,
+        material_slots,
+    }
+}
+
+fn build_shared(source: packs.car_aux.Aux) -> engine.vehicle.VisShared fails { world.Error } {
+    for ids in source.groups {
+        for id in ids {
+            if id >= 80 {
+                fail world.Error.new("unsupported material group surface id")
+            }
+        }
+    }
+    engine.vehicle.VisShared {
+        spring_drive_limit: 10.0,
+        spring_drive_scale: 15.0,
+        spring_value_limit: 0.3,
+        spring_stiffness: 150.0,
+        spring_damping: 15.0,
+        impact_delays: source.times,
+        wheel_response: check_curve(source.curves[0])?,
+        steering_response: check_curve(source.curves[2])?,
+    }
+}
+
+fn build_materials(source: packs.car_aux.Aux) -> (Vec<engine.vehicle.SurfaceMaterial>, [u32; 80]) fails { world.Error } {
+    let materials: Vec<engine.vehicle.SurfaceMaterial> = []
+    let slots: [Option<u32>; 80] = [.None; 80]
+    for mat in source.materials {
+        let idx = mat.index.to_u64()
+        if idx >= 80 {
+            fail world.Error.new("unsupported car surface id ${mat.index}")
+        }
+        let val = mat.clone()
+        val.thrust_by_speed = check_curve(mat.thrust_by_speed)?
+        val.steering_angle_by_speed = check_curve(mat.steering_angle_by_speed)?
+        val.steering_by_speed = check_curve(mat.steering_by_speed)?
+        val.grip_by_immersion = check_curve(mat.grip_by_immersion)?
+        val.thrust_by_alignment = check_curve(mat.thrust_by_alignment)?
+        slots[idx] = .Some(materials.len().to_u32())
+        materials.push(move val)
+    }
+    let parents: [(u64, u64); 6] = [(56, 7), (58, 7), (57, 26), (59, 26), (60, 29), (61, 29)]
+    for i in 0..6u64 {
+        let (dest, par) = parents[i]
+        if slots[dest].is_none() {
+            slots[dest] = slots[par]
+        }
+    }
+    let .Some(default_slot) = slots[0] else {
+        fail world.Error.new("car materials missing default surface zero")
+    }
+    let ordered: Vec<engine.vehicle.SurfaceMaterial> = []
+    let remapped: Map<u32, u32> = Map.new()
+    let out_slots: [u32; 80] = [0u32; 80]
+    for i in 0..80u64 {
+        let slot = slots[i] ?? default_slot
+        let mapped: u32 = match remapped.lookup(slot) {
+            .Some(v) => v,
+            .None => {
+                let index = ordered.len().to_u32()
+                ordered.push(materials[slot.to_u64()].clone())
+                remapped.insert(slot, index)
+                index
+            },
+        }
+        out_slots[i] = mapped
+    }
+    (ordered, out_slots)
+}

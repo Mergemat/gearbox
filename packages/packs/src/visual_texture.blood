@@ -1,0 +1,1235 @@
+namespace packs.visual
+
+@derive(Copy, Eq, Hash, Show)
+pub enum DdsFormat {
+    BC1Unorm,
+    BC1UnormSrgb,
+    BC2Unorm,
+    BC2UnormSrgb,
+    BC3Unorm,
+    BC3UnormSrgb,
+    BC4Unorm,
+    BC4Snorm,
+    BC5RgUnorm,
+    BC5RgSnorm,
+    BC7Unorm,
+    BC7UnormSrgb,
+    B8G8R8A8Unorm,
+    B8G8R8A8UnormSrgb,
+    B8G8R8X8Unorm,
+    B8G8R8X8UnormSrgb,
+    R8G8B8A8Unorm,
+    R8G8B8A8UnormSrgb,
+    R8G8B8X8Unorm,
+    R8G8Unorm,
+    R8Unorm,
+}
+
+@derive(Eq)
+pub enum TextureData {
+    Dds {
+        format: DdsFormat,
+        mipmaps: u32,
+        layers: u32,
+        depth: u32,
+        blocks: Vec<u8>,
+    },
+    Encoded {
+        format: image.Format,
+        file: Vec<u8>,
+    },
+}
+
+@derive(Eq)
+pub struct Texture {
+    pub name: str,
+    pub width: u32,
+    pub height: u32,
+    pub data: TextureData,
+}
+
+fn read_u16_le(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1].to_u16() << 8)
+}
+
+fn read_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1].to_u32() << 8)
+        | (b[off + 2].to_u32() << 16)
+        | (b[off + 3].to_u32() << 24)
+}
+
+fn read_u64_le(b: [u8], off: u64) -> u64 {
+    let lo = read_u32_le(b, off).to_u64()
+    let hi = read_u32_le(b, off + 4).to_u64()
+    lo | (hi << 32)
+}
+
+fn fourcc(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    a.to_u32() | (b.to_u32() << 8) | (c.to_u32() << 16) | (d.to_u32() << 24)
+}
+
+fn dxgi_to_dds_format(dxgi: u32) -> DdsFormat fails { packs.Error } {
+    match dxgi {
+        70 | 71 => .BC1Unorm,
+        72 => .BC1UnormSrgb,
+        73 | 74 => .BC2Unorm,
+        75 => .BC2UnormSrgb,
+        76 | 77 => .BC3Unorm,
+        78 => .BC3UnormSrgb,
+        79 | 80 => .BC4Unorm,
+        81 => .BC4Snorm,
+        82 | 83 => .BC5RgUnorm,
+        84 => .BC5RgSnorm,
+        97 | 98 => .BC7Unorm,
+        99 => .BC7UnormSrgb,
+        87 | 90 => .B8G8R8A8Unorm,
+        91 => .B8G8R8A8UnormSrgb,
+        88 | 92 => .B8G8R8X8Unorm,
+        93 => .B8G8R8X8UnormSrgb,
+        27 | 28 => .R8G8B8A8Unorm,
+        29 => .R8G8B8A8UnormSrgb,
+        48 | 49 => .R8G8Unorm,
+        60 | 61 => .R8Unorm,
+        _ => fail packs.err("unsupported DDS DXGI format $dxgi"),
+    }
+}
+
+fn legacy_pixel_format(
+    pf_flags: u32,
+    cc: u32,
+    bit_count: u32,
+    r_mask: u32,
+    g_mask: u32,
+    b_mask: u32,
+    a_mask: u32,
+) -> DdsFormat fails { packs.Error } {
+    if (pf_flags & 0x4) != 0 {
+        // DDPF_FOURCC
+        if cc == fourcc(0x44, 0x58, 0x54, 0x31) {
+            return .BC1Unorm // DXT1
+        }
+        if cc == fourcc(0x44, 0x58, 0x54, 0x32) || cc == fourcc(0x44, 0x58, 0x54, 0x33) {
+            return .BC2Unorm // DXT2 / DXT3
+        }
+        if cc == fourcc(0x44, 0x58, 0x54, 0x34) || cc == fourcc(0x44, 0x58, 0x54, 0x35) {
+            return .BC3Unorm // DXT4 / DXT5
+        }
+        if cc == fourcc(0x41, 0x54, 0x49, 0x31) || cc == fourcc(0x42, 0x43, 0x34, 0x55) {
+            return .BC4Unorm // ATI1 / BC4U
+        }
+        if cc == fourcc(0x42, 0x43, 0x34, 0x53) {
+            return .BC4Snorm // BC4S
+        }
+        if cc == fourcc(0x41, 0x54, 0x49, 0x32) || cc == fourcc(0x42, 0x43, 0x35, 0x55) {
+            return .BC5RgUnorm // ATI2 / BC5U
+        }
+        if cc == fourcc(0x42, 0x43, 0x35, 0x53) {
+            return .BC5RgSnorm // BC5S
+        }
+        fail packs.err("unsupported DDS FourCC $cc")
+    }
+    if (pf_flags & 0x40) != 0 {
+        // DDPF_RGB
+        if bit_count == 32 {
+            if r_mask == 0x00ff_0000 && g_mask == 0x0000_ff00 && b_mask == 0x0000_00ff {
+                if a_mask == 0xff00_0000 {
+                    return .B8G8R8A8Unorm
+                }
+                if a_mask == 0 {
+                    return .B8G8R8X8Unorm
+                }
+            }
+            if r_mask == 0x0000_00ff && g_mask == 0x0000_ff00 && b_mask == 0x00ff_0000 {
+                if a_mask == 0xff00_0000 {
+                    return .R8G8B8A8Unorm
+                }
+                if a_mask == 0 {
+                    return .R8G8B8X8Unorm
+                }
+            }
+        } else if bit_count == 16 && r_mask == 0x00ff && g_mask == 0xff00 && b_mask == 0 && a_mask == 0 {
+            return .R8G8Unorm
+        } else if bit_count == 8 && r_mask == 0x00ff && g_mask == 0 && b_mask == 0 && a_mask == 0 {
+            return .R8Unorm
+        }
+    }
+    if (pf_flags & 0x20000) != 0 || (pf_flags & 0x2) != 0 {
+        // DDPF_LUMINANCE or DDPF_ALPHA
+        if bit_count == 8 {
+            return .R8Unorm
+        }
+        if bit_count == 16 && r_mask == 0x00ff && a_mask == 0xff00 {
+            return .R8G8Unorm
+        }
+    }
+    fail packs.err("unsupported DDS pixel format flags=$pf_flags bpp=$bit_count")
+}
+
+fn parse_dds(name: str, bytes: [u8]) -> Texture fails { packs.Error } {
+    if bytes.len() < 128 {
+        fail packs.err("DDS file too short: ${bytes.len()} bytes")
+    }
+    if bytes[0] != 0x44 || bytes[1] != 0x44 || bytes[2] != 0x53 || bytes[3] != 0x20 {
+        fail packs.err("invalid DDS magic")
+    }
+    let header_size = read_u32_le(bytes, 4)
+    if header_size != 124 {
+        fail packs.err("invalid DDS header size $header_size")
+    }
+    let flags = read_u32_le(bytes, 8)
+    let height = read_u32_le(bytes, 12)
+    let width = read_u32_le(bytes, 16)
+    let raw_depth = read_u32_le(bytes, 24)
+    let raw_mips = read_u32_le(bytes, 28)
+    let pf_size = read_u32_le(bytes, 76)
+    if pf_size != 32 {
+        fail packs.err("invalid DDS pixel format size $pf_size")
+    }
+    let pf_flags = read_u32_le(bytes, 80)
+    let cc = read_u32_le(bytes, 84)
+    let bit_count = read_u32_le(bytes, 88)
+    let r_mask = read_u32_le(bytes, 92)
+    let g_mask = read_u32_le(bytes, 96)
+    let b_mask = read_u32_le(bytes, 100)
+    let a_mask = read_u32_le(bytes, 104)
+    let caps2 = read_u32_le(bytes, 112)
+
+    let mipmaps: u32 = if (flags & 0x20000) != 0 && raw_mips > 0 { raw_mips } else { 1 }
+    let depth: u32 = if (flags & 0x800000) != 0 && raw_depth > 0 { raw_depth } else { 1 }
+    let layers: u32 = 1
+    let data_offset: u64 = 128
+    let format: DdsFormat = DdsFormat.BC1Unorm
+
+    if (pf_flags & 0x4) != 0 && cc == fourcc(0x44, 0x58, 0x31, 0x30) {
+        // DX10 extended header
+        if bytes.len() < 148 {
+            fail packs.err("DDS DX10 header truncated")
+        }
+        let dxgi = read_u32_le(bytes, 128)
+        let dim = read_u32_le(bytes, 132)
+        let misc = read_u32_le(bytes, 136)
+        let array_size = read_u32_le(bytes, 140)
+        format = dxgi_to_dds_format(dxgi)?
+        let base_layers: u32 = if array_size > 0 { array_size } else { 1 }
+        if (misc & 0x4) != 0 {
+            layers = base_layers * 6
+        } else {
+            layers = base_layers
+        }
+        if dim != 4 {
+            depth = 1
+        }
+        data_offset = 148
+    } else {
+        format = legacy_pixel_format(pf_flags, cc, bit_count, r_mask, g_mask, b_mask, a_mask)?
+        if (caps2 & 0x200) != 0 {
+            // Cubemap
+            let faces: u32 = 0
+            let face_bits = (caps2 >> 10) & 0x3F
+            for bit in 0..6u32 {
+                if ((face_bits >> bit) & 1) != 0 {
+                    faces = faces + 1
+                }
+            }
+            if faces > 0 {
+                layers = faces
+            }
+        }
+    }
+
+    let blocks = bytes[data_offset..bytes.len()].to_vec()
+    Texture {
+        name: name.clone(),
+        width,
+        height,
+        data: TextureData.Dds {
+            format,
+            mipmaps,
+            layers,
+            depth,
+            blocks,
+        },
+    }
+}
+
+fn snorm8_to_unorm8(x: u8) -> u8 {
+    if x < 128 {
+        x + 128
+    } else if x == 128 {
+        0
+    } else {
+        x - 129
+    }
+}
+
+fn decode_color_block(block: [u8], off: u64, only_opaque: bool) -> [[u8; 4]; 16] {
+    let c0 = read_u16_le(block, off)
+    let c1 = read_u16_le(block, off + 2)
+    let r0 = ((c0 >> 11) & 0x1F).to_u32()
+    let g0 = ((c0 >> 5) & 0x3F).to_u32()
+    let b0 = (c0 & 0x1F).to_u32()
+    let r1 = ((c1 >> 11) & 0x1F).to_u32()
+    let g1 = ((c1 >> 5) & 0x3F).to_u32()
+    let b1 = (c1 & 0x1F).to_u32()
+
+    let pal: [[u8; 4]; 4] = [[0u8; 4]; 4]
+    pal[0] = [
+        ((r0 * 527 + 23) >> 6).to_u8(),
+        ((g0 * 259 + 33) >> 6).to_u8(),
+        ((b0 * 527 + 23) >> 6).to_u8(),
+        255u8,
+    ]
+    pal[1] = [
+        ((r1 * 527 + 23) >> 6).to_u8(),
+        ((g1 * 259 + 33) >> 6).to_u8(),
+        ((b1 * 527 + 23) >> 6).to_u8(),
+        255u8,
+    ]
+    if c0 > c1 || only_opaque {
+        pal[2] = [
+            (((2 * r0 + r1) * 351 + 61) >> 7).to_u8(),
+            (((2 * g0 + g1) * 2763 + 1039) >> 11).to_u8(),
+            (((2 * b0 + b1) * 351 + 61) >> 7).to_u8(),
+            255u8,
+        ]
+        pal[3] = [
+            (((r0 + 2 * r1) * 351 + 61) >> 7).to_u8(),
+            (((g0 + 2 * g1) * 2763 + 1039) >> 11).to_u8(),
+            (((b0 + 2 * b1) * 351 + 61) >> 7).to_u8(),
+            255u8,
+        ]
+    } else {
+        pal[2] = [
+            (((r0 + r1) * 1053 + 125) >> 8).to_u8(),
+            (((g0 + g1) * 4145 + 1019) >> 11).to_u8(),
+            (((b0 + b1) * 1053 + 125) >> 8).to_u8(),
+            255u8,
+        ]
+        pal[3] = [0u8, 0u8, 0u8, 0u8]
+    }
+
+    let indices = read_u32_le(block, off + 4)
+    let out: [[u8; 4]; 16] = [[0u8; 4]; 16]
+    for i in 0..16u64 {
+        let idx = (indices & 3).to_u64()
+        out[i] = pal[idx]
+        indices = indices >> 2
+    }
+    out
+}
+
+fn decode_smooth_alpha(block: [u8], off: u64) -> [u8; 16] {
+    let a: [u32; 8] = [0u32; 8]
+    a[0] = block[off].to_u32()
+    a[1] = block[off + 1].to_u32()
+    if a[0] > a[1] {
+        a[2] = (6 * a[0] + a[1] + 1) / 7
+        a[3] = (5 * a[0] + 2 * a[1] + 1) / 7
+        a[4] = (4 * a[0] + 3 * a[1] + 1) / 7
+        a[5] = (3 * a[0] + 4 * a[1] + 1) / 7
+        a[6] = (2 * a[0] + 5 * a[1] + 1) / 7
+        a[7] = (a[0] + 6 * a[1] + 1) / 7
+    } else {
+        a[2] = (4 * a[0] + a[1] + 1) / 5
+        a[3] = (3 * a[0] + 2 * a[1] + 1) / 5
+        a[4] = (2 * a[0] + 3 * a[1] + 1) / 5
+        a[5] = (a[0] + 4 * a[1] + 1) / 5
+        a[6] = 0
+        a[7] = 255
+    }
+    let indices = read_u64_le(block, off) >> 16
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 {
+        out[i] = a[indices & 7].to_u8()
+        indices = indices >> 3
+    }
+    out
+}
+
+@overflow(wrap)
+fn decode_bc4_channel(block: [u8], off: u64, is_signed: bool) -> [u8; 16] {
+    let alpha: [i32; 8] = [0i32; 8]
+    let w4: [i32; 4] = [13107, 26215, 39321, 52429]
+    let w6: [i32; 6] = [9363, 18724, 28086, 37450, 46812, 56173]
+    if is_signed {
+        alpha[0] = block[off].to_i8().to_i32()
+        alpha[1] = block[off + 1].to_i8().to_i32()
+        if alpha[0] < -127 {
+            alpha[0] = -127
+        }
+        if alpha[1] < -127 {
+            alpha[1] = -127
+        }
+    } else {
+        alpha[0] = block[off].to_i32()
+        alpha[1] = block[off + 1].to_i32()
+    }
+    if alpha[0] > alpha[1] {
+        alpha[2] = (w6[5] * alpha[0] + w6[0] * alpha[1] + 32768) >> 16
+        alpha[3] = (w6[4] * alpha[0] + w6[1] * alpha[1] + 32768) >> 16
+        alpha[4] = (w6[3] * alpha[0] + w6[2] * alpha[1] + 32768) >> 16
+        alpha[5] = (w6[2] * alpha[0] + w6[3] * alpha[1] + 32768) >> 16
+        alpha[6] = (w6[1] * alpha[0] + w6[4] * alpha[1] + 32768) >> 16
+        alpha[7] = (w6[0] * alpha[0] + w6[5] * alpha[1] + 32768) >> 16
+    } else {
+        alpha[2] = (w4[3] * alpha[0] + w4[0] * alpha[1] + 32768) >> 16
+        alpha[3] = (w4[2] * alpha[0] + w4[1] * alpha[1] + 32768) >> 16
+        alpha[4] = (w4[1] * alpha[0] + w4[2] * alpha[1] + 32768) >> 16
+        alpha[5] = (w4[0] * alpha[0] + w4[3] * alpha[1] + 32768) >> 16
+        alpha[6] = if is_signed { -127 } else { 0 }
+        alpha[7] = if is_signed { 127 } else { 255 }
+    }
+    let indices = read_u64_le(block, off) >> 16
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 {
+        let raw = (alpha[indices & 7] & 0xFF).to_u8()
+        out[i] = if is_signed { snorm8_to_unorm8(raw) } else { raw }
+        indices = indices >> 3
+    }
+    out
+}
+
+fn decode_bc1_block(block: [u8], off: u64) -> [[u8; 4]; 16] {
+    decode_color_block(block, off, false)
+}
+
+fn decode_bc2_block(block: [u8], off: u64) -> [[u8; 4]; 16] {
+    let out = decode_color_block(block, off + 8, true)
+    for row in 0..4u64 {
+        let a_row = read_u16_le(block, off + row * 2)
+        for col in 0..4u64 {
+            let a4 = ((a_row >> (4 * col.to_u16())) & 0xF).to_u8()
+            out[row * 4 + col][3] = a4 * 17
+        }
+    }
+    out
+}
+
+fn decode_bc3_block(block: [u8], off: u64) -> [[u8; 4]; 16] {
+    let a = decode_smooth_alpha(block, off)
+    let out = decode_color_block(block, off + 8, true)
+    for i in 0..16u64 {
+        out[i][3] = a[i]
+    }
+    out
+}
+
+fn decode_bc4_block(block: [u8], off: u64, is_signed: bool) -> [[u8; 4]; 16] {
+    let r = decode_bc4_channel(block, off, is_signed)
+    let out: [[u8; 4]; 16] = [[0u8; 4]; 16]
+    for i in 0..16u64 {
+        let v = r[i]
+        out[i] = [v, v, v, 255u8]
+    }
+    out
+}
+
+fn decode_bc5_block(block: [u8], off: u64, is_signed: bool) -> [[u8; 4]; 16] {
+    let r = decode_bc4_channel(block, off, is_signed)
+    let g = decode_bc4_channel(block, off + 8, is_signed)
+    let b: u8 = if is_signed { snorm8_to_unorm8(0u8) } else { 0u8 }
+    let out: [[u8; 4]; 16] = [[0u8; 4]; 16]
+    for i in 0..16u64 {
+        out[i] = [r[i], g[i], b, 255u8]
+    }
+    out
+}
+
+// BC7 (all 8 modes: 0..7)
+const BC7_COLOR_BITS: [u32; 8] = [4, 6, 5, 7, 5, 7, 7, 5]
+const BC7_ALPHA_BITS: [u32; 8] = [0, 0, 0, 0, 6, 8, 7, 5]
+const BC7_WEIGHT2: [u32; 4] = [0, 21, 43, 64]
+const BC7_WEIGHT3: [u32; 8] = [0, 9, 18, 27, 37, 46, 55, 64]
+const BC7_WEIGHT4: [u32; 16] = [0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64]
+
+// Khronos / D3D11 BC7 partition tables (bit 7 = 128 marks the anchor texel for its subset).
+const BC7_PART2: [[u8; 16]; 64] = [
+    [128, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 129],
+    [128, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 129],
+    [128, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 129],
+    [128, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 1, 1, 129],
+    [128, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 129],
+    [128, 0, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 129],
+    [128, 0, 0, 1, 0, 0, 1, 1, 0, 1, 1, 1, 1, 1, 1, 129],
+    [128, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 1, 0, 1, 1, 129],
+    [128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 129],
+    [128, 0, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 129],
+    [128, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 1, 1, 1, 1, 129],
+    [128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 129],
+    [128, 0, 0, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 129],
+    [128, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 129],
+    [128, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 129],
+    [128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 129],
+    [128, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 0, 1, 1, 1, 129],
+    [128, 1, 129, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+    [128, 0, 0, 0, 0, 0, 0, 0, 129, 0, 0, 0, 1, 1, 1, 0],
+    [128, 1, 129, 1, 0, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0],
+    [128, 0, 129, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+    [128, 0, 0, 0, 1, 0, 0, 0, 129, 1, 0, 0, 1, 1, 1, 0],
+    [128, 0, 0, 0, 0, 0, 0, 0, 129, 0, 0, 0, 1, 1, 0, 0],
+    [128, 1, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 0, 129],
+    [128, 0, 129, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0],
+    [128, 0, 0, 0, 1, 0, 0, 0, 129, 0, 0, 0, 1, 1, 0, 0],
+    [128, 1, 129, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0],
+    [128, 0, 129, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 1, 0, 0],
+    [128, 0, 0, 1, 0, 1, 1, 1, 129, 1, 1, 0, 1, 0, 0, 0],
+    [128, 0, 0, 0, 1, 1, 1, 1, 129, 1, 1, 1, 0, 0, 0, 0],
+    [128, 1, 129, 1, 0, 0, 0, 1, 1, 0, 0, 0, 1, 1, 1, 0],
+    [128, 0, 129, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 1, 0, 0],
+    [128, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 129],
+    [128, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 129],
+    [128, 1, 0, 1, 1, 0, 129, 0, 0, 1, 0, 1, 1, 0, 1, 0],
+    [128, 0, 1, 1, 0, 0, 1, 1, 129, 1, 0, 0, 1, 1, 0, 0],
+    [128, 0, 129, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0],
+    [128, 1, 0, 1, 0, 1, 0, 1, 129, 0, 1, 0, 1, 0, 1, 0],
+    [128, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 129],
+    [128, 1, 0, 1, 1, 0, 1, 0, 1, 0, 1, 0, 0, 1, 0, 129],
+    [128, 1, 129, 1, 0, 0, 1, 1, 1, 1, 0, 0, 1, 1, 1, 0],
+    [128, 0, 0, 1, 0, 0, 1, 1, 129, 1, 0, 0, 1, 0, 0, 0],
+    [128, 0, 129, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 1, 0, 0],
+    [128, 0, 129, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 0, 0],
+    [128, 1, 129, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 1, 0],
+    [128, 0, 1, 1, 1, 1, 0, 0, 1, 1, 0, 0, 0, 0, 1, 129],
+    [128, 1, 1, 0, 0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 0, 129],
+    [128, 0, 0, 0, 0, 1, 129, 0, 0, 1, 1, 0, 0, 0, 0, 0],
+    [128, 1, 0, 0, 1, 1, 129, 0, 0, 1, 0, 0, 0, 0, 0, 0],
+    [128, 0, 129, 0, 0, 1, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0],
+    [128, 0, 0, 0, 0, 0, 129, 0, 0, 1, 1, 1, 0, 0, 1, 0],
+    [128, 0, 0, 0, 0, 1, 0, 0, 129, 1, 1, 0, 0, 1, 0, 0],
+    [128, 1, 1, 0, 1, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 129],
+    [128, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 0, 1, 0, 0, 129],
+    [128, 1, 129, 0, 0, 0, 1, 1, 1, 0, 0, 1, 1, 1, 0, 0],
+    [128, 0, 129, 1, 1, 0, 0, 1, 1, 1, 0, 0, 0, 1, 1, 0],
+    [128, 1, 1, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 0, 0, 129],
+    [128, 1, 1, 0, 0, 0, 1, 1, 0, 0, 1, 1, 1, 0, 0, 129],
+    [128, 1, 1, 1, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 129],
+    [128, 0, 0, 1, 1, 0, 0, 0, 1, 1, 1, 0, 0, 1, 1, 129],
+    [128, 0, 0, 0, 1, 1, 1, 1, 0, 0, 1, 1, 0, 0, 1, 129],
+    [128, 0, 129, 1, 0, 0, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0],
+    [128, 0, 129, 0, 0, 0, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0],
+    [128, 1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 0, 1, 1, 129],
+]
+
+const BC7_PART3: [[u8; 16]; 64] = [
+    [128, 0, 1, 129, 0, 0, 1, 1, 0, 2, 2, 1, 2, 2, 2, 130],
+    [128, 0, 0, 129, 0, 0, 1, 1, 130, 2, 1, 1, 2, 2, 2, 1],
+    [128, 0, 0, 0, 2, 0, 0, 1, 130, 2, 1, 1, 2, 2, 1, 129],
+    [128, 2, 2, 130, 0, 0, 2, 2, 0, 0, 1, 1, 0, 1, 1, 129],
+    [128, 0, 0, 0, 0, 0, 0, 0, 129, 1, 2, 2, 1, 1, 2, 130],
+    [128, 0, 1, 129, 0, 0, 1, 1, 0, 0, 2, 2, 0, 0, 2, 130],
+    [128, 0, 2, 130, 0, 0, 2, 2, 1, 1, 1, 1, 1, 1, 1, 129],
+    [128, 0, 1, 1, 0, 0, 1, 1, 130, 2, 1, 1, 2, 2, 1, 129],
+    [128, 0, 0, 0, 0, 0, 0, 0, 129, 1, 1, 1, 2, 2, 2, 130],
+    [128, 0, 0, 0, 1, 1, 1, 1, 129, 1, 1, 1, 2, 2, 2, 130],
+    [128, 0, 0, 0, 1, 1, 129, 1, 2, 2, 2, 2, 2, 2, 2, 130],
+    [128, 0, 1, 2, 0, 0, 129, 2, 0, 0, 1, 2, 0, 0, 1, 130],
+    [128, 1, 1, 2, 0, 1, 129, 2, 0, 1, 1, 2, 0, 1, 1, 130],
+    [128, 1, 2, 2, 0, 129, 2, 2, 0, 1, 2, 2, 0, 1, 2, 130],
+    [128, 0, 1, 129, 0, 1, 1, 2, 1, 1, 2, 2, 1, 2, 2, 130],
+    [128, 0, 1, 129, 2, 0, 0, 1, 130, 2, 0, 0, 2, 2, 2, 0],
+    [128, 0, 0, 129, 0, 0, 1, 1, 0, 1, 1, 2, 1, 1, 2, 130],
+    [128, 1, 1, 129, 0, 0, 1, 1, 130, 0, 0, 1, 2, 2, 0, 0],
+    [128, 0, 0, 0, 1, 1, 2, 2, 129, 1, 2, 2, 1, 1, 2, 130],
+    [128, 0, 2, 130, 0, 0, 2, 2, 0, 0, 2, 2, 1, 1, 1, 129],
+    [128, 1, 1, 129, 0, 1, 1, 1, 0, 2, 2, 2, 0, 2, 2, 130],
+    [128, 0, 0, 129, 0, 0, 0, 1, 130, 2, 2, 1, 2, 2, 2, 1],
+    [128, 0, 0, 0, 0, 0, 129, 1, 0, 1, 2, 2, 0, 1, 2, 130],
+    [128, 0, 0, 0, 1, 1, 0, 0, 130, 2, 129, 0, 2, 2, 1, 0],
+    [128, 1, 2, 130, 0, 129, 2, 2, 0, 0, 1, 1, 0, 0, 0, 0],
+    [128, 0, 1, 2, 0, 0, 1, 2, 129, 1, 2, 2, 2, 2, 2, 130],
+    [128, 1, 1, 0, 1, 2, 130, 1, 129, 2, 2, 1, 0, 1, 1, 0],
+    [128, 0, 0, 0, 0, 1, 129, 0, 1, 2, 130, 1, 1, 2, 2, 1],
+    [128, 0, 2, 2, 1, 1, 0, 2, 129, 1, 0, 2, 0, 0, 2, 130],
+    [128, 1, 1, 0, 0, 129, 1, 0, 2, 0, 0, 2, 2, 2, 2, 130],
+    [128, 0, 1, 1, 0, 1, 2, 2, 0, 1, 130, 2, 0, 0, 1, 129],
+    [128, 0, 0, 0, 2, 0, 0, 0, 130, 2, 1, 1, 2, 2, 2, 129],
+    [128, 0, 0, 0, 0, 0, 0, 2, 129, 1, 2, 2, 1, 2, 2, 130],
+    [128, 2, 2, 130, 0, 0, 2, 2, 0, 0, 1, 2, 0, 0, 1, 129],
+    [128, 0, 1, 129, 0, 0, 1, 2, 0, 0, 2, 2, 0, 2, 2, 130],
+    [128, 1, 2, 0, 0, 129, 2, 0, 0, 1, 130, 0, 0, 1, 2, 0],
+    [128, 0, 0, 0, 1, 1, 129, 1, 2, 2, 130, 2, 0, 0, 0, 0],
+    [128, 1, 2, 0, 1, 2, 0, 1, 130, 0, 129, 2, 0, 1, 2, 0],
+    [128, 1, 2, 0, 2, 0, 1, 2, 129, 130, 0, 1, 0, 1, 2, 0],
+    [128, 0, 1, 1, 2, 2, 0, 0, 1, 1, 130, 2, 0, 0, 1, 129],
+    [128, 0, 1, 1, 1, 1, 130, 2, 2, 2, 0, 0, 0, 0, 1, 129],
+    [128, 1, 0, 129, 0, 1, 0, 1, 2, 2, 2, 2, 2, 2, 2, 130],
+    [128, 0, 0, 0, 0, 0, 0, 0, 130, 1, 2, 1, 2, 1, 2, 129],
+    [128, 0, 2, 2, 1, 129, 2, 2, 0, 0, 2, 2, 1, 1, 2, 130],
+    [128, 0, 2, 130, 0, 0, 1, 1, 0, 0, 2, 2, 0, 0, 1, 129],
+    [128, 2, 2, 0, 1, 2, 130, 1, 0, 2, 2, 0, 1, 2, 2, 129],
+    [128, 1, 0, 1, 2, 2, 130, 2, 2, 2, 2, 2, 0, 1, 0, 129],
+    [128, 0, 0, 0, 2, 1, 2, 1, 130, 1, 2, 1, 2, 1, 2, 129],
+    [128, 1, 0, 129, 0, 1, 0, 1, 0, 1, 0, 1, 2, 2, 2, 130],
+    [128, 2, 2, 130, 0, 1, 1, 1, 0, 2, 2, 2, 0, 1, 1, 129],
+    [128, 0, 0, 2, 1, 129, 1, 2, 0, 0, 0, 2, 1, 1, 1, 130],
+    [128, 0, 0, 0, 2, 129, 1, 2, 2, 1, 1, 2, 2, 1, 1, 130],
+    [128, 2, 2, 2, 0, 129, 1, 1, 0, 1, 1, 1, 0, 2, 2, 130],
+    [128, 0, 0, 2, 1, 1, 1, 2, 129, 1, 1, 2, 0, 0, 0, 130],
+    [128, 1, 1, 0, 0, 129, 1, 0, 0, 1, 1, 0, 2, 2, 2, 130],
+    [128, 0, 0, 0, 0, 0, 0, 0, 2, 1, 129, 2, 2, 1, 1, 130],
+    [128, 1, 1, 0, 0, 129, 1, 0, 2, 2, 2, 2, 2, 2, 2, 130],
+    [128, 0, 2, 2, 0, 0, 1, 1, 0, 0, 129, 1, 0, 0, 2, 130],
+    [128, 0, 2, 2, 1, 1, 2, 2, 129, 1, 2, 2, 0, 0, 2, 130],
+    [128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 129, 1, 130],
+    [128, 0, 0, 130, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 129],
+    [128, 2, 2, 2, 1, 2, 2, 2, 0, 2, 2, 2, 129, 2, 2, 130],
+    [128, 1, 0, 129, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 130],
+    [128, 1, 1, 129, 2, 0, 1, 1, 130, 2, 0, 1, 2, 2, 2, 0],
+]
+
+struct BitStream128 {
+    lo: u64,
+    hi: u64,
+}
+
+fn BitStream128.read_bit(mut s: BitStream128) -> u32 {
+    let bit = (s.lo & 1).to_u32()
+    s.lo = (s.lo >> 1) | ((s.hi & 1) << 63)
+    s.hi = s.hi >> 1
+    bit
+}
+
+fn BitStream128.read_bits(mut s: BitStream128, count: u32) -> u32 {
+    if count == 0 {
+        return 0
+    }
+    let mask = (1u64 << count.to_u64()) - 1
+    let val = (s.lo & mask).to_u32()
+    let c = count.to_u64()
+    s.lo = (s.lo >> c) | (s.hi << (64 - c))
+    s.hi = s.hi >> c
+    val
+}
+
+fn bc7_interp(e0: u32, e1: u32, weight: u32) -> u8 {
+    (((64 - weight) * e0 + weight * e1 + 32) >> 6).to_u8()
+}
+
+fn bc7_weight(bits: u32, idx: u64) -> u32 {
+    if bits == 2 {
+        BC7_WEIGHT2[idx]
+    } else if bits == 3 {
+        BC7_WEIGHT3[idx]
+    } else {
+        BC7_WEIGHT4[idx]
+    }
+}
+
+fn decode_bc7_block(block: [u8], off: u64) -> [[u8; 4]; 16] {
+    let out: [[u8; 4]; 16] = [[0u8; 4]; 16]
+    let bs = BitStream128 {
+        lo: read_u64_le(block, off),
+        hi: read_u64_le(block, off + 8),
+    }
+    let mode: u64 = 0
+    while mode < 8 && bs.read_bit() == 0 {
+        mode = mode + 1
+    }
+    if mode >= 8 {
+        return out
+    }
+
+    let num_subsets: u64 = 1
+    let partition: u64 = 0
+    let rotation: u32 = 0
+    let idx_sel: u32 = 0
+    if mode == 0 || mode == 1 || mode == 2 || mode == 3 || mode == 7 {
+        num_subsets = if mode == 0 || mode == 2 { 3 } else { 2 }
+        partition = bs.read_bits(if mode == 0 { 4 } else { 6 }).to_u64()
+    }
+    let num_endpoints = num_subsets * 2
+    if mode == 4 || mode == 5 {
+        rotation = bs.read_bits(2)
+        if mode == 4 {
+            idx_sel = bs.read_bit()
+        }
+    }
+
+    let endpoints: [[u32; 4]; 6] = [[0u32; 4]; 6]
+    let cb = BC7_COLOR_BITS[mode]
+    let ab = BC7_ALPHA_BITS[mode]
+    for ch in 0..3u64 {
+        for ep in 0..num_endpoints {
+            endpoints[ep][ch] = bs.read_bits(cb)
+        }
+    }
+    if ab > 0 {
+        for ep in 0..num_endpoints {
+            endpoints[ep][3] = bs.read_bits(ab)
+        }
+    }
+
+    let has_pbits_mask: u32 = 0b1100_1011
+    let has_pbit = ((has_pbits_mask >> mode.to_u32()) & 1) != 0
+    if has_pbit {
+        for ep in 0..num_endpoints {
+            for ch in 0..4u64 {
+                endpoints[ep][ch] = endpoints[ep][ch] << 1
+            }
+        }
+        if mode == 1 {
+            let p0 = bs.read_bit()
+            let p1 = bs.read_bit()
+            for ch in 0..3u64 {
+                endpoints[0][ch] = endpoints[0][ch] | p0
+                endpoints[1][ch] = endpoints[1][ch] | p0
+                endpoints[2][ch] = endpoints[2][ch] | p1
+                endpoints[3][ch] = endpoints[3][ch] | p1
+            }
+        } else {
+            for ep in 0..num_endpoints {
+                let p = bs.read_bit()
+                for ch in 0..4u64 {
+                    endpoints[ep][ch] = endpoints[ep][ch] | p
+                }
+            }
+        }
+    }
+
+    let p_add: u32 = if has_pbit { 1 } else { 0 }
+    let c_prec = cb + p_add
+    let a_prec = ab + p_add
+    for ep in 0..num_endpoints {
+        for ch in 0..3u64 {
+            let v = endpoints[ep][ch] << (8 - c_prec)
+            endpoints[ep][ch] = v | (v >> c_prec)
+        }
+        if ab == 0 {
+            endpoints[ep][3] = 255
+        } else {
+            let v = endpoints[ep][3] << (8 - a_prec)
+            endpoints[ep][3] = v | (v >> a_prec)
+        }
+    }
+
+    let base_idx_bits: u32 = if mode == 0 || mode == 1 {
+        3
+    } else if mode == 6 {
+        4
+    } else {
+        2
+    }
+    let idx_bits2: u32 = if mode == 4 {
+        3
+    } else if mode == 5 {
+        2
+    } else {
+        0
+    }
+
+    let indices1: [u8; 16] = [0u8; 16]
+    for t in 0..16u64 {
+        let pval: u8 = if num_subsets == 1 {
+            if t == 0 { 128u8 } else { 0u8 }
+        } else if num_subsets == 2 {
+            BC7_PART2[partition][t]
+        } else {
+            BC7_PART3[partition][t]
+        }
+        let bits = if (pval & 0x80) != 0 { base_idx_bits - 1 } else { base_idx_bits }
+        indices1[t] = bs.read_bits(bits).to_u8()
+    }
+
+    for t in 0..16u64 {
+        let pval: u8 = if num_subsets == 1 {
+            0u8
+        } else if num_subsets == 2 {
+            BC7_PART2[partition][t]
+        } else {
+            BC7_PART3[partition][t]
+        }
+        let subset = (pval & 0x03).to_u64()
+        let e0 = endpoints[subset * 2]
+        let e1 = endpoints[subset * 2 + 1]
+        let w1 = bc7_weight(base_idx_bits, indices1[t].to_u64())
+
+        let r: u8 = 0
+        let g: u8 = 0
+        let b: u8 = 0
+        let a: u8 = 0
+        if idx_bits2 == 0 {
+            r = bc7_interp(e0[0], e1[0], w1)
+            g = bc7_interp(e0[1], e1[1], w1)
+            b = bc7_interp(e0[2], e1[2], w1)
+            a = bc7_interp(e0[3], e1[3], w1)
+        } else {
+            let bits2 = if t == 0 { idx_bits2 - 1 } else { idx_bits2 }
+            let idx2 = bs.read_bits(bits2).to_u64()
+            let w2 = bc7_weight(idx_bits2, idx2)
+            let wc = if idx_sel == 0 { w1 } else { w2 }
+            let wa = if idx_sel == 0 { w2 } else { w1 }
+            r = bc7_interp(e0[0], e1[0], wc)
+            g = bc7_interp(e0[1], e1[1], wc)
+            b = bc7_interp(e0[2], e1[2], wc)
+            a = bc7_interp(e0[3], e1[3], wa)
+        }
+
+        if rotation == 1 {
+            let tmp = a
+            a = r
+            r = tmp
+        } else if rotation == 2 {
+            let tmp = a
+            a = g
+            g = tmp
+        } else if rotation == 3 {
+            let tmp = a
+            a = b
+            b = tmp
+        }
+        out[t] = [r, g, b, a]
+    }
+    out
+}
+
+fn blit_block_4x4(
+    mut dst: Vec<u8>,
+    width: u64,
+    height: u64,
+    bx: u64,
+    by: u64,
+    pixels: [[u8; 4]; 16],
+) {
+    for py in 0..4u64 {
+        let y = by * 4 + py
+        if y >= height {
+            continue
+        }
+        for px in 0..4u64 {
+            let x = bx * 4 + px
+            if x >= width {
+                continue
+            }
+            let p = pixels[py * 4 + px]
+            let idx = (y * width + x) * 4
+            dst[idx] = p[0]
+            dst[idx + 1] = p[1]
+            dst[idx + 2] = p[2]
+            dst[idx + 3] = p[3]
+        }
+    }
+}
+
+fn decode_dds_rgba8(width: u32, height: u32, format: DdsFormat, blocks: [u8]) -> Vec<u8> fails { packs.Error } {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if w == 0 || h == 0 {
+        fail packs.err("DDS zero dimensions ${width}x${height}")
+    }
+    let out: Vec<u8> = Vec.filled(w * h * 4, 0u8)
+    match format {
+        .BC1Unorm | .BC1UnormSrgb
+        | .BC2Unorm | .BC2UnormSrgb
+        | .BC3Unorm | .BC3UnormSrgb
+        | .BC4Unorm | .BC4Snorm
+        | .BC5RgUnorm | .BC5RgSnorm
+        | .BC7Unorm | .BC7UnormSrgb => {
+            let bw = (w + 3) / 4
+            let bh = (h + 3) / 4
+            let bsize: u64 = match format {
+                .BC1Unorm | .BC1UnormSrgb | .BC4Unorm | .BC4Snorm => 8,
+                _ => 16,
+            }
+            let needed = bw * bh * bsize
+            if blocks.len() < needed {
+                fail packs.err("DDS mip0 payload truncated: have ${blocks.len()}, need $needed")
+            }
+            let off: u64 = 0
+            for by in 0..bh {
+                for bx in 0..bw {
+                    let px = match format {
+                        .BC1Unorm | .BC1UnormSrgb => decode_bc1_block(blocks, off),
+                        .BC2Unorm | .BC2UnormSrgb => decode_bc2_block(blocks, off),
+                        .BC3Unorm | .BC3UnormSrgb => decode_bc3_block(blocks, off),
+                        .BC4Unorm => decode_bc4_block(blocks, off, false),
+                        .BC4Snorm => decode_bc4_block(blocks, off, true),
+                        .BC5RgUnorm => decode_bc5_block(blocks, off, false),
+                        .BC5RgSnorm => decode_bc5_block(blocks, off, true),
+                        .BC7Unorm | .BC7UnormSrgb => decode_bc7_block(blocks, off),
+                        _ => [[0u8; 4]; 16],
+                    }
+                    blit_block_4x4(mut out, w, h, bx, by, px)
+                    off = off + bsize
+                }
+            }
+            out
+        },
+        .R8G8B8A8Unorm | .R8G8B8A8UnormSrgb => {
+            let needed = w * h * 4
+            if blocks.len() < needed {
+                fail packs.err("DDS RGBA8 payload truncated")
+            }
+            for i in 0..needed {
+                out[i] = blocks[i]
+            }
+            out
+        },
+        .R8G8B8X8Unorm => {
+            let needed = w * h * 4
+            if blocks.len() < needed {
+                fail packs.err("DDS RGBX8 payload truncated")
+            }
+            for i in 0..(w * h) {
+                let p = i * 4
+                out[p] = blocks[p]
+                out[p + 1] = blocks[p + 1]
+                out[p + 2] = blocks[p + 2]
+                out[p + 3] = 255u8
+            }
+            out
+        },
+        .B8G8R8A8Unorm | .B8G8R8A8UnormSrgb => {
+            let needed = w * h * 4
+            if blocks.len() < needed {
+                fail packs.err("DDS BGRA8 payload truncated")
+            }
+            for i in 0..(w * h) {
+                let p = i * 4
+                out[p] = blocks[p + 2]
+                out[p + 1] = blocks[p + 1]
+                out[p + 2] = blocks[p]
+                out[p + 3] = blocks[p + 3]
+            }
+            out
+        },
+        .B8G8R8X8Unorm | .B8G8R8X8UnormSrgb => {
+            let needed = w * h * 4
+            if blocks.len() < needed {
+                fail packs.err("DDS BGRX8 payload truncated")
+            }
+            for i in 0..(w * h) {
+                let p = i * 4
+                out[p] = blocks[p + 2]
+                out[p + 1] = blocks[p + 1]
+                out[p + 2] = blocks[p]
+                out[p + 3] = 255u8
+            }
+            out
+        },
+        .R8G8Unorm => {
+            let needed = w * h * 2
+            if blocks.len() < needed {
+                fail packs.err("DDS RG8 payload truncated")
+            }
+            for i in 0..(w * h) {
+                let p = i * 4
+                out[p] = blocks[i * 2]
+                out[p + 1] = blocks[i * 2 + 1]
+                out[p + 2] = 0u8
+                out[p + 3] = 255u8
+            }
+            out
+        },
+        .R8Unorm => {
+            let needed = w * h
+            if blocks.len() < needed {
+                fail packs.err("DDS R8 payload truncated")
+            }
+            for i in 0..(w * h) {
+                let p = i * 4
+                let v = blocks[i]
+                out[p] = v
+                out[p + 1] = v
+                out[p + 2] = v
+                out[p + 3] = 255u8
+            }
+            out
+        },
+    }
+}
+
+pub fn Texture.decode(name: str, move bytes: Vec<u8>) -> Texture fails { packs.Error } {
+    if bytes.len() >= 4 && bytes[0] == 0x44 && bytes[1] == 0x44 && bytes[2] == 0x53 && bytes[3] == 0x20 {
+        return parse_dds(name, bytes.view_of())?
+    }
+    let caps = image.Caps.default()
+    let .Some(hdr) = image.probe(bytes.view_of(), caps) else {
+        fail packs.err("unrecognized texture image format: $name")
+    }
+    if hdr.format != .Png && hdr.format != .Webp {
+        fail packs.err("texture image format ${hdr.format}")
+    }
+    Texture {
+        name: name.clone(),
+        width: hdr.w,
+        height: hdr.h,
+        data: TextureData.Encoded {
+            format: hdr.format,
+            file: move bytes,
+        },
+    }
+}
+
+pub fn Texture.rgba8(t: Texture) -> (u32, u32, Vec<u8>) fails { packs.Error } {
+    match t.data {
+        .Dds { format, mipmaps: _, layers: _, depth: _, blocks } => {
+            let pixels = decode_dds_rgba8(t.width, t.height, format, blocks.view_of())?
+            (t.width, t.height, pixels)
+        },
+        .Encoded { format: _, file } => {
+            let img = try {
+                image.decode(file.view_of(), image.Caps.default())?
+            } catch {
+                e => fail packs.err("image decode ${t.name}: $e"),
+            }
+            (img.w, img.h, img.pixels)
+        },
+    }
+}
+
+pub fn VisualCache.texture(
+    mut c: VisualCache,
+    path: str,
+) -> u64 needs { std.sys.Fs } fails { packs.Error } {
+    let key = norm(path)
+    if c.texture_ids.lookup(key) is .Some(i) {
+        return i
+    }
+    let bytes = c.read(path)?
+    let _ = c.files.remove(key)
+    let texture = Texture.decode(path, move bytes)?
+    let i = c.textures.len()
+    c.textures.push(move texture)
+    c.texture_ids.insert(key, i)
+    i
+}
+
+fn write_u32_le(mut dst: Vec<u8>, off: u64, val: u32) {
+    dst[off] = (val & 0xFF).to_u8()
+    dst[off + 1] = ((val >> 8) & 0xFF).to_u8()
+    dst[off + 2] = ((val >> 16) & 0xFF).to_u8()
+    dst[off + 3] = ((val >> 24) & 0xFF).to_u8()
+}
+
+test "bc1_dds_upload_payload_and_rgba_agree" {
+    let b: Vec<u8> = Vec.filled(136, 0u8)
+    b[0] = 0x44
+    b[1] = 0x44
+    b[2] = 0x53
+    b[3] = 0x20
+    write_u32_le(mut b, 4, 124)
+    write_u32_le(mut b, 8, 0x81007)
+    write_u32_le(mut b, 12, 4)
+    write_u32_le(mut b, 16, 4)
+    write_u32_le(mut b, 20, 8)
+    write_u32_le(mut b, 76, 32)
+    write_u32_le(mut b, 80, 4)
+    write_u32_le(mut b, 108, 0x1000)
+    // "DXT1"
+    b[84] = 0x44
+    b[85] = 0x58
+    b[86] = 0x54
+    b[87] = 0x31
+    // c0 = 0xf800 (pure red)
+    b[128] = 0x00
+    b[129] = 0xF8
+    let t = Texture.decode("fixture.dds", move b)?
+    assert t.width == 4 && t.height == 4
+    let .Dds { format, mipmaps: _, layers: _, depth: _, blocks } = t.data else {
+        assert false
+        return
+    }
+    assert format == .BC1Unorm
+    assert blocks[0] == 0 && blocks[1] == 248
+    let (w, h, pixels) = t.rgba8()?
+    assert w == 4 && h == 4 && pixels.len() == 64
+    for i in 0..16u64 {
+        assert pixels[i * 4] == 255
+        assert pixels[i * 4 + 1] == 0
+        assert pixels[i * 4 + 2] == 0
+        assert pixels[i * 4 + 3] == 255
+    }
+}
+
+test "bc3_dds_alpha_and_color_decode" {
+    let b: Vec<u8> = Vec.filled(144, 0u8)
+    b[0] = 0x44
+    b[1] = 0x44
+    b[2] = 0x53
+    b[3] = 0x20
+    write_u32_le(mut b, 4, 124)
+    write_u32_le(mut b, 8, 0x81007)
+    write_u32_le(mut b, 12, 4)
+    write_u32_le(mut b, 16, 4)
+    write_u32_le(mut b, 20, 16)
+    write_u32_le(mut b, 76, 32)
+    write_u32_le(mut b, 80, 4)
+    write_u32_le(mut b, 108, 0x1000)
+    // "DXT5"
+    b[84] = 0x44
+    b[85] = 0x58
+    b[86] = 0x54
+    b[87] = 0x35
+    // Alpha block: a0 = 128, a1 = 64, all indices = 0 -> alpha = 128
+    b[128] = 128
+    b[129] = 64
+    // Color block: c0 = 0x07e0 (pure green), c1 = 0x0000, all indices = 0
+    b[136] = 0xE0
+    b[137] = 0x07
+    let t = Texture.decode("bc3.dds", move b)?
+    let .Dds { format, mipmaps: _, layers: _, depth: _, blocks: _ } = t.data else {
+        assert false
+        return
+    }
+    assert format == .BC3Unorm
+    let (w, h, pixels) = t.rgba8()?
+    assert w == 4 && h == 4
+    for i in 0..16u64 {
+        assert pixels[i * 4] == 0
+        assert pixels[i * 4 + 1] == 255
+        assert pixels[i * 4 + 2] == 0
+        assert pixels[i * 4 + 3] == 128
+    }
+}
+
+test "bc5_dx10_dds_decode" {
+    let b: Vec<u8> = Vec.filled(164, 0u8)
+    b[0] = 0x44
+    b[1] = 0x44
+    b[2] = 0x53
+    b[3] = 0x20
+    write_u32_le(mut b, 4, 124)
+    write_u32_le(mut b, 8, 0x81007)
+    write_u32_le(mut b, 12, 4)
+    write_u32_le(mut b, 16, 4)
+    write_u32_le(mut b, 20, 16)
+    write_u32_le(mut b, 76, 32)
+    write_u32_le(mut b, 80, 4)
+    write_u32_le(mut b, 108, 0x1000)
+    // "DX10"
+    b[84] = 0x44
+    b[85] = 0x58
+    b[86] = 0x31
+    b[87] = 0x30
+    // DXGI_FORMAT_BC5_UNORM = 83, dimension = 3 (2D), array_size = 1
+    write_u32_le(mut b, 128, 83)
+    write_u32_le(mut b, 132, 3)
+    write_u32_le(mut b, 140, 1)
+    // R block: r0 = 200, r1 = 100, indices = 0 -> R = 200
+    b[148] = 200
+    b[149] = 100
+    // G block: g0 = 50, g1 = 10, indices = 0 -> G = 50
+    b[156] = 50
+    b[157] = 10
+    let t = Texture.decode("bc5.dds", move b)?
+    let .Dds { format, mipmaps: _, layers: _, depth: _, blocks: _ } = t.data else {
+        assert false
+        return
+    }
+    assert format == .BC5RgUnorm
+    let (w, h, pixels) = t.rgba8()?
+    assert w == 4 && h == 4
+    for i in 0..16u64 {
+        assert pixels[i * 4] == 200
+        assert pixels[i * 4 + 1] == 50
+        assert pixels[i * 4 + 2] == 0
+        assert pixels[i * 4 + 3] == 255
+    }
+}
+
+test "bc7_mode6_dx10_dds_decode" {
+    let b: Vec<u8> = Vec.filled(164, 0u8)
+    b[0] = 0x44
+    b[1] = 0x44
+    b[2] = 0x53
+    b[3] = 0x20
+    write_u32_le(mut b, 4, 124)
+    write_u32_le(mut b, 8, 0x81007)
+    write_u32_le(mut b, 12, 4)
+    write_u32_le(mut b, 16, 4)
+    write_u32_le(mut b, 20, 16)
+    write_u32_le(mut b, 76, 32)
+    write_u32_le(mut b, 80, 4)
+    write_u32_le(mut b, 108, 0x1000)
+    // "DX10"
+    b[84] = 0x44
+    b[85] = 0x58
+    b[86] = 0x31
+    b[87] = 0x30
+    // DXGI_FORMAT_BC7_UNORM = 98
+    write_u32_le(mut b, 128, 98)
+    write_u32_le(mut b, 132, 3)
+    write_u32_le(mut b, 140, 1)
+    // Mode 6: 6 zero bits then 1 bit => 0x40.
+    // Endpoints (7 bits each): R0=127, R1=0, G0=0, G1=0, B0=0, B1=0, A0=127, A1=0
+    // P-bits: p0=1, p1=0. All indices = 0 => selects endpoint 0 = (255, 0, 0, 255).
+    // Bits:
+    // 0..7:   0b1000000 (0x40)
+    // 7..14:  R0 = 127 (0x7F)
+    // 14..21: R1 = 0
+    // 21..28: G0 = 0
+    // 28..35: G1 = 0
+    // 35..42: B0 = 0
+    // 42..49: B1 = 0
+    // 49..56: A0 = 127 (0x7F)
+    // 56..63: A1 = 0
+    // 63:     p0 = 1
+    // 64:     p1 = 0
+    // 65..128: indices = 0
+    // Mode 6: per-endpoint P-bit applies to all 4 channels (R,G,B,A) of endpoint 0:
+    // R0=127, G0=0, B0=0, A0=127, p0=1 => (255, 1, 1, 255)
+    let lo: u64 = 0x40u64 | (0x7Fu64 << 7) | (0x7Fu64 << 49) | (1u64 << 63)
+    write_u32_le(mut b, 148, (lo & 0xFFFF_FFFFu64).to_u32())
+    write_u32_le(mut b, 152, ((lo >> 32) & 0xFFFF_FFFFu64).to_u32())
+    let t = Texture.decode("bc7.dds", move b)?
+    let (w, h, pixels) = t.rgba8()?
+    assert w == 4 && h == 4
+    for i in 0..16u64 {
+        assert pixels[i * 4] == 255
+        assert pixels[i * 4 + 1] == 1
+        assert pixels[i * 4 + 2] == 1
+        assert pixels[i * 4 + 3] == 255
+    }
+}
+
+test "bc2_and_bc4_dds_decode" {
+    // BC2 (DXT3): 4-bit explicit alpha + color block
+    let b2: Vec<u8> = Vec.filled(144, 0u8)
+    b2[0] = 0x44; b2[1] = 0x44; b2[2] = 0x53; b2[3] = 0x20
+    write_u32_le(mut b2, 4, 124)
+    write_u32_le(mut b2, 8, 0x81007)
+    write_u32_le(mut b2, 12, 4)
+    write_u32_le(mut b2, 16, 4)
+    write_u32_le(mut b2, 20, 16)
+    write_u32_le(mut b2, 76, 32)
+    write_u32_le(mut b2, 80, 4)
+    write_u32_le(mut b2, 108, 0x1000)
+    b2[84] = 0x44; b2[85] = 0x58; b2[86] = 0x54; b2[87] = 0x33 // DXT3
+    // Alpha = 0xA (0xAA = 170) for all 16 pixels
+    for i in 0..8u64 {
+        b2[128 + i] = 0xAAu8
+    }
+    // c0 = 0x001F (pure blue)
+    b2[136] = 0x1F; b2[137] = 0x00
+    let t2 = Texture.decode("bc2.dds", move b2)?
+    let (_, _, px2) = t2.rgba8()?
+    for i in 0..16u64 {
+        assert px2[i * 4] == 0
+        assert px2[i * 4 + 1] == 0
+        assert px2[i * 4 + 2] == 255
+        assert px2[i * 4 + 3] == 170
+    }
+
+    // BC4 (ATI1): single-channel grayscale
+    let b4: Vec<u8> = Vec.filled(136, 0u8)
+    b4[0] = 0x44; b4[1] = 0x44; b4[2] = 0x53; b4[3] = 0x20
+    write_u32_le(mut b4, 4, 124)
+    write_u32_le(mut b4, 8, 0x81007)
+    write_u32_le(mut b4, 12, 4)
+    write_u32_le(mut b4, 16, 4)
+    write_u32_le(mut b4, 20, 8)
+    write_u32_le(mut b4, 76, 32)
+    write_u32_le(mut b4, 80, 4)
+    write_u32_le(mut b4, 108, 0x1000)
+    b4[84] = 0x41; b4[85] = 0x54; b4[86] = 0x49; b4[87] = 0x31 // ATI1
+    b4[128] = 180; b4[129] = 40
+    let t4 = Texture.decode("bc4.dds", move b4)?
+    let (_, _, px4) = t4.rgba8()?
+    for i in 0..16u64 {
+        assert px4[i * 4] == 180
+        assert px4[i * 4 + 1] == 180
+        assert px4[i * 4 + 2] == 180
+        assert px4[i * 4 + 3] == 255
+    }
+}

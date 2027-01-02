@@ -8,20 +8,13 @@ repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
 publish = false
-description = "Trackmania 2020 packs: pack reader, block collision models, car tunings, surface tables"
+description = "Thin Rust FFI bridge to Blood packs package"
 
 [dependencies]
 anyhow = "1"
+gearbox-ffi = { path = "../ffi" }
 gearbox-gbx = { path = "../gbx" }
-gearbox-engine = { path = "../engine" }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-postcard = { version = "1", features = ["use-std"] }
-lzokay-native = "0.2"
-dirs = "7"
-tempfile = "3"
-
-image = { version = "0.25", default-features = false, features = ["png", "webp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 image_dds = { version = "0.7", default-features = false, features = ["ddsfile", "image"] }
 
 [lints]

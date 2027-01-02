@@ -1,0 +1,898 @@
+namespace engine.vehicle.effects
+
+@derive(Copy, Eq, Show)
+pub enum EventKind {
+    Turbo,
+    EngineCut,
+    Restored,
+    Fragile,
+    FragileEnded,
+    SlowMotion,
+    SlowMotionEnded,
+    Boost,
+    BoostEnded,
+    BoostTwo,
+    Reactor,
+    NoGrip,
+}
+
+pub fn EventKind.code(k: EventKind) -> u32 {
+    match k {
+        .Turbo => 2,
+        .EngineCut => 6,
+        .Restored => 7,
+        .Fragile => 11,
+        .FragileEnded => 12,
+        .SlowMotion => 13,
+        .SlowMotionEnded => 14,
+        .Boost => 15,
+        .BoostEnded => 16,
+        .BoostTwo => 18,
+        .Reactor => 19,
+        .NoGrip => 21,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Event {
+    pub kind: EventKind,
+    pub tick: u32,
+    pub vehicle: u32,
+    pub tag: u8,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ActiveEffects {
+    pub raw: u16 = 0,
+}
+
+pub const ACTIVE_REACTOR_UP: ActiveEffects = ActiveEffects { raw: 1 }
+pub const ACTIVE_REACTOR_DOWN: ActiveEffects = ActiveEffects { raw: 2 }
+pub const ACTIVE_REACTOR_2_UP: ActiveEffects = ActiveEffects { raw: 4 }
+pub const ACTIVE_REACTOR_2_DOWN: ActiveEffects = ActiveEffects { raw: 8 }
+pub const ACTIVE_TURBO: ActiveEffects = ActiveEffects { raw: 16 }
+pub const ACTIVE_TURBO_2: ActiveEffects = ActiveEffects { raw: 32 }
+pub const ACTIVE_ENGINE_OFF: ActiveEffects = ActiveEffects { raw: 64 }
+pub const ACTIVE_FULL_THROTTLE: ActiveEffects = ActiveEffects { raw: 128 }
+pub const ACTIVE_NO_BRAKES: ActiveEffects = ActiveEffects { raw: 256 }
+pub const ACTIVE_NO_STEERING: ActiveEffects = ActiveEffects { raw: 512 }
+pub const ACTIVE_NO_GRIP: ActiveEffects = ActiveEffects { raw: 1024 }
+pub const ACTIVE_FRAGILE: ActiveEffects = ActiveEffects { raw: 2048 }
+pub const ACTIVE_CRUISE: ActiveEffects = ActiveEffects { raw: 4096 }
+pub const ACTIVE_SLOW_MOTION: ActiveEffects = ActiveEffects { raw: 8192 }
+
+pub fn ActiveEffects.new(raw: u16) -> ActiveEffects { ActiveEffects { raw } }
+
+pub fn ActiveEffects.contains(a: ActiveEffects, e: ActiveEffects) -> bool {
+    (a.raw & e.raw) == e.raw
+}
+
+pub fn ActiveEffects.names(a: ActiveEffects) -> Vec<str> {
+    let out: Vec<str> = []
+    if a.contains(ACTIVE_REACTOR_UP) { out.push("Reactor up") }
+    if a.contains(ACTIVE_REACTOR_DOWN) { out.push("Reactor down") }
+    if a.contains(ACTIVE_REACTOR_2_UP) { out.push("Reactor 2 up") }
+    if a.contains(ACTIVE_REACTOR_2_DOWN) { out.push("Reactor 2 down") }
+    if a.contains(ACTIVE_TURBO) { out.push("Turbo") }
+    if a.contains(ACTIVE_TURBO_2) { out.push("Turbo 2") }
+    if a.contains(ACTIVE_ENGINE_OFF) { out.push("Engine off") }
+    if a.contains(ACTIVE_FULL_THROTTLE) { out.push("Full throttle") }
+    if a.contains(ACTIVE_NO_BRAKES) { out.push("No brakes") }
+    if a.contains(ACTIVE_NO_STEERING) { out.push("No steering") }
+    if a.contains(ACTIVE_NO_GRIP) { out.push("No grip") }
+    if a.contains(ACTIVE_FRAGILE) { out.push("Fragile") }
+    if a.contains(ACTIVE_CRUISE) { out.push("Cruise") }
+    if a.contains(ACTIVE_SLOW_MOTION) { out.push("Slow-mo") }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub struct SurfaceContact {
+    pub normal: engine.math.Vec3 = engine.math.Vec3 { x: 0.0, y: 0.0, z: 1.0 },
+    pub item: Option<engine.ids.ItemId> = .None,
+    pub wheel: bool = false,
+}
+
+const TIMED_BOOST_LOW: f32 = 0.5714286
+const TIMED_BOOST_HIGH: f32 = 0.85714287
+
+const TURBO_PADS: [u8; 3] = [
+    engine.surface.TURBO,
+    engine.surface.TURBO_WOOD,
+    engine.surface.TURBO_TECH_MAGNETIC,
+]
+const RED_TURBO_PADS: [u8; 3] = [
+    engine.surface.TURBO_2,
+    engine.surface.TURBO_2_WOOD,
+    engine.surface.TURBO_2_TECH_MAGNETIC,
+]
+const TIMED_TURBO_PADS: [u8; 1] = [engine.surface.TURBO_ROULETTE]
+const FREE_WHEELING_PADS: [u8; 3] = [
+    engine.surface.FREE_WHEELING,
+    engine.surface.FREE_WHEELING_WOOD,
+    engine.surface.FREE_WHEELING_TECH_MAGNETIC,
+]
+const NO_GRIP_PADS: [u8; 1] = [engine.surface.NO_GRIP]
+const NO_STEERING_PADS: [u8; 1] = [engine.surface.NO_STEERING]
+const NO_BRAKES_PADS: [u8; 1] = [engine.surface.NO_BRAKES]
+const EMPTY_PADS: [u8; 1] = [0u8]
+const WHEEL_METER_GROUND: [u8; 3] = [
+    engine.surface.SNOW,
+    engine.surface.SAND,
+    engine.surface.GRASS,
+]
+
+fn effect_materials(effect: u8) -> Vec<u8> {
+    match effect {
+        1 => [engine.surface.TURBO, engine.surface.TURBO_WOOD, engine.surface.TURBO_TECH_MAGNETIC],
+        2 => [engine.surface.TURBO_2, engine.surface.TURBO_2_WOOD, engine.surface.TURBO_2_TECH_MAGNETIC],
+        3 => [engine.surface.TURBO_ROULETTE],
+        4 => [engine.surface.FREE_WHEELING, engine.surface.FREE_WHEELING_WOOD, engine.surface.FREE_WHEELING_TECH_MAGNETIC],
+        7 => [engine.surface.NO_BRAKES],
+        6 => [engine.surface.NO_STEERING],
+        5 | 16 => [engine.surface.NO_GRIP],
+        _ => [],
+    }
+}
+
+fn material_effect_bits(material: u8) -> u32 {
+    if material == engine.surface.TURBO
+        || material == engine.surface.TURBO_WOOD
+        || material == engine.surface.TURBO_TECH_MAGNETIC
+    {
+        return 1u32 << engine.gameplay.TURBO.to_u32()
+    }
+    if material == engine.surface.TURBO_2
+        || material == engine.surface.TURBO_2_WOOD
+        || material == engine.surface.TURBO_2_TECH_MAGNETIC
+    {
+        return 1u32 << engine.gameplay.TURBO_2.to_u32()
+    }
+    if material == engine.surface.TURBO_ROULETTE {
+        return 1u32 << engine.gameplay.TURBO_ROULETTE.to_u32()
+    }
+    if material == engine.surface.FREE_WHEELING
+        || material == engine.surface.FREE_WHEELING_WOOD
+        || material == engine.surface.FREE_WHEELING_TECH_MAGNETIC
+    {
+        return 1u32 << engine.gameplay.FREE_WHEELING.to_u32()
+    }
+    if material == engine.surface.NO_BRAKES {
+        return 1u32 << engine.gameplay.FORCE_ACCELERATION.to_u32()
+    }
+    if material == engine.surface.NO_STEERING {
+        return 1u32 << engine.gameplay.NO_STEERING.to_u32()
+    }
+    if material == engine.surface.NO_GRIP {
+        return (1u32 << engine.gameplay.NO_GRIP.to_u32()) | (1u32 << engine.gameplay.NO_BRAKES.to_u32())
+    }
+    0u32
+}
+
+pub fn vehicle_find_surface_contact(
+    v: engine.vehicle.Vehicle,
+    effect: u8,
+    materials: [u8],
+    mut out: SurfaceContact,
+) -> bool {
+    if effect == v.surface_contact_effect {
+        let inverse = engine.math.Quat.new(v.quat.w, -v.quat.x, -v.quat.y, -v.quat.z)
+        out = SurfaceContact {
+            normal: inverse.rotate(v.surface_contact_normal),
+            item: v.surface_contact_item,
+            wheel: false,
+        }
+        return true
+    }
+    for i in 0..4u64 {
+        let wheel = v.wheels[i]
+        if wheel.contact != 0 && effect == wheel.surface {
+            out = SurfaceContact { normal: wheel.surface_normal, item: wheel.surface_item, wheel: true }
+            return true
+        }
+    }
+    if materials.len() == 0 {
+        return false
+    }
+    for i in 0..4u64 {
+        let wheel = v.wheels[i]
+        if engine.vehicle.forces.wheel_on_material(wheel, materials) {
+            out = SurfaceContact { normal: wheel.surface_normal, item: wheel.surface_item, wheel: true }
+            return true
+        }
+    }
+    false
+}
+
+pub fn vehicle_active_effects(v: engine.vehicle.Vehicle) -> ActiveEffects {
+    let bits = v.effect_flags
+    let mode = engine.vehicle.forces.PedalMode.from_code(bits)
+    let fragile = engine.vehicle.ForcedEffects.new(v.forced_effect_flags).wheel_meter()
+        || v.wheel_meter_enabled != 0
+    let level = engine.vehicle.forces.vehicle_level(v)
+    let max_level = engine.vehicle.forces.vehicle_maximum_level(v)
+    let acc: u16 = 0
+    if level == 1 && max_level <= 1 { acc = acc | ACTIVE_REACTOR_UP.raw }
+    if level == 2 && max_level <= 1 { acc = acc | ACTIVE_REACTOR_DOWN.raw }
+    if level == 1 && max_level >= 2 { acc = acc | ACTIVE_REACTOR_2_UP.raw }
+    if level == 2 && max_level >= 2 { acc = acc | ACTIVE_REACTOR_2_DOWN.raw }
+    if v.turbo_active == 1 || v.turbo_active == 3 { acc = acc | ACTIVE_TURBO.raw }
+    if v.turbo_active == 2 { acc = acc | ACTIVE_TURBO_2.raw }
+    if mode == engine.vehicle.forces.PedalMode.Cut { acc = acc | ACTIVE_ENGINE_OFF.raw }
+    if mode == engine.vehicle.forces.PedalMode.Full { acc = acc | ACTIVE_FULL_THROTTLE.raw }
+    if engine.vehicle.EFFECT_FLAGS_BRAKES_DISABLED.contains_in(bits) && mode != engine.vehicle.forces.PedalMode.Full {
+        acc = acc | ACTIVE_NO_BRAKES.raw
+    }
+    if engine.vehicle.EFFECT_FLAGS_STEERING_DISABLED.contains_in(bits) { acc = acc | ACTIVE_NO_STEERING.raw }
+    if engine.vehicle.EFFECT_FLAGS_FRAGILE.contains_in(bits) { acc = acc | ACTIVE_NO_GRIP.raw }
+    if fragile { acc = acc | ACTIVE_FRAGILE.raw }
+    if engine.race.countdown.ControlFlags.new(v.control_flags).contains(engine.race.countdown.CONTROL_FLAGS_CRUISE) {
+        acc = acc | ACTIVE_CRUISE.raw
+    }
+    if v.level_power_scale < 1.0 { acc = acc | ACTIVE_SLOW_MOTION.raw }
+    ActiveEffects { raw: acc }
+}
+
+pub fn vehicle_effect_active(v: engine.vehicle.Vehicle, tuning: engine.vehicle.Tuning, tick: u32) -> bool {
+    v.reactor_begin != std.u32.MAX && tick < engine.numeric.wrap_add_u32(v.reactor_begin, tuning.effect_duration_ms)
+}
+
+pub fn vehicle_reset_reactor(mut v: engine.vehicle.Vehicle) {
+    v.wheel_meter_enabled = 0
+    v.wheel_meter = 0.0
+    v.wheel_meter_sum = 0.0
+    v.wheel_meter_count = 0
+    for i in 0..4u64 {
+        v.wheels[i].drive_coefficient = 1.0
+        v.wheels[i].sample_sum = 0.0
+        v.wheels[i].sample_time = 0
+    }
+}
+
+pub fn vehicle_boost_reset(mut v: engine.vehicle.Vehicle) {
+    v.boost_level = 0
+    v.boost_maximum_level = 0
+    v.ground_pull_begin = 0
+    for i in 0..4u64 {
+        v.wheels[i].boost_contact = 0
+    }
+}
+
+@derive(Copy, Eq, Show)
+struct SurfaceEffects {
+    bits: u32 = 0,
+}
+
+@inline
+fn effect_bit(effect: u8) -> u32 {
+    if effect < 32 { 1u32 << effect.to_u32() } else { 0u32 }
+}
+
+fn surface_effects_new(v: engine.vehicle.Vehicle) -> SurfaceEffects {
+    let bits = effect_bit(v.surface_contact_effect)
+    for i in 0..4u64 {
+        let w = v.wheels[i]
+        if w.contact != 0 {
+            bits = bits | effect_bit(w.surface) | material_effect_bits(w.material)
+        }
+    }
+    SurfaceEffects { bits }
+}
+
+@inline
+fn SurfaceEffects.contains(s: SurfaceEffects, effect: u8) -> bool {
+    (s.bits & effect_bit(effect)) != 0
+}
+
+@inline
+fn SurfaceEffects.find(
+    s: SurfaceEffects,
+    v: engine.vehicle.Vehicle,
+    effect: u8,
+    mut contact: SurfaceContact,
+) -> bool {
+    if !s.contains(effect) {
+        return false
+    }
+    match effect {
+        1 => vehicle_find_surface_contact(v, effect, TURBO_PADS[0..3], mut contact),
+        2 => vehicle_find_surface_contact(v, effect, RED_TURBO_PADS[0..3], mut contact),
+        3 => vehicle_find_surface_contact(v, effect, TIMED_TURBO_PADS[0..1], mut contact),
+        4 => vehicle_find_surface_contact(v, effect, FREE_WHEELING_PADS[0..3], mut contact),
+        7 => vehicle_find_surface_contact(v, effect, NO_BRAKES_PADS[0..1], mut contact),
+        6 => vehicle_find_surface_contact(v, effect, NO_STEERING_PADS[0..1], mut contact),
+        5 | 16 => vehicle_find_surface_contact(v, effect, NO_GRIP_PADS[0..1], mut contact),
+        _ => vehicle_find_surface_contact(v, effect, EMPTY_PADS[0..0], mut contact),
+    }
+}
+
+pub fn vehicle_boost_update(
+    mut v: engine.vehicle.Vehicle,
+    tuning: engine.vehicle.Tuning,
+    tick: u32,
+    dt: f32,
+) -> (bool, bool) {
+    let effects = surface_effects_new(v)
+    update_boost(mut v, tuning, tick, dt, effects)
+}
+
+fn update_boost(
+    mut v: engine.vehicle.Vehicle,
+    tuning: engine.vehicle.Tuning,
+    tick: u32,
+    dt: f32,
+    effects: SurfaceEffects,
+) -> (bool, bool) {
+    let level = engine.vehicle.forces.vehicle_level(v)
+    let maximum = engine.vehicle.forces.vehicle_maximum_level(v)
+    let contact = SurfaceContact {}
+    let h0 = effects.find(v, 12, mut contact)
+    let h1 = effects.find(v, 18, mut contact)
+    let h2 = effects.find(v, 14, mut contact)
+    let h3 = effects.find(v, 19, mut contact)
+    let any = h0 || h1 || h2 || h3
+    let direction: f32 = if contact.wheel || (!h0 && !h2) { contact.normal.z } else { 1.0 }
+    let power = engine.vehicle.forces.vehicle_level_power(v, tuning)
+    if !vehicle_effect_active(v, tuning, tick) && any {
+        let old = v.boost_level
+        v.boost_level = (if !(direction > 0.0) { 1u32 } else { 0u32 }) + 1u32
+        v.boost_last_contact = tick
+        v.ground_pull_duration_ms = engine.math.cvtt64(tuning.turbo_boost_duration_ms.to_f32() / power).to_u32()
+        if old == 0 {
+            v.boost_begin = tick
+        }
+        v.boost_contact = contact.item
+        v.boost_maximum_level = if h0 || h1 { 1 } else { 2 }
+    } else if !any && v.boost_level != 0 && power != v.previous_level_power {
+        let duration = v.ground_pull_duration_ms
+        let left = engine.numeric.wrap_add_u32(engine.numeric.wrap_sub_u32(v.boost_last_contact, tick), duration)
+        let scaled = engine.math.cvtt64(v.previous_level_power / power * left.to_f32()).to_u32()
+        v.ground_pull_duration_ms = engine.numeric.wrap_add_u32(engine.numeric.wrap_sub_u32(scaled, left), duration)
+    }
+    let end = engine.numeric.wrap_add_u32(v.ground_pull_duration_ms, v.boost_last_contact)
+    let ending = !(engine.numeric.wrap_add_u32(tick, 400) < end)
+        && engine.numeric.wrap_add_u32(engine.numeric.wrap_sub_u32(tick, engine.math.cvtt64(dt * 1000.0).to_u32()), 400) < end
+    if tick > end && v.boost_level != 0 {
+        vehicle_boost_reset(mut v)
+    }
+    let changed = if engine.vehicle.forces.vehicle_level(v) == 0 {
+        v.boost_contact = .None
+        false
+    } else {
+        level != v.boost_level || maximum != v.boost_maximum_level
+    }
+    (changed, ending)
+}
+
+pub fn timed_boost_phase(race: u32, period: u32) -> f32 {
+    let phase = (race % period).to_f32() / period.to_f32()
+    if TIMED_BOOST_LOW > phase {
+        0.0
+    } else if TIMED_BOOST_HIGH > phase {
+        0.5
+    } else {
+        1.0
+    }
+}
+
+pub fn timed_boost_multiplier(phase: f32) -> f32 {
+    phase + 1.0
+}
+
+@derive(Copy, Eq, Show)
+enum PadKind {
+    Turbo,
+    RedTurbo,
+    TimedTurbo,
+    Reactor,
+    Input,
+}
+
+fn PadKind.code(p: PadKind) -> u32 {
+    match p {
+        .Turbo => 1,
+        .RedTurbo => 2,
+        .TimedTurbo => 3,
+        .Reactor => 4,
+        .Input => 5,
+    }
+}
+
+@derive(Copy, Eq, Show)
+struct Changes {
+    slow_started: bool = false,
+    slow_ended: bool = false,
+    no_grip: bool = false,
+    boost_reset: bool = false,
+    reactor: bool = false,
+    effect: u8 = 0,
+}
+
+pub fn surface_effects(
+    mut vehicle: engine.vehicle.Vehicle,
+    tuning: engine.vehicle.Tuning,
+    forward_speed: f32,
+    tick: u32,
+    dt: f32,
+    record_events: bool,
+    mut events: Vec<Event>,
+) {
+    let speed = forward_speed * engine.vehicle.forces.KMH
+    let power = engine.vehicle.forces.vehicle_level_power(vehicle, tuning)
+    vehicle.previous_level_power = power
+    let changes = Changes {}
+    let effects = surface_effects_new(vehicle)
+    let start = turbo_pads(mut vehicle, effects, tuning, tick, power, mut changes, record_events, mut events)
+    let bits = vehicle.effect_flags
+    reactor(mut vehicle, effects, tick, power, mut bits, mut changes)
+    for ci in 0..4u64 {
+        let choice = engine.vehicle.MODEL_CHOICE_ALL[ci]
+        let effect = choice.effect()
+        if effects.contains(effect)
+            && engine.race.countdown.ControlFlags.new(vehicle.control_flags).phase()
+                == engine.race.countdown.ControlPhase.Racing
+        {
+            vehicle.pending_car_changes.push(choice)
+        }
+    }
+    if vehicle.level_power_scale == 1.0 {
+        vehicle.slow_motion_gate = std.u32.MAX
+        vehicle.slow_motion_wheel_contact = .None
+        vehicle.slow_motion_body_contact = .None
+    }
+    let contact = SurfaceContact {}
+    if tuning.direction_drag_enabled != 0 && effects.find(vehicle, 13, mut contact) {
+        let active = engine.vehicle.ForcedEffects.new(vehicle.forced_effect_flags).wheel_meter()
+            || vehicle.wheel_meter_enabled != 0
+        vehicle.wheel_meter_enabled = 1
+        vehicle.last_effect_contact = contact.item
+        if !active {
+            changes.effect = 13
+        }
+        changes.no_grip = !active
+    }
+    if !vehicle_effect_active(vehicle, tuning, tick) {
+        controls(mut vehicle, effects, speed, mut bits, mut changes)
+        slow_motion(mut vehicle, effects, tuning, tick, mut changes)
+    }
+    fragile_wheels(mut vehicle, tuning, tick, dt)
+    rescale_turbo(mut vehicle, tuning, tick, start)
+    let (boost_changed, boost_ended) = if tuning.turbo_boost_enabled != 0 {
+        update_boost(mut vehicle, tuning, tick, dt, effects)
+    } else {
+        (false, false)
+    }
+    emit_changes(mut vehicle, tick, bits, boost_changed, boost_ended, mut changes, record_events, mut events)
+    if vehicle.surface_effect == 0 {
+        vehicle.surface_effect = changes.effect
+    }
+}
+
+pub fn post_event(
+    vehicle: engine.vehicle.Vehicle,
+    tick: u32,
+    kind: EventKind,
+    record_events: bool,
+    mut events: Vec<Event>,
+) {
+    if record_events
+        && !engine.vehicle.race_flags.RaceFlags.new(vehicle.flags).contains(engine.vehicle.race_flags.MUTED)
+        && vehicle.tag != std.u8.MAX
+    {
+        events.push(Event { kind, tick, vehicle: vehicle.key, tag: vehicle.tag })
+    }
+}
+
+fn turbo_pads(
+    mut vehicle: engine.vehicle.Vehicle,
+    effects: SurfaceEffects,
+    tuning: engine.vehicle.Tuning,
+    tick: u32,
+    power: f32,
+    mut changes: Changes,
+    record_events: bool,
+    mut events: Vec<Event>,
+) -> u32 {
+    let contact = SurfaceContact {}
+    let pad: Option<PadKind> = .None
+    if effects.find(vehicle, 1, mut contact) {
+        pad = .Some(PadKind.Turbo)
+    } else if effects.find(vehicle, 2, mut contact) {
+        pad = .Some(PadKind.RedTurbo)
+    } else if effects.find(vehicle, 3, mut contact) {
+        pad = .Some(PadKind.TimedTurbo)
+    }
+    let item: Option<engine.ids.ItemId> = if pad.is_some() { contact.item } else { .None }
+    if pad.is_none() {
+        if vehicle.reactor_turbo_begin != std.u32.MAX
+            && (vehicle.turbo_begin == std.u32.MAX || vehicle.turbo_begin < vehicle.reactor_turbo_begin)
+        {
+            pad = .Some(PadKind.Reactor)
+        } else if vehicle.controls.auxiliary_axis > engine.vehicle.forces.EPS {
+            pad = .Some(PadKind.Input)
+        }
+    }
+    if pad is .Some(p) {
+        let pcode = p.code()
+        let previous = vehicle.turbo_active
+        if previous != pcode {
+            vehicle.timed_turbo_contact = .None
+        }
+        if vehicle.turbo_contact != item || previous != pcode {
+            vehicle.turbo_contact = item
+            vehicle.turbo_begin = tick
+            vehicle.turbo_last_contact = tick
+            vehicle.turbo_end = std.u32.MAX
+            post_event(vehicle, tick, EventKind.Turbo, record_events, mut events)
+        }
+        let scale: f32 = match p {
+            .Reactor | .Input => 1.0,
+            _ => contact.normal.z,
+        }
+        apply_pad(mut vehicle, tuning, tick, p, item, scale, mut changes)
+        let (duration, fade) = match p {
+            .Turbo | .TimedTurbo => (tuning.turbo_duration_ms, tuning.turbo_fade_ms),
+            .RedTurbo => (tuning.red_turbo_duration_ms, tuning.red_turbo_fade_ms),
+            .Reactor => (tuning.reactor_turbo_duration_ms, tuning.reactor_turbo_fade_ms),
+            .Input => (vehicle.turbo_duration_ms, vehicle.turbo_fade_ms),
+        }
+        let inverse = 1.0 / power
+        vehicle.turbo_duration_ms = engine.math.cvtt64(duration.to_f32() * inverse).to_u32()
+        vehicle.turbo_fade_ms = engine.math.cvtt64(fade.to_f32() * inverse).to_u32()
+        vehicle.turbo_active = pcode
+        vehicle.turbo_last_contact = tick
+    } else {
+        vehicle.turbo_contact = .None
+        if vehicle.turbo_begin != std.u32.MAX
+            && vehicle.turbo_end == std.u32.MAX
+            && vehicle.turbo_last_contact != std.u32.MAX
+        {
+            vehicle.turbo_end = vehicle.turbo_last_contact
+            vehicle.turbo_last_contact = std.u32.MAX
+        }
+    }
+    let start = if vehicle.turbo_end != std.u32.MAX { vehicle.turbo_end } else { tick }
+    if vehicle.turbo_active != 0 && engine.numeric.wrap_sub_u32(tick, start) > vehicle.turbo_duration_ms {
+        vehicle.turbo_active = 0
+        vehicle.turbo_duration_ms = 0
+    }
+    start
+}
+
+fn apply_pad(
+    mut vehicle: engine.vehicle.Vehicle,
+    tuning: engine.vehicle.Tuning,
+    tick: u32,
+    pad: PadKind,
+    item: Option<engine.ids.ItemId>,
+    scale: f32,
+    mut changes: Changes,
+) {
+    let previous = vehicle.turbo_active
+    match pad {
+        .Turbo | .TimedTurbo => {
+            if pad == PadKind.TimedTurbo {
+                let phase = if vehicle.timed_turbo_contact == item {
+                    vehicle.turbo_phase
+                } else {
+                    vehicle.timed_turbo_contact = item
+                    let ph = timed_boost_phase(
+                        engine.numeric.wrap_sub_u32(tick, vehicle.race_start),
+                        tuning.timed_turbo_period_ms,
+                    )
+                    vehicle.turbo_phase = ph
+                    ph
+                }
+                vehicle.turbo_thrust_scale = timed_boost_multiplier(phase) * (scale * tuning.turbo_thrust)
+            } else {
+                vehicle.turbo_thrust_scale = scale * tuning.turbo_thrust
+            }
+            if previous != pad.code() {
+                changes.effect = pad.code().to_u8()
+            }
+        },
+        .RedTurbo => {
+            vehicle.turbo_thrust_scale = scale * tuning.red_turbo_thrust
+            changes.effect = if previous == 2 { 0 } else { 2 }
+        },
+        .Reactor => {
+            vehicle.turbo_thrust_scale = scale * tuning.reactor_turbo_thrust
+        },
+        .Input => {},
+    }
+}
+
+fn reactor(
+    mut vehicle: engine.vehicle.Vehicle,
+    effects: SurfaceEffects,
+    tick: u32,
+    power: f32,
+    mut bits: u8,
+    mut changes: Changes,
+) {
+    let previous = vehicle.reactor_ready
+    vehicle.reactor_ready = 0
+    let contact = SurfaceContact {}
+    if !effects.find(vehicle, 8, mut contact) && previous == 0 {
+        return
+    }
+    if contact.item != vehicle.last_effect_contact && previous == 0 {
+        changes.effect = 8
+        vehicle.last_effect_contact = contact.item
+    }
+    if power != 1.0 {
+        changes.slow_ended = true
+    }
+    vehicle.reactor_begin = tick
+    vehicle.level_power_scale = 1.0
+    vehicle.forced_speed = 0.0
+    bits = 0
+    vehicle.control_flags = vehicle.control_flags & (engine.race.countdown.CONTROL_FLAGS_CRUISE.raw ^ std.u32.MAX)
+    if previous == 0 {
+        vehicle_reset_reactor(mut vehicle)
+        if vehicle.boost_level != 0 {
+            vehicle_boost_reset(mut vehicle)
+            vehicle.boost_contact = .None
+            changes.boost_reset = true
+        }
+    }
+    changes.reactor = true
+}
+
+fn controls(
+    mut vehicle: engine.vehicle.Vehicle,
+    effects: SurfaceEffects,
+    speed: f32,
+    mut bits: u8,
+    mut changes: Changes,
+) {
+    let defs: [(u8, bool); 5] = [
+        (4, engine.vehicle.forces.vehicle_effect_mode_is(vehicle, engine.vehicle.forces.PedalMode.Cut)),
+        (7, engine.vehicle.forces.vehicle_effect_mode_is(vehicle, engine.vehicle.forces.PedalMode.Full)),
+        (6, engine.vehicle.EFFECT_FLAGS_STEERING_DISABLED.contains_in(vehicle.effect_flags)),
+        (5, engine.vehicle.EFFECT_FLAGS_FRAGILE.contains_in(vehicle.effect_flags)),
+        (16, engine.vehicle.EFFECT_FLAGS_BRAKES_DISABLED.contains_in(vehicle.effect_flags)),
+    ]
+    for i in 0..5u64 {
+        let effect = defs[i].0
+        let active = defs[i].1
+        let contact = SurfaceContact {}
+        if !effects.find(vehicle, effect, mut contact) {
+            continue
+        }
+        if vehicle.last_effect_contact != contact.item && !active {
+            changes.effect = effect
+        }
+        vehicle.last_effect_contact = contact.item
+        match effect {
+            4 => {
+                bits = (bits & (engine.vehicle.EFFECT_FLAGS_MODE.raw ^ std.u8.MAX))
+                    | engine.vehicle.forces.PedalMode.Cut.to_u8()
+            },
+            7 => {
+                let next = bits | engine.vehicle.EFFECT_FLAGS_BRAKES_DISABLED.raw
+                let mode = if engine.vehicle.forces.PedalMode.from_code(next) == engine.vehicle.forces.PedalMode.Cut {
+                    engine.vehicle.forces.PedalMode.Cut
+                } else {
+                    engine.vehicle.forces.PedalMode.Full
+                }
+                bits = (next & (engine.vehicle.EFFECT_FLAGS_MODE.raw ^ std.u8.MAX)) | mode.to_u8()
+            },
+            6 => { engine.vehicle.EFFECT_FLAGS_STEERING_DISABLED.set_in(mut bits, true) },
+            5 => { engine.vehicle.EFFECT_FLAGS_FRAGILE.set_in(mut bits, true) },
+            16 => { engine.vehicle.EFFECT_FLAGS_BRAKES_DISABLED.set_in(mut bits, true) },
+            _ => { assert false },
+        }
+    }
+    let contact = SurfaceContact {}
+    if effects.find(vehicle, 17, mut contact) {
+        if !engine.race.countdown.ControlFlags.new(vehicle.control_flags).contains(engine.race.countdown.CONTROL_FLAGS_CRUISE) {
+            if std.f32.abs(vehicle.forced_speed * engine.vehicle.forces.KMH - speed) > 1.0 {
+                vehicle.forced_speed = engine.math.cvtt(engine.numeric.ceilf(speed)).to_f32() / engine.vehicle.forces.KMH
+            }
+            if vehicle.last_effect_contact != contact.item {
+                changes.effect = 17
+            }
+        }
+        vehicle.last_effect_contact = contact.item
+        let cleared = vehicle.control_flags & (engine.race.countdown.CONTROL_FLAGS_CRUISE.raw ^ std.u32.MAX)
+        vehicle.control_flags = cleared | (if vehicle.forced_speed == 0.0 { 0u32 } else { engine.race.countdown.CONTROL_FLAGS_CRUISE.raw })
+    } else {
+        vehicle.control_flags = vehicle.control_flags & (engine.race.countdown.CONTROL_FLAGS_CRUISE.raw ^ std.u32.MAX)
+    }
+}
+
+fn slow_motion(
+    mut vehicle: engine.vehicle.Vehicle,
+    effects: SurfaceEffects,
+    tuning: engine.vehicle.Tuning,
+    tick: u32,
+    mut changes: Changes,
+) {
+    let contact = SurfaceContact {}
+    if effects.find(vehicle, engine.gameplay.SLOW_MOTION, mut contact) {
+        let is_new = contact.item != (if contact.wheel { vehicle.slow_motion_wheel_contact } else { vehicle.slow_motion_body_contact })
+        if !contact.wheel && is_new {
+            is_new = vehicle.surface_contact_gate != vehicle.slow_motion_gate
+                || vehicle.surface_contact_gate == std.u32.MAX
+        }
+        if !is_new {
+            return
+        }
+        let previous = vehicle.level_power_scale
+        if previous == 1.0 && 1.0 > tuning.level_power_base {
+            if changes.slow_ended {
+                changes.slow_ended = false
+            } else {
+                changes.slow_started = true
+            }
+        }
+        let next0 = vehicle.level_power_scale * tuning.level_power_base
+        let next = if next0 >= tuning.level_power_minimum {
+            engine.math.minss(next0, 1.0)
+        } else {
+            tuning.level_power_minimum
+        }
+        vehicle.level_power_scale = next
+        if contact.wheel {
+            vehicle.slow_motion_wheel_contact = contact.item
+        } else {
+            vehicle.slow_motion_gate = vehicle.surface_contact_gate
+            vehicle.slow_motion_body_contact = contact.item
+        }
+        vehicle.slow_motion_until = 0
+        if next != previous {
+            changes.effect = 9
+        }
+    } else if vehicle.slow_motion_until == 0 {
+        vehicle.slow_motion_until = engine.numeric.wrap_add_u32(tuning.slow_motion_duration_ms, tick)
+    } else if vehicle.level_power_scale != 1.0 && tick > vehicle.slow_motion_until {
+        vehicle.level_power_scale = 1.0
+        changes.slow_ended = true
+        vehicle.slow_motion_until = std.u32.MAX
+    }
+}
+
+fn fragile_wheels(
+    mut vehicle: engine.vehicle.Vehicle,
+    tuning: engine.vehicle.Tuning,
+    tick: u32,
+    dt: f32,
+) {
+    if tuning.special_material_enabled == 0 {
+        return
+    }
+    let active = engine.vehicle.ForcedEffects.new(vehicle.forced_effect_flags).wheel_meter()
+        || vehicle.wheel_meter_enabled != 0
+    let hits: u32 = 0
+    for i in 0..4u64 {
+        let w = vehicle.wheels[i]
+        if !engine.vehicle.forces.wheel_on_material(w, WHEEL_METER_GROUND[0..3]) {
+            continue
+        }
+        vehicle.thrust_boost_until = std.u32.MAX
+        hits = hits + 1
+        if active {
+            let next = w.drive_coefficient - dt * tuning.fragility_rate
+            w.drive_coefficient = if next >= tuning.fragility_minimum {
+                engine.math.minss(next, 1.0)
+            } else {
+                tuning.fragility_minimum
+            }
+            vehicle.wheels[i] = w
+        }
+    }
+    if hits != 0 {
+        vehicle.thrust_boost_elapsed = hits
+    } else if vehicle.thrust_boost_until == std.u32.MAX {
+        vehicle.thrust_boost_until = engine.numeric.wrap_add_u32(tuning.fragility_delay_ms, tick)
+    }
+}
+
+fn rescale_duration(duration: u32, elapsed: u32, scale: f32) -> u32 {
+    let left = if duration >= elapsed { duration - elapsed } else { 0u32 }
+    engine.numeric.wrap_add_u32(engine.math.cvtt64(left.to_f32() * scale).to_u32(), elapsed)
+}
+
+fn rescale_turbo(
+    mut vehicle: engine.vehicle.Vehicle,
+    tuning: engine.vehicle.Tuning,
+    tick: u32,
+    start: u32,
+) {
+    let power = engine.vehicle.forces.vehicle_level_power(vehicle, tuning)
+    if power == vehicle.previous_level_power || vehicle.turbo_duration_ms == 0 {
+        return
+    }
+    let elapsed = engine.numeric.wrap_sub_u32(tick, start)
+    let scale = vehicle.previous_level_power / power
+    vehicle.turbo_duration_ms = rescale_duration(vehicle.turbo_duration_ms, elapsed, scale)
+    vehicle.turbo_fade_ms = rescale_duration(vehicle.turbo_fade_ms, elapsed, scale)
+}
+
+fn emit_changes(
+    mut vehicle: engine.vehicle.Vehicle,
+    tick: u32,
+    bits: u8,
+    boost_changed: bool,
+    boost_ended: bool,
+    mut changes: Changes,
+    record_events: bool,
+    mut events: Vec<Event>,
+) {
+    let previous = vehicle.effect_flags
+    let boost_reset = changes.boost_reset || boost_ended
+    if bits == previous
+        && !changes.slow_started
+        && !changes.slow_ended
+        && !boost_changed
+        && !boost_reset
+        && !changes.no_grip
+    {
+        return
+    }
+    let started = engine.vehicle.EFFECT_FLAGS_FRAGILE.contains_in(bits)
+        && !engine.vehicle.EFFECT_FLAGS_FRAGILE.contains_in(previous)
+    let ended = !engine.vehicle.EFFECT_FLAGS_FRAGILE.contains_in(bits)
+        && engine.vehicle.EFFECT_FLAGS_FRAGILE.contains_in(previous)
+    let into_cut = engine.vehicle.forces.PedalMode.from_code(bits) == engine.vehicle.forces.PedalMode.Cut
+        && engine.vehicle.forces.PedalMode.from_code(previous) != engine.vehicle.forces.PedalMode.Cut
+    let left_cut = engine.vehicle.forces.PedalMode.from_code(bits) != engine.vehicle.forces.PedalMode.Cut
+        && engine.vehicle.forces.PedalMode.from_code(previous) == engine.vehicle.forces.PedalMode.Cut
+    vehicle.effect_flags = bits
+    let event = if ended { EventKind.FragileEnded } else { EventKind.Restored }
+    if left_cut { event = EventKind.Restored }
+    if changes.slow_ended { event = EventKind.SlowMotionEnded }
+    if boost_reset { event = EventKind.BoostEnded }
+    if changes.reactor { event = EventKind.Reactor }
+    if started { event = EventKind.Fragile }
+    if into_cut { event = EventKind.EngineCut }
+    if changes.slow_started { event = EventKind.SlowMotion }
+    if changes.no_grip { event = EventKind.NoGrip }
+    if boost_changed {
+        match vehicle.boost_maximum_level {
+            1 => {
+                event = EventKind.Boost
+                changes.effect = 18
+            },
+            2 => {
+                event = EventKind.BoostTwo
+                changes.effect = 19
+            },
+            _ => {},
+        }
+    }
+    post_event(vehicle, tick, event, record_events, mut events)
+}
+
+test "surface_index_preserves_contact_priority_and_material_fallbacks" {
+    let vehicle = engine.vehicle.Vehicle {}
+    for id_u32 in 0..256u32 {
+        let id = id_u32.to_u8()
+        for i in 0..4u64 {
+            vehicle.wheels[i].contact = 1
+            vehicle.wheels[i].surface = std.u8.MAX
+            vehicle.wheels[i].material = id
+            vehicle.wheels[i].surface_normal = engine.math.Vec3.new(i.to_f32(), 0.0, 1.0)
+        }
+        vehicle.wheels[0].contact = 0
+        vehicle.wheels[0].surface = engine.gameplay.RESET
+        vehicle.wheels[2].surface = id
+        vehicle.wheels[3].surface = id
+        let bodies: [u8; 2] = [std.u8.MAX, id]
+        for bi in 0..2u64 {
+            vehicle.surface_contact_effect = bodies[bi]
+            let index = surface_effects_new(vehicle)
+            for eff_u32 in 0..32u32 {
+                let effect = eff_u32.to_u8()
+                let materials = effect_materials(effect)
+                let expected = SurfaceContact {}
+                let actual = SurfaceContact {}
+                let found = vehicle_find_surface_contact(vehicle, effect, materials.view_of(), mut expected)
+                assert index.contains(effect) == found
+                assert index.find(vehicle, effect, mut actual) == found
+                assert actual == expected
+            }
+        }
+    }
+}

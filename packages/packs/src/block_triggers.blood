@@ -1,0 +1,197 @@
+namespace packs.block_triggers
+
+fn solid_surface(ctx: packs.prefab.Ctx, start: u64) -> packs.surface.Surface fails { packs.Error } {
+    let solid_opt: Option<packs.nodes.NodeSpan> = .None
+    for i in 0..ctx.layout.nodes.len() {
+        if ctx.layout.nodes[i].start == start {
+            solid_opt = .Some(ctx.layout.nodes[i])
+            break
+        }
+    }
+    let .Some(solid) = solid_opt else {
+        fail packs.err("trigger solid span")
+    }
+    let .Some(end) = solid.end else {
+        fail packs.err("trigger solid without end")
+    }
+    let trees: Vec<packs.nodes.NodeSpan> = []
+    let surfaces: Vec<packs.nodes.NodeSpan> = []
+    for i in 0..ctx.layout.nodes.len() {
+        let n = ctx.layout.nodes[i]
+        if n.start > start && n.start < end {
+            if n.class_id == 0x0904f000 {
+                trees.push(n)
+            } else if n.class_id == 0x0900c000 {
+                surfaces.push(n)
+            }
+        }
+    }
+    if trees.len() != 1 || surfaces.len() != 1 {
+        fail packs.err("legacy trigger solid tree layout not decoded")
+    }
+    try {
+        let r = gbx.reader.Reader.new(ctx.buf.view_of())
+        r.skip(trees[0].start)?
+        let ok = r.u32()? == 0x0904f006 && r.u32()? == 10 && r.u32()? == 0
+        if !ok {
+            fail packs.err("legacy trigger tree transform not decoded")
+        }
+        let .Some(tree_end) = trees[0].end else {
+            fail packs.err("trigger tree without end")
+        }
+        if surfaces[0].start >= tree_end {
+            fail packs.err("trigger surface outside tree")
+        }
+        let sr = gbx.reader.Reader.new(ctx.buf.view_of())
+        sr.skip(surfaces[0].start)?
+        let surface = ctx.surface(mut sr)?
+        let .Some(child) = surface.surf else {
+            fail packs.err("legacy trigger without surface")
+        }
+        surface.surf = .Some(packs.surface.SurfNode {
+            kind: 13,
+            surf: packs.surface.Surf.Compound {
+                surfs: [child],
+                locs: [[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]],
+                joints: [0i16],
+            },
+            gameplay_main_dir: .Some([0.0, 0.0, 1.0]),
+        })
+        surface
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+pub struct LegacyTrigger {
+    pub ground: bool,
+    pub index: u64,
+    pub start: u64,
+    pub surface: packs.surface.Surface,
+}
+
+pub fn legacy_triggers(
+    ctx: packs.prefab.Ctx,
+    info: packs.blockinfo.BlockInfo,
+) -> Vec<LegacyTrigger> fails { packs.Error } {
+    let out: Vec<LegacyTrigger> = []
+    for i in 0..info.variants.len() {
+        let v = info.variants[i]
+        if v.waypoint_trigger is .Some(_) {
+            continue
+        }
+        let .Some(start) = v.legacy_waypoint_trigger else {
+            continue
+        }
+        let surface = try {
+            solid_surface(ctx, start)?
+        } catch {
+            packs.Error { msg } => fail packs.err("${ctx.path} variant ${v.kind}/${v.index}: $msg"),
+        }
+        out.push(LegacyTrigger {
+            ground: v.kind == packs.blockinfo.VariantKind.Ground,
+            index: v.index,
+            start,
+            surface,
+        })
+    }
+    out
+}
+
+pub fn load_block_triggers(
+    set: packs.packs.PackSet,
+    path: str,
+) -> (packs.unpack.GbxHead, Vec<LegacyTrigger>) needs { std.sys.Fs } fails { packs.Error } {
+    let buf = set.read_path(path)?
+    let layout = packs.nodes.layout(buf.view_of())?
+    let parsed = packs.blockinfo.read_block_info(buf.view_of(), layout, path)?
+    let head = layout.head.clone()
+    let ctx = packs.prefab.Ctx.from_vec(move buf, move layout, path)
+    let triggers = legacy_triggers(ctx, parsed)?
+    (head, triggers)
+}
+
+fn hex_lower_u64(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    if v == 0 {
+        return "0"
+    }
+    let rev: Vec<u8> = []
+    let x = v
+    while x > 0 {
+        rev.push(digits.byte(x & 15))
+        x = x >> 4
+    }
+    let out = Vec.with_capacity<u8>(rev.len())
+    let i = rev.len()
+    while i > 0 {
+        i = i - 1
+        out.push(rev[i])
+    }
+    out.into_str_lossy()
+}
+
+pub fn load(
+    set: packs.packs.PackSet,
+    blocks: [(packs.catalog.Block, Option<u32>)],
+    id_base: u64,
+) -> packs.catalog.Catalog needs { std.sys.Fs } fails { packs.Error } {
+    let cat = packs.catalog.Catalog.default()
+    for bi in 0..blocks.len() {
+        let (block, waypoint) = blocks[bi]
+        let buf = set.read_path(block.path)?
+        let layout = packs.nodes.layout(buf.view_of())?
+        let parsed = packs.blockinfo.read_block_info(buf.view_of(), layout, block.path)?
+        let head = layout.head.clone()
+        let ctx = packs.prefab.Ctx.new(buf.view_of(), layout, block.path)
+        let actual = block.clone()
+        let changed = false
+        let triggers = legacy_triggers(ctx, parsed)?
+        for ti in 0..triggers.len() {
+            let trigger = triggers[ti]
+            let vi_opt: Option<u64> = .None
+            for vi in 0..actual.variants.len() {
+                if actual.variants[vi].ground == trigger.ground && actual.variants[vi].index == trigger.index {
+                    vi_opt = .Some(vi)
+                    break
+                }
+            }
+            let .Some(vi) = vi_opt else {
+                continue
+            }
+            let kind_str = if trigger.ground { "Ground" } else { "Air" }
+            let shape = id_base + cat.push_surface(
+                trigger.surface.clone(),
+                "${block.path}#legacy-trigger-${hex_lower_u64(trigger.start)}",
+                head,
+                block.path,
+            )
+            for group in 0..actual.variants[vi].mobils.len() {
+                for mobil in 0..actual.variants[vi].mobils[group].len() {
+                    if actual.variants[vi].mobils[group][mobil].prefab is .Some(original) {
+                        let key = "${block.path}#trigger-${kind_str}-${trigger.index}-${group}-${mobil}"
+                        cat.index.prefabs.insert(
+                            key.clone(),
+                            packs.catalog.Prefab {
+                                ents: [
+                                    packs.catalog.Ent.identity(packs.catalog.EntModel.Prefab(original.clone())),
+                                    packs.catalog.Ent.identity(packs.catalog.EntModel.BlockTrigger {
+                                        waypoint,
+                                        shape,
+                                    }),
+                                ],
+                            },
+                        )
+                        actual.variants[vi].mobils[group][mobil].prefab = .Some(key)
+                    }
+                }
+            }
+            changed = true
+        }
+        if changed {
+            cat.index.blocks.insert(block.path.clone(), move actual)
+        }
+    }
+    cat
+}

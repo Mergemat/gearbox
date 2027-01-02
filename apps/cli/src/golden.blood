@@ -1,0 +1,304 @@
+namespace gearbox_cli.golden
+
+const HELP: str = "\nDefaults: --dir is gearbox's tests/golden, --corpus DIR/corpus.tsv."
+
+pub const USAGE: str = "golden <command>\n\n  record [--corpus FILE] [--dir DIR] [--case S]... [--jobs N] [--timeout S]\n      run the engine over every case of the corpus manifest and write\n      DIR/<case>.trace.zst, and DIR/record.tsv\n  check [--dir DIR] [--case S]... [--jobs N] [--timeout S] [--packs DIR]\n        [--maps DIR]... [--perturb TICK:WORD]\n      run the engine over every trace in DIR: EXACT, or the first DIFF\n      (tick, field, expected and actual); exits nonzero unless all are\n      EXACT. --perturb flips a bit of the engine's state to show a\n      difference is caught. Maps are found by their recorded path, in\n      DIR/maps, or in --maps directories, by hash\n  list [--dir DIR] [--case S]...\n      the traces: case, map, ticks, engine\n  show TRACE [TICK]...\n      a trace's case, and its state at each TICK\n\n--case keeps cases whose id contains S. --jobs defaults to cores - 2. Corpus lines: id, map path, TMX id or -, inputs\n(file:PATH or random:SEED[:REPLAY_SEED]), ticks after race 20 ms;\ntab-separated, # comments."
+
+fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => st.kind == std.sys.FileKind.Dir,
+        .Err(_) => false,
+    }
+}
+
+pub fn golden_dir() -> str needs { std.sys.Fs } {
+    let cur = match try std.sys.Fs.resolve(".") {
+        .Ok(p) => p,
+        .Err(_) => ".",
+    }
+    while true {
+        let cand = std.path.join(cur, "tests/golden")
+        if is_dir(std.path.join(cand, "maps")) {
+            return cand
+        }
+        let .Ok(parent) = try std.path.parent(cur) else {
+            break
+        }
+        if parent == cur || parent.is_empty() {
+            break
+        }
+        cur = parent
+    }
+    "tests/golden"
+}
+
+pub fn make_factory(packs_opt: Option<str>, game: Option<str>) -> trace.TypedFactory needs { std.sys.Fs, std.sys.Env } fails { gearbox_cli.Error } {
+    let packs_dir = match packs_opt {
+        .Some(p) => p,
+        .None => match try packs.install.Game.locate(game) {
+            .Ok(g) => g.packs,
+            .Err(e) => fail gearbox_cli.Error.new(e.msg),
+        },
+    }
+    trace.TypedFactory.new(packs_dir)
+}
+
+fn hex_u64_16(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    let b = std.bytes.Bytes.with_capacity(16)
+    let shift: u64 = 60
+    for _ in 0..16u64 {
+        let nib = (v >> shift) & 0xF
+        b.push_byte(digits.byte(nib))
+        if shift >= 4 {
+            shift = shift - 4
+        }
+    }
+    (try b.to_str()).ok() ?? "0000000000000000"
+}
+
+fn take_opt_value(args: [str], mut i: u64, flag: str) -> Option<str> fails { gearbox_cli.Error } {
+    let arg = args[i]
+    let eq = "$flag="
+    if arg == flag {
+        i = i + 1
+        if i >= args.len() {
+            fail gearbox_cli.Error.new("$flag requires a value")
+        }
+        return .Some(args[i].clone())
+    }
+    if arg.starts_with(eq) {
+        return .Some(arg[eq.len()..arg.len()].clone())
+    }
+    .None
+}
+
+pub fn run(args: [str], game: Option<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { gearbox_cli.Error } {
+    if args.is_empty() || args[0] == "help" {
+        gearbox_cli.println("$USAGE\n$HELP")
+        return
+    }
+    for a in args {
+        if a == "--help" || a == "-h" {
+            gearbox_cli.println("$USAGE\n$HELP")
+            return
+        }
+    }
+    let sub = args[0]
+    let default_dir = golden_dir()
+
+    if sub == "list" {
+        let sel = Selection {}
+        let i: u64 = 1
+        while i < args.len() {
+            if take_opt_value(args, mut i, "--dir")? is .Some(v) {
+                sel.dir = .Some(v)
+            } else if take_opt_value(args, mut i, "--case")? is .Some(v) {
+                sel.cases.push(v)
+            } else {
+                fail gearbox_cli.Error.new("unknown argument ${args[i]}")
+            }
+            i = i + 1
+        }
+        let dir = sel.dir ?? default_dir
+        for (_, p) in sel.files(dir)? {
+            let t = match try trace.Trace.read(p) {
+                .Ok(v) => v,
+                .Err(e) => fail gearbox_cli.Error.new(e.message),
+            }
+            let tmx = match t.case.map.tmx {
+                .Some(id) => " tmx $id",
+                .None => "",
+            }
+            gearbox_cli.println("${t.case.id}\t${t.case.map.file}$tmx\t${t.case.source}\t${t.states.len()} states\t${t.engine}")
+        }
+        return
+    }
+
+    if sub == "show" {
+        if args.len() < 2 {
+            fail gearbox_cli.Error.new("usage: gearbox golden show TRACE [TICK]...")
+        }
+        let path = args[1]
+        let t = match try trace.Trace.read(path) {
+            .Ok(v) => v,
+            .Err(e) => fail gearbox_cli.Error.new(e.message),
+        }
+        let c = t.case
+        gearbox_cli.println("${c.id} on ${c.map.file} (${hex_u64_16(c.map.hash)}), ${c.source}: T0 ${c.t0} seed ${c.seed}, from race ${c.start_ms} ms, ${c.steps.len()} steps, by ${t.engine}")
+        for i in 2..args.len() {
+            let k_opt: Option<u64> = try std.num.parse_u64(args[i])
+            let .Some(k) = k_opt else { fail gearbox_cli.Error.new("invalid tick ${args[i]}") }
+            if k >= t.states.len() {
+                fail gearbox_cli.Error.new("tick out of range")
+            }
+            let s = t.states[k]
+            let step: Option<engine.session.Controls> = if k > 0 && k - 1 < c.steps.len() {
+                .Some(c.steps[k - 1])
+            } else {
+                .None
+            }
+            gearbox_cli.println("tick $k (after $step): $s")
+        }
+        return
+    }
+
+    if sub == "record" {
+        let sel = Selection {}
+        let workers = Workers { jobs: default_jobs(), timeout_secs: 900, packs: .None }
+        let corpus_opt: Option<str> = .None
+        let i: u64 = 1
+        while i < args.len() {
+            if take_opt_value(args, mut i, "--dir")? is .Some(v) {
+                sel.dir = .Some(v)
+            } else if take_opt_value(args, mut i, "--case")? is .Some(v) {
+                sel.cases.push(v)
+            } else if take_opt_value(args, mut i, "--corpus")? is .Some(v) {
+                corpus_opt = .Some(v)
+            } else if take_opt_value(args, mut i, "--jobs")? is .Some(v) {
+                let n: Option<u64> = try std.num.parse_u64(v)
+                let .Some(j) = n else { fail gearbox_cli.Error.new("invalid --jobs $v") }
+                workers.jobs = j
+            } else if take_opt_value(args, mut i, "--timeout")? is .Some(v) {
+                let n: Option<u64> = try std.num.parse_u64(v)
+                let .Some(t) = n else { fail gearbox_cli.Error.new("invalid --timeout $v") }
+                workers.timeout_secs = t
+            } else if take_opt_value(args, mut i, "--packs")? is .Some(v) {
+                workers.packs = .Some(v)
+            } else {
+                fail gearbox_cli.Error.new("unknown argument ${args[i]}")
+            }
+            i = i + 1
+        }
+        let dir = sel.dir ?? default_dir
+        let corpus = corpus_opt ?? std.path.join(dir, "corpus.tsv")
+        batch_record(sel, dir, corpus, mut workers, game)?
+        return
+    }
+
+    if sub == "check" {
+        let sel = Selection {}
+        let workers = Workers { jobs: default_jobs(), timeout_secs: 900, packs: .None }
+        let opts = CheckOpts {}
+        let i: u64 = 1
+        while i < args.len() {
+            if take_opt_value(args, mut i, "--dir")? is .Some(v) {
+                sel.dir = .Some(v)
+            } else if take_opt_value(args, mut i, "--case")? is .Some(v) {
+                sel.cases.push(v)
+            } else if take_opt_value(args, mut i, "--jobs")? is .Some(v) {
+                let n: Option<u64> = try std.num.parse_u64(v)
+                let .Some(j) = n else { fail gearbox_cli.Error.new("invalid --jobs $v") }
+                workers.jobs = j
+            } else if take_opt_value(args, mut i, "--timeout")? is .Some(v) {
+                let n: Option<u64> = try std.num.parse_u64(v)
+                let .Some(t) = n else { fail gearbox_cli.Error.new("invalid --timeout $v") }
+                workers.timeout_secs = t
+            } else if take_opt_value(args, mut i, "--packs")? is .Some(v) {
+                workers.packs = .Some(v)
+            } else if take_opt_value(args, mut i, "--maps")? is .Some(v) {
+                opts.maps.push(v)
+            } else if take_opt_value(args, mut i, "--perturb")? is .Some(v) {
+                opts.perturb = .Some(parse_perturb(v)?)
+            } else {
+                fail gearbox_cli.Error.new("unknown argument ${args[i]}")
+            }
+            i = i + 1
+        }
+        let dir = sel.dir ?? default_dir
+        batch_check(sel, dir, opts, mut workers, game)?
+        return
+    }
+
+    if sub == "one-record" {
+        let dir_opt: Option<str> = .None
+        let entry_opt: Option<str> = .None
+        let packs_opt: Option<str> = .None
+        let i: u64 = 1
+        while i < args.len() {
+            if take_opt_value(args, mut i, "--entry")? is .Some(v) {
+                entry_opt = .Some(v)
+            } else if take_opt_value(args, mut i, "--packs")? is .Some(v) {
+                packs_opt = .Some(v)
+            } else if dir_opt.is_none() {
+                dir_opt = .Some(args[i].clone())
+            } else {
+                fail gearbox_cli.Error.new("unknown argument ${args[i]}")
+            }
+            i = i + 1
+        }
+        let .Some(dir) = dir_opt else { fail gearbox_cli.Error.new("missing dir") }
+        let .Some(entry_s) = entry_opt else { fail gearbox_cli.Error.new("missing --entry") }
+        let entry = match try trace.Entry.parse(entry_s) {
+            .Ok(e) => e,
+            .Err(e) => fail gearbox_cli.Error.new(e.message),
+        }
+        let factory = make_factory(packs_opt, game)?
+        let began = std.sys.Clock.now()
+        let tr = match try trace.record_case<engine.session.Session>(
+            factory.name(),
+            |setup| factory.open(setup)?,
+            entry,
+            .None,
+        ) {
+            .Ok(v) => v,
+            .Err(e) => fail gearbox_cli.Error.new(e.message),
+        }
+        let out_path = trace.trace_path(dir, entry.id)
+        let bytes = match try tr.write(out_path) {
+            .Ok(n) => n,
+            .Err(e) => fail gearbox_cli.Error.new(e.message),
+        }
+        let secs = gearbox_cli.fmt_fixed((std.sys.Clock.now() - began).to_f64() / 1_000_000_000.0, 1)
+        gearbox_cli.println("${RESULT_PREFIX}OK ${tr.states.len()} states, $bytes bytes, $secs s")
+        return
+    }
+
+    if sub == "one-check" {
+        let path_opt: Option<str> = .None
+        let dir_opt: Option<str> = .None
+        let packs_opt: Option<str> = .None
+        let opts = CheckOpts {}
+        let i: u64 = 1
+        while i < args.len() {
+            if take_opt_value(args, mut i, "--dir")? is .Some(v) {
+                dir_opt = .Some(v)
+            } else if take_opt_value(args, mut i, "--packs")? is .Some(v) {
+                packs_opt = .Some(v)
+            } else if take_opt_value(args, mut i, "--maps")? is .Some(v) {
+                opts.maps.push(v)
+            } else if take_opt_value(args, mut i, "--perturb")? is .Some(v) {
+                opts.perturb = .Some(parse_perturb(v)?)
+            } else if path_opt.is_none() {
+                path_opt = .Some(args[i].clone())
+            } else {
+                fail gearbox_cli.Error.new("unknown argument ${args[i]}")
+            }
+            i = i + 1
+        }
+        let .Some(path) = path_opt else { fail gearbox_cli.Error.new("missing trace path") }
+        let .Some(dir) = dir_opt else { fail gearbox_cli.Error.new("missing --dir") }
+        let factory = make_factory(packs_opt, game)?
+        let outcome = match try trace.check_case<engine.session.Session>(
+            |setup| factory.open(setup)?,
+            path,
+            dir,
+            opts.maps.view_of(),
+            .None,
+            opts.perturb,
+        ) {
+            .Ok(v) => v,
+            .Err(e) => fail gearbox_cli.Error.new(e.message),
+        }
+        match outcome {
+            .Exact(states) => gearbox_cli.println("${RESULT_PREFIX}EXACT $states states"),
+            .Diff(tick, race_ms, diff) => {
+                gearbox_cli.println("${RESULT_PREFIX}DIFF tick $tick (race $race_ms ms) $diff")
+                fail gearbox_cli.Error.new("trace differs")
+            },
+        }
+        return
+    }
+
+    fail gearbox_cli.Error.new("unknown golden command $sub\n$USAGE")
+}

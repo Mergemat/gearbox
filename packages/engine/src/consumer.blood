@@ -1,0 +1,359 @@
+namespace engine.session
+
+@derive(Copy, Eq, Show)
+pub struct PhysicalTriangle {
+    pub v: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+    pub surface: u8 = 0,
+    pub gameplay: u8 = 0,
+}
+
+@derive(Copy, Eq, Show)
+pub struct WaypointTrigger {
+    pub waypoint: u32 = 0,
+    pub kind: u32 = 0,
+    pub min: [f32; 3] = [0.0, 0.0, 0.0],
+    pub max: [f32; 3] = [0.0, 0.0, 0.0],
+}
+
+@derive(Copy, Eq, Show)
+pub struct EffectTrigger {
+    pub effect: u8 = 0,
+    pub direction: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub min: [f32; 3] = [0.0, 0.0, 0.0],
+    pub max: [f32; 3] = [0.0, 0.0, 0.0],
+}
+
+@derive(Copy, Eq, Show)
+pub struct StaticHit {
+    pub point: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub normal: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub material: u16 = 0,
+    pub item: u32 = 0,
+    pub triangle: u32 = 0,
+    pub fraction: f32 = 0.0,
+}
+
+pub fn Session.crossing_waypoint(s: Session, ordinal: u64) -> Option<u32> {
+    if ordinal == 0 || s.race.players.is_empty() {
+        return .None
+    }
+    let idx = ordinal - 1
+    let entries = s.race.store.entries(s.race.players[0].player.race_run)
+    if idx < entries.len() {
+        .Some(entries[idx].waypoint.to_u32())
+    } else {
+        .None
+    }
+}
+
+pub fn Session.waypoint_order(s: Session, waypoint: u32) -> Option<u32> {
+    let idx = waypoint.to_u64()
+    if idx < s.race.rules.waypoints.len() {
+        .Some(s.race.rules.waypoints[idx].order)
+    } else {
+        .None
+    }
+}
+
+pub fn Session.waypoint_triggers(s: Session) -> Vec<WaypointTrigger> {
+    let items: std.Map<u32, WaypointTrigger> = std.Map.new()
+    let keys: Vec<u32> = []
+    for surface in s.world.statics.surfaces {
+        let item = s.world.statics.items[surface.item.to_u64()]
+        let .Waypoint(.Some(waypoint)) = item.entity else { continue }
+        if !item.flags.contains(engine.collision.ITEM_EVENTS_CONTACT_TIME) {
+            continue
+        }
+        let flags = s.race.rules.waypoints[waypoint.to_u64()].flags
+        let kind: u32 = if flags.contains(engine.race.WAYPOINT_FLAGS_GOAL) {
+            if flags.contains(engine.race.WAYPOINT_FLAGS_SPAWN) { 4 } else { 1 }
+        } else if flags.contains(engine.race.WAYPOINT_FLAGS_CHECKPOINT) {
+            2
+        } else {
+            0
+        }
+        let bounds = engine.shape.world_box(
+            s.world,
+            s.state,
+            engine.ids.ShapeId.Shared(engine.ids.SharedShapeId.new(surface.shape)),
+            surface.iso,
+        )
+        let min_v = bounds.center.sub(bounds.half).to_array()
+        let max_v = bounds.center.add(bounds.half).to_array()
+        match try items.get(surface.item) {
+            .Ok(existing) => {
+                let trig = existing
+                for k in 0..3u64 {
+                    trig.min[k] = std.f32.min(trig.min[k], min_v[k])
+                    trig.max[k] = std.f32.max(trig.max[k], max_v[k])
+                }
+                let _ = items.insert(surface.item, trig)
+            },
+            .Err(_) => {
+                keys.push(surface.item)
+                let _ = items.insert(surface.item, WaypointTrigger { waypoint, kind, min: min_v, max: max_v })
+            },
+        }
+    }
+    engine.numeric.quicksort(mut keys, |a: u32, b: u32| -> i32 {
+        if a < b { -1 } else if a > b { 1 } else { 0 }
+    })
+    let out = Vec.with_capacity<WaypointTrigger>(keys.len())
+    for k in keys {
+        match try items.get(k) {
+            .Ok(t) => out.push(t),
+            .Err(_) => {},
+        }
+    }
+    out
+}
+
+pub fn Session.effect_triggers(s: Session) -> Vec<EffectTrigger> {
+    let items: std.Map<u32, EffectTrigger> = std.Map.new()
+    let keys: Vec<u32> = []
+    for surface in s.world.statics.surfaces {
+        let .Gate(index) = s.world.statics.items[surface.item.to_u64()].entity else { continue }
+        if index.to_u64() >= s.world.gate_record.len() {
+            continue
+        }
+        let record = s.world.gate_record[index.to_u64()]
+        let bounds = engine.shape.world_box(
+            s.world,
+            s.state,
+            engine.ids.ShapeId.Shared(engine.ids.SharedShapeId.new(surface.shape)),
+            surface.iso,
+        )
+        let min_v = bounds.center.sub(bounds.half).to_array()
+        let max_v = bounds.center.add(bounds.half).to_array()
+        match try items.get(surface.item) {
+            .Ok(existing) => {
+                let trig = existing
+                for k in 0..3u64 {
+                    trig.min[k] = std.f32.min(trig.min[k], min_v[k])
+                    trig.max[k] = std.f32.max(trig.max[k], max_v[k])
+                }
+                let _ = items.insert(surface.item, trig)
+            },
+            .Err(_) => {
+                keys.push(surface.item)
+                let _ = items.insert(
+                    surface.item,
+                    EffectTrigger { effect: record.effect, direction: record.dir, min: min_v, max: max_v },
+                )
+            },
+        }
+    }
+    engine.numeric.quicksort(mut keys, |a: u32, b: u32| -> i32 {
+        if a < b { -1 } else if a > b { 1 } else { 0 }
+    })
+    let out = Vec.with_capacity<EffectTrigger>(keys.len())
+    for k in keys {
+        match try items.get(k) {
+            .Ok(t) => out.push(t),
+            .Err(_) => {},
+        }
+    }
+    out
+}
+
+pub fn Session.pick_static(s: Session, origin: engine.math.Vec3, direction: engine.math.Vec3) -> Option<StaticHit> {
+    if !std.f32.is_finite(origin.x)
+        || !std.f32.is_finite(origin.y)
+        || !std.f32.is_finite(origin.z)
+        || !std.f32.is_finite(direction.x)
+        || !std.f32.is_finite(direction.y)
+        || !std.f32.is_finite(direction.z)
+        || direction == engine.math.VEC3_ZERO
+    {
+        return .None
+    }
+    let wheel_ray_mask: u32 = 0x128002
+    let .Some(hit) = s.state.collision_world[s.config.manager].raycast(
+        s.world,
+        s.state,
+        engine.collision.Ray { origin, direction },
+        engine.collision.QueryFilter {
+            lists: engine.collision.LISTS_SURFACES,
+            layers: wheel_ray_mask,
+            excluded_flags: engine.collision.ItemFlags.from_bits(wheel_ray_mask),
+            ..engine.collision.QueryFilter.default()
+        },
+    ) else {
+        return .None
+    }
+    let .Some(item_id) = engine.collision.entry(s.world, s.state, hit.entry).item else { return .None }
+    let .Some(static_id) = item_id.static_item() else { return .None }
+    .Some(StaticHit {
+        point: hit.point,
+        normal: hit.normal,
+        material: hit.material,
+        item: s.world.statics.items[static_id.index()].id,
+        triangle: hit.triangle,
+        fraction: hit.fraction,
+    })
+}
+
+pub fn Session.place_car(
+    mut s: Session,
+    pose: engine.math.Iso,
+    velocity: engine.math.Vec3,
+    angular: engine.math.Vec3,
+    reset_contacts: bool,
+) {
+    let handle = engine.dyna.BodyHandle.new(s.vehicle.body)
+    assert handle.raw != std.u32.MAX
+    let tick = s.state.scene[s.config.scene].time
+    let recent = s.config.recent_event_duration
+    let meta = engine.vehicle.vis.VisMeta { tick, recent_event_duration: recent }
+    let model = s.config.model(s.vehicle.model_choice)
+    let tuning = model.assets.tuning.clone()
+    let geometry = model.assets.geometry.clone()
+    let spawn_assets = model.spawn.clone()
+    if reset_contacts {
+        let events: Vec<engine.vehicle.effects.Event> = []
+        engine.vehicle.spawn.respawn(
+            mut s.vehicle,
+            spawn_assets,
+            mut s.dyna,
+            pose,
+            engine.vehicle.spawn.RESET_FULL,
+            s.world,
+            mut s.state,
+            mut s.effects,
+            false,
+            mut events,
+            |mut v: engine.vehicle.Vehicle, d: engine.dyna.Dyna, _fresh: bool| -> () {
+                engine.vehicle.vis.vehicle_vis(mut v, d, tuning, geometry, meta, 1)
+            },
+        )
+    } else {
+        s.dyna.set_pose(handle, pose)
+        s.vehicle.quat = engine.math.Quat.from_mat3(pose.rot)
+        s.vehicle.pos = pose.pos
+        if s.vehicle.item is .Some(id) {
+            let idx = id.index()
+            s.state.dynamic_item[idx].iso = pose
+            s.state.dynamic_item[idx].pos = pose.pos
+            s.state.dynamic_item[idx].quat = s.vehicle.quat
+        }
+        s.dyna.clear_acc(handle)
+        s.vehicle.world_inverse_inertia = engine.vehicle.spawn.post_product(
+            engine.vehicle.spawn.transpose_product(pose.rot, spawn_assets.inverse_inertia),
+            pose.rot,
+        )
+    }
+    let slot = s.dyna.body_slot(handle)
+    s.dyna.bodies[slot].state.vel = velocity
+    s.dyna.bodies[slot].state.ang_vel = angular
+    s.vehicle.vel = velocity
+    s.vehicle.ang_vel = angular
+    engine.vehicle.vis.vehicle_vis(mut s.vehicle, s.dyna, tuning, geometry, meta, 1)
+    s.vehicle.visual[0] = s.vehicle.visual[1]
+}
+
+pub fn Session.static_triangles(s: Session) -> Vec<PhysicalTriangle> {
+    let triangles: Vec<PhysicalTriangle> = []
+    for item in s.world.statics.items {
+        if item.flags.contains(engine.collision.ITEM_EVENTS_CONTACT_TIME) {
+            continue
+        }
+        collect_leaf_triangles(
+            s.world.statics,
+            engine.ids.ShapeId.Shared(engine.ids.SharedShapeId.new(item.shape)),
+            item.iso.to_array(),
+            0,
+            mut triangles,
+        )
+    }
+    triangles
+}
+
+pub fn Session.shape_triangles(s: Session, shape: u32) -> Vec<PhysicalTriangle> {
+    let triangles: Vec<PhysicalTriangle> = []
+    let identity: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+    collect_leaf_triangles(
+        s.world.statics,
+        engine.ids.ShapeId.Shared(engine.ids.SharedShapeId.new(shape)),
+        identity,
+        0,
+        mut triangles,
+    )
+    triangles
+}
+
+fn apply_transform12(transform: [f32; 12], point: [f32; 3]) -> [f32; 3] {
+    [
+        transform[0] * point[0] + transform[1] * point[1] + transform[2] * point[2] + transform[9],
+        transform[3] * point[0] + transform[4] * point[1] + transform[5] * point[2] + transform[10],
+        transform[6] * point[0] + transform[7] * point[1] + transform[8] * point[2] + transform[11],
+    ]
+}
+
+fn compose_transform12(parent: [f32; 12], local_iso: engine.math.Iso) -> [f32; 12] {
+    let local = local_iso.to_array()
+    let result: [f32; 12] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for row in 0..3u64 {
+        for column in 0..3u64 {
+            result[3 * row + column] = parent[3 * row] * local[column]
+                + parent[3 * row + 1] * local[3 + column]
+                + parent[3 * row + 2] * local[6 + column]
+        }
+    }
+    let pos = apply_transform12(parent, [local[9], local[10], local[11]])
+    result[9] = pos[0]
+    result[10] = pos[1]
+    result[11] = pos[2]
+    result
+}
+
+fn collect_leaf_triangles(
+    world: engine.static_world.StaticWorld,
+    shape: engine.ids.ShapeId,
+    pose: [f32; 12],
+    depth: u64,
+    mut output: Vec<PhysicalTriangle>,
+) {
+    if depth > 16 {
+        return
+    }
+    let .Some(id) = shape.shared() else { return }
+    match world.shapes[id.index()].geometry {
+        .Compound(compound) => {
+            let n = if compound.children.len() < compound.locations.len() {
+                compound.children.len()
+            } else {
+                compound.locations.len()
+            }
+            for i in 0..n {
+                collect_leaf_triangles(
+                    world,
+                    compound.children[i],
+                    compose_transform12(pose, compound.locations[i]),
+                    depth + 1,
+                    mut output,
+                )
+            }
+        },
+        .Mesh(mesh) => {
+            let vlen = mesh.vertices.len()
+            for triangle in mesh.triangles {
+                let i0 = triangle.verts[0].to_u64()
+                let i1 = triangle.verts[1].to_u64()
+                let i2 = triangle.verts[2].to_u64()
+                if i0 >= vlen || i1 >= vlen || i2 >= vlen {
+                    continue
+                }
+                output.push(PhysicalTriangle {
+                    v: [
+                        apply_transform12(pose, mesh.vertices[i0].to_array()),
+                        apply_transform12(pose, mesh.vertices[i1].to_array()),
+                        apply_transform12(pose, mesh.vertices[i2].to_array()),
+                    ],
+                    surface: triangle.surface,
+                    gameplay: triangle.gameplay,
+                })
+            }
+        },
+        .Convex(_) => {},
+    }
+}

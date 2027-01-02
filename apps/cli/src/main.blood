@@ -1,0 +1,72 @@
+namespace gearbox_cli
+
+const HELP: str = "usage: gearbox [--game DIR] <command> [args]\n\n  setup [--game DIR]   find Trackmania, save it, build the pack cache (run this first)\n  assets <command>     game packs: extract, glTF export, checks (`gearbox assets` lists them)\n  sandbox …            placement and picking (`gearbox sandbox --help`)\n  probe MAP INPUTS CSV trick signatures along a run\n  golden <command>     golden traces (`gearbox golden` lists them)\n\n--game DIR uses the Trackmania folder (or its Packs folder) DIR for this run.\n\nGBX files:"
+
+fn dispatch() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let raw = std.os.args()
+    let args: Vec<str> = []
+    for i in 0..raw.len() {
+        args.push(raw[i].clone())
+    }
+    let game = take_game(mut args)?
+    if args.is_empty() {
+        print_help(game)
+        return
+    }
+    let cmd = args[0].clone()
+    let rest: Vec<str> = []
+    for i in 1..args.len() {
+        rest.push(args[i].clone())
+    }
+    if cmd == "setup" {
+        gearbox_cli.setup.run(rest.view_of(), game)?
+        return
+    }
+    if cmd == "assets" {
+        gearbox_cli.assets.run(rest.view_of(), game)?
+        return
+    }
+    if cmd == "golden" {
+        gearbox_cli.golden.run(rest.view_of(), game)?
+        return
+    }
+    if cmd == "sandbox" {
+        gearbox_cli.sandbox.run(rest.view_of(), game)?
+        return
+    }
+    if cmd == "probe" {
+        gearbox_cli.probe.run(rest.view_of(), game)?
+        return
+    }
+    if cmd == "help" || cmd == "-h" || cmd == "--help" {
+        print_help(game)
+        return
+    }
+    gearbox_cli.gbx_cmd.run(args.view_of(), game)?
+}
+
+fn print_help(game: Option<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let gbx_help = gearbox_cli.gbx_cmd.USAGE
+    let trimmed = if gbx_help.starts_with("usage:") {
+        gbx_help[6..gbx_help.len()].clone()
+    } else {
+        gbx_help.clone()
+    }
+    println("$HELP\n$trimmed")
+    match try packs.install.Game.locate(game) {
+        .Ok(g) => println("\nTrackmania packs: ${g.packs}"),
+        .Err(e) => println("\n${e.msg}"),
+    }
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    provide { std.tasks.PoolTasks } {
+        match try dispatch() {
+            .Ok(_) => {},
+            .Err(e) => {
+                eprintln("Error: ${e.message}")
+                std.sys.Process.exit(1)
+            },
+        }
+    }
+}

@@ -1,0 +1,74 @@
+namespace packs.visual
+
+@overflow(wrap)
+fn tree_instance_hash(iso: packs.placement.Iso) -> u32 {
+    let h: u32 = 28u32 ^ 0x5748_9862u32
+    let words: [u32; 7] = [
+        std.f32.to_bits(iso.q[0]),
+        std.f32.to_bits(iso.q[1]),
+        std.f32.to_bits(iso.q[2]),
+        std.f32.to_bits(iso.q[3]),
+        std.f32.to_bits(iso.p[0]),
+        std.f32.to_bits(iso.p[1]),
+        std.f32.to_bits(iso.p[2]),
+    ]
+    for i in 0..7u64 {
+        let k = words[i] * 0x5bd1_e995u32
+        h = (h * 0x5bd1_e995u32) ^ ((k ^ (k >> 24)) * 0x5bd1_e995u32)
+    }
+    h = h ^ (h >> 13)
+    h = h * 0x5bd1_e995u32
+    h ^ (h >> 15)
+}
+
+@overflow(wrap)
+fn tree_next(mut seed: u32) -> u32 {
+    seed = (0x3039u32 - (seed * 0x3e39_b193u32)) & 0x7fff_ffffu32
+    seed >> 16
+}
+
+fn tree_range(mut seed: u32, lo: f32, hi: f32) -> f32 {
+    (tree_next(mut seed).to_f32() / 32767.0) * (hi - lo) + lo
+}
+
+fn tree_rotate(q: [f32; 4], angle: f32, axis: u64) -> [f32; 4] {
+    let (s, c) = packs.reader_math.sincos_value(angle * 0.5)
+    let p: [f32; 4] = [c, 0.0, 0.0, 0.0]
+    p[axis] = s
+    let w = q[0]
+    let x = q[1]
+    let y = q[2]
+    let z = q[3]
+    let pc = p[0]
+    let ax = p[1]
+    let ay = p[2]
+    let az = p[3]
+    [
+        w * pc - ((ay * y + x * ax) + az * z),
+        ((x * pc + w * ax) + z * ay) - y * az,
+        ((y * pc + w * ay) + x * az) - z * ax,
+        ((z * pc + w * az) + y * ax) - x * ay,
+    ]
+}
+
+pub fn tree_pose_placement(iso: packs.placement.Iso, params: packs.veget.Params) -> (packs.placement.Iso, f32) {
+    let cur = iso
+    let seed = tree_instance_hash(cur)
+    let scale_seed = seed
+    let bin = (tree_next(mut scale_seed).to_u64() * 8) >> 15
+    let scale = 1.0 - (bin.to_f32() / 7.0) * params.scale_variation
+    let tilt = (params.tilt_degrees * std.f32.PI) / 180.0
+    if params.random_y || tilt != 0.0 {
+        let yaw: f32 = if params.random_y {
+            tree_range(mut seed, 0.0, (360.0 * std.f32.PI) / 180.0)
+        } else {
+            0.0
+        }
+        let pitch = tree_range(mut seed, -tilt, tilt)
+        let roll = tree_range(mut seed, -tilt, tilt)
+        cur.q = tree_rotate(cur.q, yaw, 2)
+        cur.q = tree_rotate(cur.q, pitch, 1)
+        cur.q = tree_rotate(cur.q, roll, 3)
+    }
+    (cur, scale)
+}

@@ -1,0 +1,89 @@
+namespace engine.world_water
+
+@derive(Copy, Eq, Show)
+pub struct Grid {
+    pub cell: [f32; 2] = [0.0, 0.0],
+    pub inverse_cell: [f32; 2] = [0.0, 0.0],
+    pub origin: [f32; 2] = [0.0, 0.0],
+    pub size: [u32; 2] = [0, 0],
+    pub default_value: u32 = 0,
+}
+
+pub const GRID_ZERO: Grid = Grid {
+    cell: [0.0, 0.0],
+    inverse_cell: [0.0, 0.0],
+    origin: [0.0, 0.0],
+    size: [0, 0],
+    default_value: 0,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Entry {
+    pub value: u32 = 0,
+    pub next: u32 = 0,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Layer {
+    pub bottom: u32 = 0,
+    pub top: u32 = 0,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Column {
+    pub surface: f32 = 0.0,
+    pub bottom: f32 = 0.0,
+    pub material: u32 = 0,
+}
+
+pub const COLUMN_ZERO: Column = Column {
+    surface: 0.0,
+    bottom: 0.0,
+    material: 0,
+}
+
+@derive(Eq, Show)
+pub struct VoxelGrid {
+    pub material: u32 = 0,
+    pub layers: Vec<Layer> = [],
+    pub grid: Grid = GRID_ZERO,
+    pub heads: Vec<u32> = [],
+    pub entries: Vec<Entry> = [],
+    pub column_count: u32 = 0,
+    pub height: f32 = 0.0,
+    pub max_y: u32 = 0,
+    pub placement: engine.math.Iso = engine.math.ISO_IDENTITY,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ModelBox {
+    pub model: u32 = 0,
+    pub placement: engine.math.Iso = engine.math.ISO_IDENTITY,
+    pub inverse: engine.math.Iso = engine.math.ISO_IDENTITY,
+}
+
+@derive(Eq, Show)
+pub struct Volume {
+    pub grid: Grid = GRID_ZERO,
+    pub default_column: Column = COLUMN_ZERO,
+    pub columns: Vec<Column> = [],
+    pub box_grid: Grid = GRID_ZERO,
+    pub boxes: Vec<ModelBox> = [],
+    pub heads: Vec<u32> = [],
+    pub entries: Vec<Entry> = [],
+}
+
+@derive(Eq, Show)
+pub struct Water {
+    pub queries_disabled: bool = false,
+    pub models: Vec<VoxelGrid> = [],
+    pub volumes: Vec<Volume> = [],
+}
+
+pub fn Water.default() -> Water {
+    Water {
+        queries_disabled: false,
+        models: [],
+        volumes: [],
+    }
+}

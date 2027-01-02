@@ -1,0 +1,828 @@
+namespace ffi
+
+@export("gb_map_stem")
+pub fn gb_map_stem(path: [u8], mut found_out: bool) -> u64 {
+    found_out = false
+    match world.paths.map_stem(bytes_to_str(path)) {
+        .Some(s) => {
+            found_out = true
+            box_str(s)
+        },
+        .None => 0u64,
+    }
+}
+
+@export("gb_clock_new")
+pub fn gb_clock_new(
+    t0: i32,
+    mut start_out: u32,
+    mut now_out: u32,
+    mut race_ms_out: i32,
+) -> bool {
+    start_out = 0u32
+    now_out = 0u32
+    race_ms_out = 0i32
+    match try engine.session.Clock.new(t0) {
+        .Ok(c) => {
+            start_out = c.start
+            now_out = c.now
+            race_ms_out = c.race_ms
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+@export("gb_prepared_new")
+pub fn gb_prepared_new(map_h: u64, packset_h: u64, mut err_out: u64) -> u64 {
+    err_out = 0u64
+    let .Some(map) = std.hot.try_box_take<gbx.map.Map>(map_h) else {
+        err_out = box_str("invalid map handle")
+        return 0u64
+    }
+    let .Some(ps) = std.hot.try_box_take<packs.packs.PackSet>(packset_h) else {
+        let _ = std.hot.try_box_put<gbx.map.Map>(map_h, move map)
+        err_out = box_str("invalid packset handle")
+        return 0u64
+    }
+    let out: u64 = provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        match try world.session.Prepared.new(map, ps) {
+            .Ok(prep) => box_shared(move prep),
+            .Err(e) => {
+                err_out = box_str(e.message)
+                0u64
+            },
+        }
+    }
+    let _ = std.hot.try_box_put<gbx.map.Map>(map_h, move map)
+    let _ = std.hot.try_box_put<packs.packs.PackSet>(packset_h, move ps)
+    out
+}
+
+@export("gb_prepared_drop")
+pub fn gb_prepared_drop(handle: u64) {
+    if handle != 0 {
+        let _ = std.hot.try_box_drop<world.session.Prepared>(handle)
+    }
+}
+
+@export("gb_prepared_open")
+pub fn gb_prepared_open(
+    prep_h: u64,
+    t0: i32,
+    has_seed: bool,
+    seed: u32,
+    car_id: i32,
+    mut err_out: u64,
+) -> u64 {
+    err_out = 0u64
+    let .Some(prep) = std.hot.try_box_take<world.session.Prepared>(prep_h) else {
+        err_out = box_str("invalid prepared handle")
+        return 0u64
+    }
+    let opts = world.session.OpenOptions {
+        t0,
+        seed: if has_seed { .Some(seed) } else { .None },
+        car: if car_id >= 0 { .Some(car_from_u8(car_id.to_u8())) } else { .None },
+    }
+    let out: u64 = provide { std.sys.SystemFs } {
+        match try prep.open(opts) {
+            .Ok(sess) => box_shared(move sess),
+            .Err(e) => {
+                err_out = box_str(e.message)
+                0u64
+            },
+        }
+    }
+    let _ = std.hot.try_box_put<world.session.Prepared>(prep_h, move prep)
+    out
+}
+
+@export("gb_world_open_file")
+pub fn gb_world_open_file(
+    map_path: [u8],
+    packs_dir: [u8],
+    t0: i32,
+    has_seed: bool,
+    seed: u32,
+    car_id: i32,
+    mut err_out: u64,
+) -> u64 {
+    err_out = 0u64
+    let opts = world.session.OpenOptions {
+        t0,
+        seed: if has_seed { .Some(seed) } else { .None },
+        car: if car_id >= 0 { .Some(car_from_u8(car_id.to_u8())) } else { .None },
+    }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        match try world.session.open_file(bytes_to_str(map_path), bytes_to_str(packs_dir), opts) {
+            .Ok(sess) => box_shared(move sess),
+            .Err(e) => {
+                err_out = box_str(e.message)
+                0u64
+            },
+        }
+    }
+}
+
+@export("gb_session_clone")
+pub fn gb_session_clone(sess_h: u64) -> u64 {
+    if sess_h == 0 {
+        return 0u64
+    }
+    let res = std.hot.try_with_box<engine.session.Session, engine.session.Session>(sess_h, |s| s.clone())
+    match move res {
+        .Some(cloned) => box_shared(move cloned),
+        .None => 0u64,
+    }
+}
+
+@export("gb_session_drop")
+pub fn gb_session_drop(sess_h: u64) {
+    if sess_h != 0 {
+        let _ = std.hot.try_box_drop<engine.session.Session>(sess_h)
+    }
+}
+
+@export("gb_session_save")
+pub fn gb_session_save(sess_h: u64) -> u64 {
+    if sess_h == 0 {
+        return 0u64
+    }
+    let res = std.hot.try_with_box<engine.session.Session, engine.session.Savestate>(sess_h, |s| s.save())
+    match move res {
+        .Some(saved) => box_shared(move saved),
+        .None => 0u64,
+    }
+}
+
+@export("gb_savestate_drop")
+pub fn gb_savestate_drop(save_h: u64) {
+    if save_h != 0 {
+        let _ = std.hot.try_box_drop<engine.session.Savestate>(save_h)
+    }
+}
+
+@export("gb_savestate_id")
+pub fn gb_savestate_id(save_h: u64) -> u64 {
+    if save_h == 0 {
+        return 0u64
+    }
+    std.hot.try_with_box<engine.session.Savestate, u64>(save_h, |st| st.id) ?? 0u64
+}
+
+@export("gb_session_restore")
+pub fn gb_session_restore(sess_h: u64, save_h: u64) -> bool {
+    let .Some(saved) = std.hot.try_with_box<engine.session.Savestate, engine.session.Savestate>(save_h, |st| st.clone()) else {
+        return false
+    }
+    let ok = std.hot.try_with_box_mut<engine.session.Session, bool>(sess_h, |mut s| {
+        s.restore_owned(move saved)
+        true
+    })
+    ok ?? false
+}
+
+@export("gb_session_step")
+pub fn gb_session_step(sess_h: u64, gas: f32, brake: f32, steer: f32) -> bool {
+    let c = engine.session.Controls { gas, brake, steer }
+    let ok = std.hot.try_with_box_mut<engine.session.Session, bool>(sess_h, |mut s| {
+        s.step(c)
+        true
+    })
+    ok ?? false
+}
+
+@export("gb_session_step_applied")
+pub fn gb_session_step_applied(sess_h: u64, gas: f32, brake: f32, steer: f32) -> bool {
+    let c = engine.session.Controls { gas, brake, steer }
+    let ok = std.hot.try_with_box_mut<engine.session.Session, bool>(sess_h, |mut s| {
+        s.step_applied(c)
+        true
+    })
+    ok ?? false
+}
+
+fn input_state_from_gb(g: GbInputState) -> engine.race.InputState {
+    engine.race.InputState {
+        bits: engine.race.InputBits { raw: g.bits },
+        axes: g.axes,
+        shorts: g.shorts,
+        buttons: g.buttons,
+    }
+}
+
+fn input_state_to_gb(i: engine.race.InputState) -> GbInputState {
+    GbInputState {
+        bits: i.bits.raw,
+        axes: i.axes,
+        shorts: i.shorts,
+        buttons: i.buttons,
+    }
+}
+
+@export("gb_session_step_with_input")
+pub fn gb_session_step_with_input(
+    sess_h: u64,
+    gas: f32,
+    brake: f32,
+    steer: f32,
+    input: GbInputState,
+) -> bool {
+    let c = engine.session.Controls { gas, brake, steer }
+    let inp = input_state_from_gb(input)
+    let ok = std.hot.try_with_box_mut<engine.session.Session, bool>(sess_h, |mut s| {
+        s.step_with_input(c, inp)
+        true
+    })
+    ok ?? false
+}
+
+@export("gb_session_step_applied_with_input")
+pub fn gb_session_step_applied_with_input(
+    sess_h: u64,
+    gas: f32,
+    brake: f32,
+    steer: f32,
+    input: GbInputState,
+) -> bool {
+    let c = engine.session.Controls { gas, brake, steer }
+    let inp = input_state_from_gb(input)
+    let ok = std.hot.try_with_box_mut<engine.session.Session, bool>(sess_h, |mut s| {
+        s.step_applied_with_input(c, inp)
+        true
+    })
+    ok ?? false
+}
+
+@export("gb_session_respawn")
+pub fn gb_session_respawn(sess_h: u64, standing: bool) -> bool {
+    let ok = std.hot.try_with_box_mut<engine.session.Session, bool>(sess_h, |mut s| s.respawn(standing))
+    ok ?? false
+}
+
+@export("gb_session_place_car")
+pub fn gb_session_place_car(
+    sess_h: u64,
+    arg: GbPlaceCar,
+    reset_contacts: bool,
+) -> bool {
+    let m = engine.math.Mat3 {
+        rows: [
+            engine.math.Vec3.new(arg.rot[0], arg.rot[1], arg.rot[2]),
+            engine.math.Vec3.new(arg.rot[3], arg.rot[4], arg.rot[5]),
+            engine.math.Vec3.new(arg.rot[6], arg.rot[7], arg.rot[8]),
+        ],
+    }
+    let iso = engine.math.Iso.new(m, engine.math.Vec3.from_array(arg.pos))
+    let v = engine.math.Vec3.from_array(arg.vel)
+    let av = engine.math.Vec3.from_array(arg.ang_vel)
+    let ok = std.hot.try_with_box_mut<engine.session.Session, bool>(sess_h, |mut s| {
+        s.place_car(iso, v, av, reset_contacts)
+        true
+    })
+    ok ?? false
+}
+
+@export("gb_session_set_seed")
+pub fn gb_session_set_seed(sess_h: u64, has_seed: bool, seed: u32) -> bool {
+    let opt: Option<u32> = if has_seed { .Some(seed) } else { .None }
+    let ok = std.hot.try_with_box_mut<engine.session.Session, bool>(sess_h, |mut s| {
+        s.seed = opt
+        true
+    })
+    ok ?? false
+}
+
+@export("gb_session_get_seed")
+pub fn gb_session_get_seed(sess_h: u64, mut has_seed_out: bool) -> u32 {
+    has_seed_out = false
+    let res = std.hot.try_with_box<engine.session.Session, Option<u32>>(sess_h, |s| s.seed)
+    match res {
+        .Some(.Some(v)) => {
+            has_seed_out = true
+            v
+        },
+        _ => 0u32,
+    }
+}
+
+@export("gb_session_race_ms")
+pub fn gb_session_race_ms(sess_h: u64) -> i32 {
+    std.hot.try_with_box<engine.session.Session, i32>(sess_h, |s| s.race_ms()) ?? 0i32
+}
+
+@export("gb_session_clock_now")
+pub fn gb_session_clock_now(sess_h: u64) -> u32 {
+    std.hot.try_with_box<engine.session.Session, u32>(sess_h, |s| s.clock.now) ?? 0u32
+}
+
+@export("gb_session_applied")
+pub fn gb_session_applied(sess_h: u64, mut out: GbControls) -> bool {
+    let res = std.hot.try_with_box<engine.session.Session, engine.session.Controls>(sess_h, |s| s.applied)
+    match res {
+        .Some(c) => {
+            out = GbControls { gas: c.gas, brake: c.brake, steer: c.steer }
+            true
+        },
+        .None => false,
+    }
+}
+
+@export("gb_session_input")
+pub fn gb_session_input(sess_h: u64, mut out: GbInputState) -> bool {
+    let res = std.hot.try_with_box<engine.session.Session, engine.race.InputState>(sess_h, |s| s.input)
+    match res {
+        .Some(inp) => {
+            out = input_state_to_gb(inp)
+            true
+        },
+        .None => false,
+    }
+}
+
+@export("gb_session_initial_pose")
+pub fn gb_session_initial_pose(sess_h: u64, mut out: GbPose12) -> bool {
+    let res = std.hot.try_with_box<engine.session.Session, engine.math.Iso>(sess_h, |s| s.config.initial_pose)
+    match res {
+        .Some(iso) => {
+            let r = iso.rot.to_array()
+            let p = iso.pos.to_array()
+            let m: [f32; 12] = [r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], p[0], p[1], p[2]]
+            out = GbPose12 { m }
+            true
+        },
+        .None => false,
+    }
+}
+
+fn fill_body(b: engine.dyna.BodyState) -> GbBody {
+    GbBody {
+        rot: b.rot.to_array(),
+        pos: b.pos.to_array(),
+        quat: b.quat.to_array(),
+        vel: b.vel.to_array(),
+        ang_vel: b.ang_vel.to_array(),
+    }
+}
+
+@export("gb_session_body")
+pub fn gb_session_body(sess_h: u64, mut out: GbBody) -> bool {
+    let res = std.hot.try_with_box<engine.session.Session, GbBody>(sess_h, |s| fill_body(s.body()))
+    match res {
+        .Some(b) => {
+            out = b
+            true
+        },
+        .None => false,
+    }
+}
+
+@export("gb_session_frame")
+pub fn gb_session_frame(sess_h: u64, mut out: GbFrame) -> bool {
+    let res = std.hot.try_with_box<engine.session.Session, GbFrame>(sess_h, |s| {
+        let body = search.Body.from_state(s.body())
+        let car = s.vehicle
+        let active = s.config.model(car.model_choice)
+        let wheels: [GbWheelFrame; 4] = [
+            GbWheelFrame { contact: 0, material: 0, pad0: 0, spin: 0.0, steer: 0.0, position: [0.0; 3], travel: 0.0 },
+            GbWheelFrame { contact: 0, material: 0, pad0: 0, spin: 0.0, steer: 0.0, position: [0.0; 3], travel: 0.0 },
+            GbWheelFrame { contact: 0, material: 0, pad0: 0, spin: 0.0, steer: 0.0, position: [0.0; 3], travel: 0.0 },
+            GbWheelFrame { contact: 0, material: 0, pad0: 0, spin: 0.0, steer: 0.0, position: [0.0; 3], travel: 0.0 },
+        ]
+        for i in 0..4u64 {
+            let w = car.wheels[i]
+            let pos = car.wheel_poses[i].transform.pos
+            let travel = pos.y - active.assets.geometry.wheels[i].anchor.y
+            wheels[i] = GbWheelFrame {
+                contact: if w.contact != 0 { 1u8 } else { 0u8 },
+                material: w.material,
+                pad0: 0u16,
+                spin: w.spin_angle,
+                steer: w.steering_angle,
+                position: pos.to_array(),
+                travel,
+            }
+        }
+        let cp_count = s.checkpoint_count()
+        let waypoints: u16 = cp_count.to_u16()
+        let has_finish: u8 = 0
+        let finish: u32 = 0
+        if s.finish_ms() is .Some(f) {
+            has_finish = 1u8
+            finish = f
+        }
+        let has_last: u8 = 0
+        let last_wp: u32 = 0
+        let last_ms: u32 = 0
+        if cp_count > 0 {
+            if s.checkpoint_at((cp_count - 1).to_u64()) is .Some((ms, wp)) {
+                has_last = 1u8
+                last_wp = wp
+                last_ms = ms
+            }
+        }
+        GbFrame {
+            race_ms: s.race_ms(),
+            model: car_to_u8(active.car),
+            has_finish,
+            has_last_crossing: has_last,
+            pad0: 0u8,
+            waypoints,
+            effects: s.effects_active().raw,
+            finish,
+            last_crossing_waypoint: last_wp,
+            last_crossing_ms: last_ms,
+            body: body.values,
+            wheels,
+        }
+    })
+    match res {
+        .Some(f) => {
+            out = f
+            true
+        },
+        .None => false,
+    }
+}
+
+@export("gb_session_net_state")
+pub fn gb_session_net_state(sess_h: u64, mut out: GbNetState) -> bool {
+    let res = std.hot.try_with_box<engine.session.Session, GbNetState>(sess_h, |s| {
+        let body = fill_body(s.body())
+        let v = s.vehicle
+        let active = s.config.model(v.model_choice)
+        let tuning = active.assets.tuning
+        let wheels: [GbNetWheel; 4] = [
+            GbNetWheel { contact: 0, material: 0, slipping: 0, pad0: 0, slip: 0.0, suspension_length: 0.0, steering_angle: 0.0, spin: 0.0, suspension_rate: 0.0, drive_coefficient: 0.0, effect_level: 0.0, contact_normal: [0.0; 3], wheel_layer: 0.0 },
+            GbNetWheel { contact: 0, material: 0, slipping: 0, pad0: 0, slip: 0.0, suspension_length: 0.0, steering_angle: 0.0, spin: 0.0, suspension_rate: 0.0, drive_coefficient: 0.0, effect_level: 0.0, contact_normal: [0.0; 3], wheel_layer: 0.0 },
+            GbNetWheel { contact: 0, material: 0, slipping: 0, pad0: 0, slip: 0.0, suspension_length: 0.0, steering_angle: 0.0, spin: 0.0, suspension_rate: 0.0, drive_coefficient: 0.0, effect_level: 0.0, contact_normal: [0.0; 3], wheel_layer: 0.0 },
+            GbNetWheel { contact: 0, material: 0, slipping: 0, pad0: 0, slip: 0.0, suspension_length: 0.0, steering_angle: 0.0, spin: 0.0, suspension_rate: 0.0, drive_coefficient: 0.0, effect_level: 0.0, contact_normal: [0.0; 3], wheel_layer: 0.0 },
+        ]
+        for i in 0..4u64 {
+            let w = v.wheels[i]
+            wheels[i] = GbNetWheel {
+                contact: w.contact.to_u8(),
+                material: w.material,
+                slipping: w.slipping.to_u8(),
+                pad0: 0u8,
+                slip: w.slip,
+                suspension_length: w.suspension_length,
+                steering_angle: w.steering_angle,
+                spin: w.spin,
+                suspension_rate: w.suspension_rate,
+                drive_coefficient: w.drive_coefficient,
+                effect_level: w.effect_level,
+                contact_normal: [w.contact_normal_x, w.contact_normal_y, w.contact_normal_z],
+                wheel_layer: v.wheel_layers[i],
+            }
+        }
+        GbNetState {
+            body,
+            vehicle_pos: v.pos.to_array(),
+            clock_now: s.clock.now,
+            race_ms: s.race_ms(),
+            rpm: v.rpm,
+            gear: v.gear.to_u8(),
+            model_choice: v.model_choice.to_u8(),
+            car_id: car_to_u8(active.car),
+            turbo_active: v.turbo_active.to_u8(),
+            boost_level: v.boost_level.to_u8(),
+            effect_cut: if engine.vehicle.forces.vehicle_effect_mode_is(v, engine.vehicle.forces.PedalMode.Cut) { 1u8 } else { 0u8 },
+            effect_flag_8: if engine.vehicle.forces.vehicle_has_effect_flag(v, 8) { 1u8 } else { 0u8 },
+            effect_flag_4: if engine.vehicle.forces.vehicle_has_effect_flag(v, 4) { 1u8 } else { 0u8 },
+            effect_flag_16: if engine.vehicle.forces.vehicle_has_effect_flag(v, 16) { 1u8 } else { 0u8 },
+            forced_speed_active: if v.forced_speed != 0.0 || v.forced_speed_integer != 0 { 1u8 } else { 0u8 },
+            gearbox_state: v.gearbox_state.to_u8(),
+            reversing: v.reversing.to_u8(),
+            drift_direction: v.drift_direction.to_i8(),
+            drift_yaw_state: v.drift_yaw_state.to_i8(),
+            slip_armed: v.slip_armed.to_u8(),
+            in_water: v.in_water.to_u8(),
+            special_grip_blend_active: v.special_grip_blend_active.to_u8(),
+            body_contact: v.body_contact.to_u8(),
+            pad0: 0u16,
+            suspension_rest_length: tuning.suspension_rest_length,
+            turbo_end: v.turbo_end,
+            turbo_duration_ms: v.turbo_duration_ms,
+            level_power_scale: v.level_power_scale,
+            level_power: engine.vehicle.forces.vehicle_level_power(v, tuning),
+            level_power_base: tuning.level_power_base,
+            steering: v.steering,
+            shift_remaining: v.shift_remaining,
+            grip_meter: v.grip_meter,
+            special_grip_blend: v.special_grip_blend,
+            drift_thrust_scale: v.drift_thrust_scale,
+            immersion: v.immersion,
+            forced_speed: v.forced_speed,
+            steering_scale: v.steering_scale,
+            grip_scale: v.grip_scale,
+            vehicle_effect_speed_scale: v.vehicle_effect_speed_scale,
+            gravity_effect_scale: v.gravity_effect_scale,
+            drift_release_begin: v.drift_release_begin,
+            drift_thrust_begin: v.drift_thrust_begin,
+            thrust_boost_until: v.thrust_boost_until,
+            brake_history_count: v.brake_history.count,
+            controls_steer: v.controls.steer,
+            controls_gas: v.controls.gas,
+            controls_brake: v.controls.brake,
+            ground_pull_duration_ms: v.ground_pull_duration_ms,
+            boost_last_contact: v.boost_last_contact,
+            frozen_until: v.frozen_until,
+            respawn_count: s.respawn_count(),
+            wheels,
+        }
+    })
+    match res {
+        .Some(st) => {
+            out = st
+            true
+        },
+        .None => false,
+    }
+}
+
+@export("gb_session_raycast")
+pub fn gb_session_raycast(
+    sess_h: u64,
+    ox: f32, oy: f32, oz: f32,
+    dx: f32, dy: f32, dz: f32,
+    layers: u32,
+    lists: u32,
+    mut out: GbRayHit,
+) -> bool {
+    let res = std.hot.try_with_box<engine.session.Session, Option<GbRayHit>>(sess_h, |s| {
+        let mgr = s.state.collision_world[s.config.manager]
+        let ray = engine.collision.Ray {
+            origin: engine.math.Vec3.new(ox, oy, oz),
+            direction: engine.math.Vec3.new(dx, dy, dz),
+        }
+        let filter = engine.collision.QueryFilter {
+            lists: engine.collision.Lists { raw: lists.to_u8() },
+            layers,
+            ..engine.collision.QueryFilter {}
+        }
+        match mgr.raycast(s.world, s.state, ray, filter) {
+            .Some(hit) => .Some(GbRayHit { fraction: hit.fraction, normal: hit.normal.to_array() }),
+            .None => .None,
+        }
+    })
+    match res {
+        .Some(.Some(hit)) => {
+            out = hit
+            true
+        },
+        _ => false,
+    }
+}
+
+@export("gb_session_pick_static")
+pub fn gb_session_pick_static(
+    sess_h: u64,
+    ox: f32, oy: f32, oz: f32,
+    dx: f32, dy: f32, dz: f32,
+    mut out: GbPickHit,
+) -> bool {
+    let res = std.hot.try_with_box<engine.session.Session, Option<GbPickHit>>(sess_h, |s| {
+        match s.pick_static(engine.math.Vec3.new(ox, oy, oz), engine.math.Vec3.new(dx, dy, dz)) {
+            .Some(hit) => .Some(GbPickHit {
+                point: hit.point.to_array(),
+                normal: hit.normal.to_array(),
+                surface: hit.material.to_u8(),
+                gameplay: (hit.material >> 8).to_u8(),
+                material: hit.material,
+                item: hit.item.to_u64(),
+                triangle: hit.triangle,
+                fraction: hit.fraction,
+            }),
+            .None => .None,
+        }
+    })
+    match res {
+        .Some(.Some(hit)) => {
+            out = hit
+            true
+        },
+        _ => false,
+    }
+}
+
+fn write_triangles_vec(tris: [engine.session.PhysicalTriangle]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(4 + tris.len() * 38)
+    write_u32(mut b, tris.len().to_u32())
+    for t in tris {
+        for vi in 0..3u64 {
+            write_f32(mut b, t.v[vi][0])
+            write_f32(mut b, t.v[vi][1])
+            write_f32(mut b, t.v[vi][2])
+        }
+        write_u8(mut b, t.surface)
+        write_u8(mut b, t.gameplay)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+@export("gb_session_static_triangles_bin")
+pub fn gb_session_static_triangles_bin(sess_h: u64) -> u64 {
+    let res = std.hot.try_with_box<engine.session.Session, Vec<u8>>(sess_h, |s| {
+        let tris = s.static_triangles()
+        write_triangles_vec(tris.view_of())
+    })
+    match move res {
+        .Some(v) => box_bytes(move v),
+        .None => 0u64,
+    }
+}
+
+@export("gb_session_shape_triangles_bin")
+pub fn gb_session_shape_triangles_bin(sess_h: u64, shape_id: u32) -> u64 {
+    let res = std.hot.try_with_box<engine.session.Session, Vec<u8>>(sess_h, |s| {
+        let tris = s.shape_triangles(shape_id)
+        write_triangles_vec(tris.view_of())
+    })
+    match move res {
+        .Some(v) => box_bytes(move v),
+        .None => 0u64,
+    }
+}
+
+@export("gb_session_static_bounds")
+pub fn gb_session_static_bounds(sess_h: u64, mut out: GbBounds6) -> bool {
+    let res = std.hot.try_with_box<engine.session.Session, GbBounds6>(sess_h, |s| {
+        let b = s.world.statics.tree.bounds
+        GbBounds6 { b: [b.center.x, b.center.y, b.center.z, b.half.x, b.half.y, b.half.z] }
+    })
+    match res {
+        .Some(v) => {
+            out = v
+            true
+        },
+        .None => false,
+    }
+}
+
+@export("gb_session_static_triangles_in_aabb_bin")
+pub fn gb_session_static_triangles_in_aabb_bin(
+    sess_h: u64,
+    cx: f32, cy: f32, cz: f32,
+    hx: f32, hy: f32, hz: f32,
+) -> u64 {
+    let res = std.hot.try_with_box<engine.session.Session, Vec<u8>>(sess_h, |s| {
+        let statics = s.world.statics
+        let column = engine.math.Aabb.new(
+            engine.math.Vec3.new(cx, cy, cz),
+            engine.math.Vec3.new(hx, hy, hz),
+        )
+        let out_tris: Vec<engine.session.PhysicalTriangle> = []
+        let q = engine.tree.AabbQuery.new(column)
+        while q.next(statics.tree.nodes.view_of()) is .Some(id) {
+            let sid = id.to_u64()
+            if sid >= statics.surfaces.len() { continue }
+            let surface = statics.surfaces[sid]
+            if statics.items[surface.item.to_u64()].flags.contains(engine.collision.ITEM_EVENTS_CONTACT_TIME) {
+                continue
+            }
+            match statics.shapes[surface.shape.to_u64()].geometry {
+                .Mesh(mesh) => {
+                    let iso = surface.iso
+                    let local = engine.math.Aabb.new(
+                        iso.rot.transpose_mul_vec(column.center.sub(iso.pos)),
+                        iso.rot.transpose().abs().mul_vec(column.half),
+                    )
+                    let mq = engine.tree.AabbQuery.new(local)
+                    while mq.next(mesh.tree.nodes.view_of()) is .Some(tid) {
+                        let ti = tid.to_u64()
+                        if ti >= mesh.triangles.len() { continue }
+                        let tri = mesh.triangles[ti]
+                        let v0 = tri.verts[0].to_u64()
+                        let v1 = tri.verts[1].to_u64()
+                        let v2 = tri.verts[2].to_u64()
+                        if v0 >= mesh.vertices.len() || v1 >= mesh.vertices.len() || v2 >= mesh.vertices.len() {
+                            continue
+                        }
+                        out_tris.push(engine.session.PhysicalTriangle {
+                            v: [
+                                iso.transform_point(mesh.vertices[v0]).to_array(),
+                                iso.transform_point(mesh.vertices[v1]).to_array(),
+                                iso.transform_point(mesh.vertices[v2]).to_array(),
+                            ],
+                            surface: tri.surface,
+                            gameplay: tri.gameplay,
+                        })
+                    }
+                },
+                _ => {},
+            }
+        }
+        write_triangles_vec(out_tris.view_of())
+    })
+    match move res {
+        .Some(v) => box_bytes(move v),
+        .None => 0u64,
+    }
+}
+
+@export("gb_session_static_items_bin")
+pub fn gb_session_static_items_bin(sess_h: u64) -> u64 {
+    let res = std.hot.try_with_box<engine.session.Session, Vec<u8>>(sess_h, |s| {
+        let items = s.world.statics.items
+        let b = std.bytes.Bytes.with_capacity(4 + items.len() * 56)
+        write_u32(mut b, items.len().to_u32())
+        for it in items {
+            write_u32(mut b, it.shape)
+            write_u32(mut b, it.flags.raw.to_u32())
+            let r = it.iso.rot.to_array()
+            let p = it.iso.pos.to_array()
+            for i in 0..9u64 { write_f32(mut b, r[i]) }
+            write_f32(mut b, p[0])
+            write_f32(mut b, p[1])
+            write_f32(mut b, p[2])
+        }
+        std.bytes.Bytes.into_vec(move b)
+    })
+    match move res {
+        .Some(v) => box_bytes(move v),
+        .None => 0u64,
+    }
+}
+
+@export("gb_session_effect_triggers_bin")
+pub fn gb_session_effect_triggers_bin(sess_h: u64) -> u64 {
+    let res = std.hot.try_with_box<engine.session.Session, Vec<u8>>(sess_h, |s| {
+        let triggers = s.effect_triggers()
+        let b = std.bytes.Bytes.with_capacity(4 + triggers.len() * 40)
+        write_u32(mut b, triggers.len().to_u32())
+        for tr in triggers {
+            write_f32(mut b, tr.min[0]); write_f32(mut b, tr.min[1]); write_f32(mut b, tr.min[2])
+            write_f32(mut b, tr.max[0]); write_f32(mut b, tr.max[1]); write_f32(mut b, tr.max[2])
+            write_f32(mut b, tr.direction.x); write_f32(mut b, tr.direction.y); write_f32(mut b, tr.direction.z)
+            write_u8(mut b, tr.effect)
+        }
+        std.bytes.Bytes.into_vec(move b)
+    })
+    match move res {
+        .Some(v) => box_bytes(move v),
+        .None => 0u64,
+    }
+}
+
+@export("gb_session_waypoint_order")
+pub fn gb_session_waypoint_order(sess_h: u64, waypoint: u32, mut found_out: bool) -> u32 {
+    found_out = false
+    let res = std.hot.try_with_box<engine.session.Session, Option<u32>>(sess_h, |s| {
+        let idx = waypoint.to_u64()
+        if idx < s.race.rules.waypoints.len() {
+            .Some(s.race.rules.waypoints[idx].order)
+        } else {
+            .None
+        }
+    })
+    match res {
+        .Some(.Some(v)) => {
+            found_out = true
+            v
+        },
+        _ => 0u32,
+    }
+}
+
+@export("gb_session_race_bin")
+pub fn gb_session_race_bin(sess_h: u64) -> u64 {
+    let res = std.hot.try_with_box<engine.session.Session, Vec<u8>>(sess_h, |s| {
+        let r = s.race
+        let b = std.bytes.Bytes.new()
+        write_u8(mut b, if r.rules.lap_race { 1u8 } else { 0u8 })
+        write_u32(mut b, r.rules.laps)
+        write_u32(mut b, r.rules.checkpoints_per_lap)
+        write_u32(mut b, r.rules.waypoints.len().to_u32())
+        for wp in r.rules.waypoints {
+            write_u8(mut b, if wp.linked { 1u8 } else { 0u8 })
+            write_u32(mut b, wp.flags.raw)
+            write_u32(mut b, wp.group)
+            write_u32(mut b, wp.order)
+            let rot = wp.pose.rot.to_array()
+            let pos = wp.pose.pos.to_array()
+            for i in 0..9u64 { write_f32(mut b, rot[i]) }
+            write_f32(mut b, pos[0]); write_f32(mut b, pos[1]); write_f32(mut b, pos[2])
+        }
+        write_u32(mut b, r.players.len().to_u32())
+        for pl in r.players {
+            write_u32(mut b, pl.player.race_run)
+            write_u32(mut b, pl.player.lap_run)
+        }
+        write_u32(mut b, r.store.chunks.len().to_u32())
+        for ch in r.store.chunks {
+            write_u32(mut b, ch.run)
+            write_u32(mut b, ch.entries.len().to_u32())
+            for e in ch.entries {
+                write_u32(mut b, e.time)
+                write_u32(mut b, e.waypoint.to_u32())
+            }
+        }
+        std.bytes.Bytes.into_vec(move b)
+    })
+    match move res {
+        .Some(v) => box_bytes(move v),
+        .None => 0u64,
+    }
+}

@@ -1,0 +1,366 @@
+namespace gbx
+
+fn words_to_bytes(words: [u32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for w in words {
+        out.push_u32_le(w)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn i32_words_to_bytes(words: [i32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for w in words {
+        out.push_u32_le(w.to_u32())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn make_gbx(cls: u32, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("GBX")
+    out.push_byte(6u8)
+    out.push_byte(0u8)
+    out.push_str("BUUR")
+    out.push_u32_le(cls)
+    out.push_u32_le(0u32)
+    out.push_u32_le(4u32)
+    out.push_u32_le(0u32)
+    out.push_bytes(body)
+    out.push_u32_le(gbx.reader.FACADE)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "skippable chunks are bounded even when handler declines" {
+    let bytes = words_to_bytes([1u32, gbx.reader.SKIP, 4u32, 55u32, gbx.reader.FACADE])
+    let r = gbx.reader.Reader.new(bytes)
+    r.chunks("fixture") { mut r, _, _ =>
+        assert r.remaining() == 4
+        assert r.u32()? == 55
+        assert r.peek_u32() is .None
+        let res: Result<u8, gbx.Error> = try r.u8()
+        assert res.is_err()
+        false
+    }?
+    assert r.remaining() == 0
+}
+
+test "nested chunks cannot consume parent terminator" {
+    let bytes = words_to_bytes([1u32, gbx.reader.SKIP, 12u32, 2u32, gbx.reader.SKIP, 4u32, gbx.reader.FACADE])
+    let r = gbx.reader.Reader.new(bytes)
+    let res: Result<(), gbx.Error> = try r.chunks("outer") { mut r, _, _ =>
+        r.chunks("inner") { _, _, _ => false }?
+        true
+    }
+    assert res.is_err()
+    assert r.buf_len() == bytes.len()
+}
+
+test "incomplete ticks clear only fields already read" {
+    let cases: [(Vec<u8>, u64, u64); 3] = [
+        ([], 0, 0),
+        ([1u8], 1, 0),
+        ([8u8, 0u8, 0u8, 0u8, 16u8], 1, 1),
+    ]
+    for c in move cases {
+        let (data, state_at, extra_at) = move c
+        let p = gbx.inputs.PlayerInputs { version: 12, start_offset_ms: .None, ticks: 2, data }
+        let decoded = p.decode()?
+        assert decoded.truncated_at == .Some(0)
+        assert decoded.ticks.len() == 2
+        assert decoded.ticks[0] == gbx.inputs.TickInput.default()
+        assert decoded.ticks[1] == gbx.inputs.TickInput.default()
+        assert decoded.state_words[decoded.state_words.len() - 1] == gbx.inputs.StateWord { tick: state_at, word: 0 }
+        assert decoded.extra_words[decoded.extra_words.len() - 1] == gbx.inputs.ExtraWord { tick: extra_at, word: 0 }
+    }
+}
+
+test "impossible duration fails before allocating ticks" {
+    let p = gbx.inputs.PlayerInputs {
+        version: 12,
+        start_offset_ms: .Some(std.i32.MAX),
+        ticks: std.u64.MAX,
+        data: [],
+    }
+    let res: Result<gbx.inputs.DecodedInputs, gbx.Error> = try p.decode()
+    assert res.is_err()
+}
+
+test "respawn flags clear when controls are reused" {
+    let p = gbx.inputs.PlayerInputs {
+        version: 12,
+        start_offset_ms: .Some(0),
+        ticks: 6,
+        data: [8u8, 0, 0, 0, 48, 2, 0, 0, 128, 172, 35, 0, 0, 0, 224, 8, 0, 0, 0, 240, 1],
+    }
+    let decoded = p.decode()?
+    let word: u64 = 0
+    let states: Vec<u64> = []
+    for tick in 0..6u64 {
+        for sw in decoded.state_words {
+            if sw.tick == tick {
+                word = sw.word
+            }
+        }
+        states.push(word & ((1u64 << 31) | (1u64 << 33)))
+    }
+    assert states == [0u64, 1u64 << 31, 0, 1u64 << 33, 0, 0]
+}
+
+test "abbreviated inputs keep buttons and clear transient flags" {
+    let p = gbx.inputs.PlayerInputs {
+        version: 12,
+        start_offset_ms: .Some(0),
+        ticks: 3,
+        data: [72u8, 0, 2, 224, 159, 74, 215, 1],
+    }
+    let decoded = p.decode()?
+    assert decoded.state_words == [
+        gbx.inputs.StateWord { tick: 0, word: 0x3F8008012 },
+        gbx.inputs.StateWord { tick: 1, word: 0x8002 },
+        gbx.inputs.StateWord { tick: 2, word: 0x8042 },
+    ]
+    for t in decoded.ticks {
+        assert t.steer == 42 && t.gas && !t.brake
+    }
+}
+
+test "columnar samples reject truncation and overflow" {
+    let bad1 = i32_words_to_bytes([2i32, 1, 10, 20])
+    let bad2 = i32_words_to_bytes([2i32, 0, std.i32.MAX, 1])
+    let bad3 = i32_words_to_bytes([2i32, 0, std.i32.MIN, -1])
+    let r1 = gbx.reader.Reader.new(bad1)
+    let res1: Result<Vec<(i32, Vec<u8>)>, gbx.Error> = try gbx.record.read_columnar(mut r1)
+    assert res1.is_err()
+    let r2 = gbx.reader.Reader.new(bad2)
+    let res2: Result<Vec<(i32, Vec<u8>)>, gbx.Error> = try gbx.record.read_columnar(mut r2)
+    assert res2.is_err()
+    let r3 = gbx.reader.Reader.new(bad3)
+    let res3: Result<Vec<(i32, Vec<u8>)>, gbx.Error> = try gbx.record.read_columnar(mut r3)
+    assert res3.is_err()
+}
+
+test "sample bytes wrap but timestamps accumulate" {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(2u32)
+    out.push_u32_le(2u32)
+    out.push_u32_le(10u32)
+    out.push_u32_le(20u32)
+    out.push_bytes([255u8, 2, 3, 4])
+    let data = std.bytes.Bytes.into_vec(move out)
+    let r = gbx.reader.Reader.new(data)
+    let rows = gbx.record.read_columnar(mut r)?
+    assert rows.len() == 2
+    assert rows[0].0 == 10
+    assert rows[0].1 == [255u8, 3u8]
+    assert rows[1].0 == 30
+    assert rows[1].1 == [1u8, 7u8]
+}
+
+test "bundled golden map headers and full parses match" {
+    provide { std.sys.Host } {
+        let simple = std.sys.Fs.read("tests/golden/maps/pf-353727.Map.Gbx")?
+        let plastic = std.sys.Fs.read("tests/golden/maps/pf-364816.Map.Gbx")?
+
+        let c1 = gbx.container.Container.parse(simple)?
+        let h1 = gbx.map.MapHeader.read(simple[0..c1.body_at])?
+        assert h1.name == .Some("Simple 22")
+        assert h1.author_time_ms == .Some(10218)
+        let bad_prefix: Result<gbx.container.Container, gbx.Error> = try gbx.container.Container.parse(simple[0..c1.body_at])
+        assert bad_prefix.is_err()
+        let m1 = gbx.map.Map.parse(simple)?
+        assert h1.name == m1.name
+        assert h1.uid == m1.uid
+        assert h1.author_login == m1.author
+        assert m1.author_time_ms == .Some(10218)
+        assert m1.blocks.len() == 13
+        assert m1.baked_blocks.len() == 2355
+
+        // Free finish retains transform and waypoint
+        let free_count: u64 = 0
+        for b in m1.blocks {
+            if b.is_free() {
+                free_count = free_count + 1
+                assert b.name == "GateFinish"
+                assert b.free is .Some(_)
+                if b.free is .Some(ft) {
+                    assert ft.position == [706.0, 8.0, 704.0]
+                }
+                if b.waypoint is .Some(wp) {
+                    assert wp.tag == .Some("Goal")
+                } else {
+                    assert false
+                }
+            }
+        }
+        assert free_count == 1
+
+        let c2 = gbx.container.Container.parse(plastic)?
+        let h2 = gbx.map.MapHeader.read(plastic[0..c2.body_at])?
+        assert h2.name == .Some("PLASTIC WIGGLES")
+        assert h2.author_time_ms == .Some(16575)
+        let m2 = gbx.map.Map.parse(plastic)?
+        assert m2.blocks.len() == 48
+        assert m2.baked_blocks.len() == 2598
+
+        // Corrupt body size must fail
+        let corrupted = plastic.clone()
+        corrupted[c2.body_at] = corrupted[c2.body_at] ^ 1u8
+        let bad_body: Result<gbx.container.Container, gbx.Error> = try gbx.container.Container.parse(corrupted)
+        assert bad_body.is_err()
+    }
+}
+
+test "ghost ranges include skipped bytes and keep absolute offsets" {
+    let bytes = words_to_bytes([
+        0u32, 0x03092005, gbx.reader.SKIP, 8, 123, 7,
+        0x0309201F, gbx.reader.SKIP, 4, 42,
+        0x03092008, 3, gbx.reader.FACADE,
+    ])
+    let r = gbx.reader.Reader.new(bytes)
+    r.skip(4)?
+    let g = gbx.replay.parse_ghost(mut r)?
+    assert g.race_time_ms == .Some(123)
+    assert g.respawns == .Some(3)
+    assert g.chunks == [
+        gbx.replay.ChunkRange { id: 0x03092005, start: 16, end: 24 },
+        gbx.replay.ChunkRange { id: 0x0309201F, start: 36, end: 40 },
+        gbx.replay.ChunkRange { id: 0x03092008, start: 44, end: 48 },
+    ]
+}
+
+test "input icon media blocks parse cleanly" {
+    let words: Vec<u32> = [1u32, 0x030B1000, 0x030B1000, 2, 0x07010000, 0x07010005, 2]
+    for _ in 0..24u64 { words.push(0u32) }
+    words.push(0); words.push(0); words.push(0); words.push(1); words.push(gbx.reader.FACADE)
+    words.push(0x030B1002); words.push(gbx.reader.SKIP); words.push(9); words.push(5)
+    let buf = std.bytes.Bytes.new()
+    for w in words { buf.push_u32_le(w) }
+    buf.push_str("Brake")
+    for w in [0x030B1003u32, gbx.reader.SKIP, 12, 2, 1, 1, gbx.reader.FACADE] {
+        buf.push_u32_le(w)
+    }
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    let r = gbx.reader.Reader.new(bytes)
+    gbx.map.media_node(mut r)?
+    assert r.remaining() == 0
+}
+
+fn replay_with_params(params: Option<Vec<u32>>) -> gbx.replay.Replay fails { gbx.Error } {
+    let map = make_gbx(gbx.map.CLASS_MAP, [])
+    let body = std.bytes.Bytes.new()
+    body.push_u32_le(0x03093002)
+    body.push_u32_le(map.len().to_u32())
+    body.push_bytes(map)
+    if params is .Some(words) {
+        body.push_u32_le(0x03093029)
+        body.push_u32_le(gbx.reader.SKIP)
+        body.push_u32_le(words.len().to_u32() * 4)
+        for w in words {
+            body.push_u32_le(w)
+        }
+    }
+    let body_vec = std.bytes.Bytes.into_vec(move body)
+    let file = make_gbx(gbx.replay.CLASS_REPLAY, body_vec)
+    gbx.replay.Replay.parse(file)?
+}
+
+test "embedded map uses replay parameters for author clone" {
+    let replay = replay_with_params(.Some([
+        3u32,
+        0x0305B000,
+        0x0305B004,
+        0,
+        0,
+        0,
+        2593,
+        0,
+        0x0305B00F,
+        gbx.reader.SKIP,
+        24,
+        0,
+        16,
+        gbx.replay.CLASS_GHOST,
+        0x03092005,
+        2593,
+        gbx.reader.FACADE,
+        gbx.reader.FACADE,
+    ]))?
+    let map = replay.embedded_map()?
+    assert map.author_time_ms == .Some(2593)
+    if map.author_ghost is .Some(ag) {
+        assert ag.race_time_ms == .Some(2593)
+    } else {
+        assert false
+    }
+    assert replay.ghosts.is_empty()
+}
+
+test "absent or null replay parameters leave map unchanged" {
+    let r1 = replay_with_params(.None)?
+    let m1 = r1.embedded_map()?
+    assert m1.author_ghost is .None
+    assert m1.author_time_ms is .None
+    let r2 = replay_with_params(.Some([std.u32.MAX]))?
+    let m2 = r2.embedded_map()?
+    assert m2.author_ghost is .None
+    assert m2.author_time_ms is .None
+}
+
+test "clone validation uses driver flags" {
+    let absent = gbx.replay.Replay.parse(make_gbx(gbx.replay.CLASS_GHOST, []))?
+    assert !absent.ghosts[0].validate_with_clones
+    let pairs: [(u32, bool); 4] = [(0, false), (4, false), (16, true), (20, true)]
+    for pair in pairs {
+        let (flags, expected) = pair
+        let payload = std.bytes.Bytes.new()
+        payload.push_u32_le(0)
+        payload.push_u32_le(3)
+        payload.push_str("exe")
+        for _ in 0..20u64 { payload.push_byte(0u8) }
+        payload.push_u32_le(5)
+        payload.push_str("title")
+        for _ in 0..44u64 { payload.push_byte(0u8) }
+        payload.push_u32_le(flags)
+        payload.push_u32_le(0)
+        let pv = std.bytes.Bytes.into_vec(move payload)
+        let body = std.bytes.Bytes.new()
+        body.push_u32_le(0x0309202D)
+        body.push_u32_le(gbx.reader.SKIP)
+        body.push_u32_le(pv.len().to_u32())
+        body.push_bytes(pv)
+        let bv = std.bytes.Bytes.into_vec(move body)
+        let rep = gbx.replay.Replay.parse(make_gbx(gbx.replay.CLASS_GHOST, bv))?
+        assert rep.ghosts[0].validate_with_clones == expected
+    }
+}
+
+test "validation data replaces start landmark of older ghosts" {
+    let older_neg = words_to_bytes([0x0309202Au32, gbx.reader.SKIP, 8, 0x00ff0231, (-1i32).to_u32()])
+    let older_8 = words_to_bytes([0x0309202Au32, gbx.reader.SKIP, 8, 0x00ff0231, 8])
+    let older_7 = words_to_bytes([0x0309202Au32, gbx.reader.SKIP, 8, 0x00ff0231, 7])
+    let mk_newer: fn(i32) -> Vec<u8> = { lm =>
+        let ws: Vec<u32> = [0x0309202Du32, gbx.reader.SKIP, 84]
+        for _ in 0..16u64 { ws.push(0) }
+        ws.push(0x00ff0231)
+        ws.push(lm.to_u32())
+        ws.push(0)
+        ws.push(0)
+        ws.push(0)
+        words_to_bytes(ws)
+    }
+    let r0 = gbx.replay.Replay.parse(make_gbx(gbx.replay.CLASS_GHOST, []))?
+    assert r0.ghosts[0].start_landmark is .None
+    let r1 = gbx.replay.Replay.parse(make_gbx(gbx.replay.CLASS_GHOST, older_neg))?
+    assert r1.ghosts[0].start_landmark is .None
+    let r2 = gbx.replay.Replay.parse(make_gbx(gbx.replay.CLASS_GHOST, older_8.clone()))?
+    assert r2.ghosts[0].start_landmark == .Some(8)
+    let both1 = older_7.clone()
+    both1.append_copy(mk_newer(8))
+    let r3 = gbx.replay.Replay.parse(make_gbx(gbx.replay.CLASS_GHOST, both1))?
+    assert r3.ghosts[0].start_landmark == .Some(8)
+    let both2 = older_8.clone()
+    both2.append_copy(mk_newer(-1))
+    let r4 = gbx.replay.Replay.parse(make_gbx(gbx.replay.CLASS_GHOST, both2))?
+    assert r4.ghosts[0].start_landmark is .None
+}

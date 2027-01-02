@@ -1,0 +1,296 @@
+namespace packs.tuning
+
+fn Archive.impact_and_adhesion(mut a: Archive, mut entry: Entry) fails { packs.Error } {
+    try {
+        a.version(37)?
+        a.reader.skip(2 * 4)?
+        a.skip_curves(1)?
+        entry.tuning.volume_impact_duration = a.curve()?
+        entry.tuning.impact_thrust_by_speed = a.curve()?
+        a.reader.skip(4)?
+        a.skip_curves(1)?
+        a.reader.skip(4)?
+        a.skip_curves(3)?
+        a.reader.skip(5 * 4)?
+        a.skip_curves(1)?
+        entry.tuning.reverse_speed_limit = a.reader.f32()?
+        a.skip_curves(3)?
+        entry.tuning.impact_thrust_limit_ms = a.reader.u32()?
+        a.reader.skip(4)?
+        a.skip_curves(1)?
+        a.reader.skip(6 * 4)?
+        entry.tuning.adhesion_enabled = a.reader.u32()?
+        entry.tuning.adhesion_force_scale = a.reader.f32()?
+        entry.tuning.adhesion_gravity_scale = a.reader.f32()?
+        entry.tuning.adhesion_by_horizontal_speed = a.curve()?
+        entry.tuning.adhesion_hold_ms = a.reader.u32()?
+        a.reader.skip(6 * 4)?
+        entry.tuning.fallback_mass = a.reader.f32()?
+        entry.tuning.impact_yaw_enabled = a.reader.u32()?
+        entry.tuning.impact_yaw_duration = a.curve()?
+        a.node(mut entry, Target.Other)?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn Archive.air_control(mut a: Archive, mut entry: Entry) fails { packs.Error } {
+    try {
+        a.version(7)?
+        entry.tuning.air_control_window = a.reader.u32()?
+        entry.tuning.yaw_hold_threshold = a.reader.f32()?
+        entry.tuning.roll_damping = a.curve()?
+        a.reader.skip(5 * 4)?
+        entry.tuning.level_air_control = a.reader.u32()?
+        entry.tuning.pitch_control = a.curve()?
+        a.skip_curves(1)?
+        entry.tuning.yaw_control = a.curve()?
+        entry.tuning.pitch_control_enabled = a.reader.u32()?
+        entry.tuning.pitch_limit_enabled = a.reader.u32()?
+        a.reader.skip(4)?
+        entry.tuning.pitch_limit_torque = a.curve()?
+        entry.tuning.pitch_limit_degrees = a.reader.f32()?
+        entry.tuning.pitch_limit_scale = a.curve()?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn Archive.gearbox(mut a: Archive, mut entry: Entry) fails { packs.Error } {
+    try {
+        a.version(5)?
+        entry.tuning.maximum_rpm = a.reader.f32()?
+        a.reader.skip(3 * 4)?
+        entry.tuning.rpm_air_acceleration = a.reader.f32()?
+        entry.tuning.rpm_air_deceleration = a.reader.f32()?
+        entry.tuning.rpm_loaded_deceleration = a.reader.f32()?
+        entry.tuning.rpm_loaded_acceleration = a.reader.f32()?
+        a.reader.skip(2 * 4)?
+        entry.tuning.rpm_launch_rate = a.reader.f32()?
+        entry.tuning.rpm_coast_rate = a.reader.f32()?
+        entry.tuning.forward_launch_upper_speed = a.reader.f32()?
+        entry.tuning.reverse_launch_upper_speed = a.reader.f32()?
+        entry.tuning.forward_launch_lower_speed = a.reader.f32()?
+        entry.tuning.reverse_launch_lower_speed = a.reader.f32()?
+        entry.tuning.gear_ratios = engine.vehicle.GearTable.new(move a.floats()?)
+        entry.tuning.upshift_ratios = engine.vehicle.GearTable.new(move a.floats()?)
+        entry.tuning.downshift_ratios = engine.vehicle.GearTable.new(move a.floats()?)
+        a.reader.skip(3 * 4)?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn Archive.friction(mut a: Archive, mut entry: Entry) fails { packs.Error } {
+    try {
+        a.version(2)?
+        entry.tuning.body_friction = a.reader.f32()?
+        entry.tuning.dirt_body_friction = a.reader.f32()?
+        entry.tuning.dirt_body_restitution = a.reader.f32()?
+        entry.tuning.body_restitution = a.reader.f32()?
+        entry.tuning.contact_restitution = a.reader.f32()?
+        entry.tuning.dirt_contact_restitution = a.reader.f32()?
+        entry.tuning.floor_friction_disabled = a.reader.u32()?
+        a.node(mut entry, Target.Materials)?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn Archive.jump_and_control(mut a: Archive, mut entry: Entry) fails { packs.Error } {
+    try {
+        a.version(5)?
+        entry.tuning.jump_forward = a.reader.f32()?
+        entry.tuning.jump_up = a.reader.f32()?
+        entry.tuning.held_jump_forward = a.reader.f32()?
+        entry.tuning.held_jump_up = a.reader.f32()?
+        entry.tuning.repeat_jump_forward = a.reader.f32()?
+        entry.tuning.repeat_jump_up = a.reader.f32()?
+        entry.tuning.jump_rearm_ms = a.reader.u32()?
+        entry.tuning.jump_repeat_ms = a.reader.u32()?
+        a.reader.skip(4)?
+        for i in 0..5u64 {
+            entry.tuning.control_response.keys[i] = a.reader.f32()?
+        }
+        for i in 0..4u64 {
+            entry.tuning.control_response.values[i] = a.reader.f32()?
+        }
+        for i in 0..4u64 {
+            entry.tuning.control_response.alternate_values[i] = a.reader.f32()?
+        }
+        entry.tuning.control_speed_scale = a.reader.f32()?
+        entry.tuning.effect_thrust = a.reader.f32()?
+        entry.tuning.effect_gravity = a.reader.f32()?
+        entry.tuning.effect_speed = a.reader.f32()?
+        a.reader.skip(4 * 4)?
+        a.skip_curves(1)?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn Archive.grip(mut a: Archive, mut entry: Entry) fails { packs.Error } {
+    try {
+        a.version(13)?
+        entry.tuning.effect_base_grip = a.reader.f32()?
+        entry.tuning.effect_minimum_grip = a.reader.f32()?
+        entry.tuning.effect_rise_ms = a.reader.u32()?
+        entry.tuning.effect_ground_fall_ms = a.reader.u32()?
+        entry.tuning.steering_grip_blend = a.reader.f32()?
+        entry.tuning.forward_hold_speed = a.reader.f32()?
+        entry.tuning.reverse_hold_speed = a.reader.f32()?
+        entry.tuning.effect_coefficient_minimum = a.reader.f32()?
+        entry.tuning.low_grip_threshold = a.reader.f32()?
+        entry.tuning.boost_steering_grip_blend = a.reader.f32()?
+        a.node(mut entry, Target.Other)?
+        entry.tuning.drive_steering_degrees = a.reader.f32()?
+        a.reader.skip(4 * 4)?
+        a.node(mut entry, Target.Other)?
+        a.node(mut entry, Target.Other)?
+        entry.tuning.drive_steering_drag = a.curve()?
+        entry.tuning.drive_lateral_friction = a.curve()?
+        entry.tuning.effect_air_fall_ms = a.reader.u32()?
+        entry.tuning.special_grip_blend_ms = a.reader.u32()?
+        entry.tuning.special_grip_blend_enabled = a.reader.u32()?
+        entry.tuning.effect_activation_speed = a.reader.f32()?
+        entry.tuning.effect_idle_fall_ms = a.reader.u32()?
+        entry.tuning.special_grip_transition_ms = a.reader.u32()?
+        a.reader.skip(4)?
+        entry.tuning.special_material_slip = a.curve()?
+        entry.tuning.material_slip = a.curve()?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn Archive.yaw(mut a: Archive, mut entry: Entry) fails { packs.Error } {
+    try {
+        a.version(15)?
+        entry.tuning.drive_yaw_by_alignment = a.curve()?
+        entry.tuning.drive_yaw_by_rate = a.curve()?
+        entry.tuning.drive_yaw_by_speed = a.curve()?
+        entry.tuning.grip_meter_recovery_ms = a.reader.u32()?
+        a.reader.skip(2 * 4)?
+        entry.tuning.low_grip_visual_rate = a.reader.f32()?
+        entry.tuning.drive_lateral_force_by_side_speed = a.curve()?
+        entry.tuning.drive_thrust_by_side_speed = a.curve()?
+        entry.tuning.low_grip_visual_angle = a.reader.f32()?
+        entry.tuning.drive_brake_by_speed = a.curve()?
+        entry.tuning.grip_meter_minimum = a.reader.f32()?
+        entry.tuning.drive_transition_thrust = a.curve()?
+        entry.tuning.drive_thrust_by_forward_alignment = a.curve()?
+        a.reader.skip(2 * 4)?
+        entry.tuning.drive_thrust_by_grip = a.curve()?
+        entry.tuning.drive_thrust_by_side = a.curve()?
+        entry.tuning.drive_longitudinal_drag = a.curve()?
+        entry.tuning.drive_yaw_by_total_speed = a.curve()?
+        entry.tuning.drift_thrust_recovery_ms = a.reader.u32()?
+        entry.tuning.drift_release_ms = a.reader.u32()?
+        entry.tuning.drive_thrust_by_slip = a.curve()?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn Archive.drag(mut a: Archive, mut entry: Entry) fails { packs.Error } {
+    try {
+        a.version(10)?
+        entry.tuning.direction_drag_enabled = a.reader.u32()?
+        entry.tuning.direction_off_axis_drag = a.curve()?
+        entry.tuning.meter_thrust = a.curve()?
+        entry.tuning.meter_steering = a.curve()?
+        entry.tuning.direction_vertical_drag = a.curve()?
+        entry.tuning.meter_ground_drag = a.curve()?
+        entry.tuning.contact_rearm_ms = a.reader.u32()?
+        entry.tuning.sample_window_ms = a.reader.u32()?
+        entry.tuning.sample_expected_scale = a.reader.f32()?
+        a.skip_curves(1)?
+        entry.tuning.direction_speed_drag = a.curve()?
+        entry.tuning.fragility_rate = a.reader.f32()?
+        entry.tuning.fragility_minimum = a.reader.f32()?
+        entry.tuning.wheel_sample_expected = a.curve()?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn Archive.steering_and_pivot(mut a: Archive, mut entry: Entry) fails { packs.Error } {
+    try {
+        a.version(0)?
+        entry.tuning.grip_by_speed = a.curve()?
+        entry.tuning.slipping_grip_scale = a.reader.f32()?
+        entry.tuning.coast_friction = a.reader.f32()?
+        entry.tuning.suspension_recovery_rate = a.reader.f32()?
+        entry.tuning.lateral_stiffness = a.reader.f32()?
+        entry.tuning.grip_torque_by_speed = a.curve()?
+        entry.tuning.body_contact_drag = a.curve()?
+        entry.tuning.steering_thrust_loss = a.curve()?
+        entry.tuning.grip_torque_by_normal = a.curve()?
+        entry.tuning.yaw_hold_threshold = a.reader.f32()?
+        entry.tuning.brake_speed_scale = a.reader.f32()?
+        entry.tuning.brake_slipping_cap = a.reader.f32()?
+        entry.tuning.brake_gripping_cap = a.reader.f32()?
+        entry.tuning.coast_drag = a.reader.f32()?
+        entry.tuning.steering_by_speed = a.curve()?
+        a.reader.skip(3 * 4)?
+        a.skip_curves(2)?
+        a.reader.skip(4)?
+        a.skip_curves(1)?
+        a.reader.skip(2 * 4)?
+        entry.tuning.slip_thrust = a.curve()?
+        a.skip_curves(2)?
+        entry.models.fluid.scale = a.reader.f32()?
+        a.reader.skip(2 * 4)?
+        a.skip_curves(3)?
+        entry.tuning.grip_by_suspension = a.curve()?
+        entry.tuning.pivot_maximum_speed = a.reader.f32()?
+        entry.tuning.pivot_radius_by_speed = a.curve()?
+        entry.tuning.side_speed_roll_torque = a.curve()?
+        entry.tuning.force_feedback_mass = a.reader.f32()?
+        entry.tuning.reverse_pivot_power_threshold = a.reader.f32()?
+        entry.tuning.engine_thrust = a.curve()?
+        entry.tuning.reverse_thrust = a.curve()?
+        entry.tuning.pivot_lateral_force_by_radius = a.curve()?
+        entry.tuning.pivot_lateral_stiffness = a.reader.f32()?
+        entry.tuning.pivot_minimum_speed = a.reader.f32()?
+        entry.tuning.pivot_angle_stiffness = a.reader.f32()?
+        entry.tuning.pivot_radial_stiffness = a.reader.f32()?
+        entry.tuning.pivot_minimum_radius = a.reader.f32()?
+        entry.tuning.pivot_maximum_lateral_speed = a.reader.f32()?
+        entry.tuning.pivot_return_yaw_damping = a.reader.f32()?
+        entry.tuning.pivot_outer_yaw_damping = a.reader.f32()?
+        entry.tuning.slipping_brake_scale = a.reader.f32()?
+        entry.tuning.pivot_arm_ms = a.reader.u32()?
+        entry.tuning.pivot_arm_thrust_scale = a.reader.f32()?
+        entry.tuning.pivot_retire_thrust_scale = a.reader.f32()?
+        entry.tuning.pivot_retire_ms = a.reader.u32()?
+        entry.tuning.slipping_brake_grip_scale = a.reader.f32()?
+        a.reader.skip(3 * 4)?
+        entry.tuning.pivot_torque_by_forward_speed = a.curve()?
+        entry.tuning.pivot_torque_by_side_speed = a.curve()?
+        entry.tuning.pivot_normal_angle_limit = a.reader.f32()?
+        entry.tuning.fixed_spin_speed = a.reader.f32()?
+        entry.tuning.pivot_positive_angle_limit = a.reader.f32()?
+        entry.tuning.pivot_negative_angle_limit = a.reader.f32()?
+        entry.tuning.pivot_retire_extra_thrust = a.reader.f32()?
+        entry.tuning.steering_angle_by_speed = a.curve()?
+        a.reader.skip(2 * 4)?
+        a.skip_curves(1)?
+        entry.tuning.roll_stabilization_enabled = a.reader.u32()?
+        entry.tuning.roll_stabilization_torque = a.curve()?
+        entry.tuning.roll_stabilization_force = a.curve()?
+        entry.tuning.roll_angular_damping = a.reader.f32()?
+        a.skip_curves(4)?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}

@@ -1,0 +1,269 @@
+namespace world.car
+
+const MIN_MASS: f32 = 10.0
+
+@derive(Copy, Eq)
+enum DriveMode {
+    Archived,
+    All,
+    Steering,
+    Fixed,
+}
+
+fn drive_mode_from_code(code: u32) -> DriveMode fails { world.Error } {
+    if code == 0 {
+        DriveMode.Archived
+    } else if code == 1 {
+        DriveMode.All
+    } else if code == 2 {
+        DriveMode.Steering
+    } else if code == 3 {
+        DriveMode.Fixed
+    } else {
+        fail world.Error.new("unsupported car drive selector $code")
+    }
+}
+
+fn drive_mode_driven(mode: DriveMode, wheel: packs.car_model.Wheel) -> bool {
+    match mode {
+        .Archived => wheel.driven != 0,
+        .All => true,
+        .Steering => wheel.steering != 0,
+        .Fixed => wheel.steering == 0,
+    }
+}
+
+pub struct PreparedCar {
+    pub impacts: engine.vehicle.ImpactModel = engine.vehicle.ImpactModel {},
+    pub body: engine.dyna.DynaModel = engine.dyna.DYNA_MODEL_DEFAULT,
+    pub geometry: engine.vehicle.ForceGeometry = engine.vehicle.ForceGeometry {},
+    pub spawn: engine.vehicle.spawn.Assets = engine.vehicle.spawn.Assets {},
+    pub source_collision: engine.ids.ShapeId = engine.ids.ShapeId.Shared(engine.ids.SharedShapeId { raw: 0 }),
+    pub template: engine.ids.ShapeId = engine.ids.ShapeId.Shared(engine.ids.SharedShapeId { raw: 0 }),
+    pub water_shape: engine.ids.ShapeId = engine.ids.ShapeId.Shared(engine.ids.SharedShapeId { raw: 0 }),
+}
+
+pub fn box_inertia(mass: f32, half: engine.math.Vec3) -> engine.math.Mat3 {
+    let doubled = engine.math.Vec3.new(half.x + half.x, half.y + half.y, half.z + half.z)
+    let scale = (1.0 / mass) * 12.0
+    let squared = engine.math.Vec3.new(doubled.x * doubled.x, doubled.y * doubled.y, doubled.z * doubled.z)
+    engine.math.Mat3.from_array([
+        scale / (squared.y + squared.z),
+        0.0,
+        0.0,
+        0.0,
+        scale / (squared.x + squared.z),
+        0.0,
+        0.0,
+        0.0,
+        scale / (squared.x + squared.y),
+    ])
+}
+
+fn build_wheels(
+    source: packs.car_model.CarModel,
+    shape: engine.vehicle.CarShape,
+    tuning: engine.vehicle.Tuning,
+) -> Vec<engine.vehicle.WheelDefinition> fails { world.Error } {
+    let lateral = shape.lateral_offset
+    let height = shape.wheel_height
+    let front = shape.front_axle
+    let rear = shape.rear_axle
+    let front_width = shape.front_half_track
+    let rear_width = shape.rear_half_track
+    let positions: [(f32, f32); 4] = [
+        (lateral + front_width, front),
+        (lateral - front_width, front),
+        (lateral - rear_width, rear),
+        (lateral + rear_width, rear),
+    ]
+    let drive_mode = drive_mode_from_code(tuning.drive_selector)?
+    let out: Vec<engine.vehicle.WheelDefinition> = Vec.with_capacity(4)
+    for index in 0..4u64 {
+        let (x, z) = positions[index]
+        let axle: u64 = if index >= 2 { 1 } else { 0 }
+        let radius = shape.wheel_radius[axle]
+        let width = shape.wheel_width[axle]
+        let def = source.wheels[index]
+        let driven = drive_mode_driven(drive_mode, def)
+        out.push(engine.vehicle.WheelDefinition {
+            steers: def.steering != 0,
+            radius,
+            anchor: engine.math.Vec3.new(x, height + radius, z),
+            contact_flag: driven,
+            contact_radius: width,
+            transform_index: .None,
+        })
+    }
+    out
+}
+
+fn wheel_bounds(wheels: [engine.vehicle.WheelDefinition], height: f32) -> (engine.math.Vec3, engine.math.Vec3, engine.math.Vec3) {
+    let low: [f32; 3] = [std.f32.MAX, std.f32.MAX, std.f32.MAX]
+    let high: [f32; 3] = [-std.f32.MAX, -std.f32.MAX, -std.f32.MAX]
+    let sum: [f32; 3] = [0.0, 0.0, 0.0]
+    for wheel in wheels {
+        let pos = wheel.anchor.to_array()
+        let orig: [f32; 3] = [pos[0], height, pos[2]]
+        for axis in 0..3u64 {
+            low[axis] = engine.math.minss(pos[axis], low[axis])
+            high[axis] = engine.math.maxss(pos[axis], high[axis])
+            sum[axis] = sum[axis] + orig[axis]
+        }
+    }
+    let inv = 1.0 / wheels.len().to_f32()
+    (
+        engine.math.Vec3.new((low[0] + high[0]) * 0.5, (low[1] + high[1]) * 0.5, (low[2] + high[2]) * 0.5),
+        engine.math.Vec3.new((high[0] - low[0]) * 0.5, (high[1] - low[1]) * 0.5, (high[2] - low[2]) * 0.5),
+        engine.math.Vec3.new(sum[0] * inv, sum[1] * inv, sum[2] * inv),
+    )
+}
+
+fn build_body(
+    tuning: engine.vehicle.Tuning,
+    center: engine.math.Vec3,
+    half: engine.math.Vec3,
+    average: engine.math.Vec3,
+) -> engine.dyna.DynaModel {
+    let mass = tuning.mass
+    let inertia_mass = if MIN_MASS > tuning.inertia_mass { tuning.fallback_mass } else { tuning.inertia_mass }
+    if MIN_MASS > mass || MIN_MASS > tuning.inertia_mass {
+        mass = tuning.fallback_mass
+    }
+    let inertia = box_inertia(inertia_mass, tuning.inertia_half)
+    engine.dyna.DynaModel {
+        mass,
+        inverse_inertia_matrix: inertia,
+        center_x: center.x,
+        center_y: average.y + tuning.center_height_offset,
+        center_z: half.z * tuning.longitudinal_balance + center.z,
+        max_angular_velocity: tuning.max_angular_velocity,
+        substep_distance: tuning.substep_distance,
+        externally_simulated: 1,
+        kind: 0,
+    }
+}
+
+fn make_water_shape(bounds: engine.math.Aabb, mut w: engine.world.World) -> engine.ids.ShapeId {
+    let result = engine.ids.ShapeId.Box(engine.ids.BoxId { raw: w.box_shape.len().to_u32() })
+    w.box_shape.push(engine.collision.BoxShape { material: 0, bounds })
+    result
+}
+
+fn build_spawn_assets(tuning: engine.vehicle.Tuning, geometry: engine.vehicle.ForceGeometry) -> engine.vehicle.spawn.Assets {
+    let wm: Vec<engine.vehicle.spawn.WheelModel> = Vec.with_capacity(geometry.wheels.len())
+    for wheel in geometry.wheels {
+        let sh: u32 = match wheel.transform_index {
+            .Some(idx) => idx.to_u32(),
+            .None => engine.dyna.constants.NULL_INDEX,
+        }
+        wm.push(engine.vehicle.spawn.WheelModel { position: wheel.anchor, shape: sh })
+    }
+    engine.vehicle.spawn.Assets {
+        wheels: wm,
+        water_bounds: geometry.water_box,
+        travel: tuning.suspension_anchor_offset,
+        water_travel: tuning.water_suspension_offset,
+        airborne_height: tuning.suspension_rest_length,
+        gravity_coefficient: tuning.ground_gravity,
+        model_gravity: geometry.gravity_scale,
+        inverse_inertia: geometry.local_inverse_inertia,
+        effect_defaults: [tuning.effect_thrust, tuning.effect_speed, tuning.effect_gravity],
+    }
+}
+
+fn build_impact_model(
+    bounds: engine.math.Aabb,
+    hull_box: engine.math.Aabb,
+    wheels: [engine.vehicle.WheelDefinition],
+    event_threshold: f32,
+) -> engine.vehicle.ImpactModel {
+    let references: [engine.math.Vec3; 9] = [
+        engine.math.Vec3.new(bounds.center.x - bounds.half.x, bounds.center.y, bounds.center.z - bounds.half.z),
+        engine.math.Vec3.new(bounds.center.x - bounds.half.x, bounds.center.y, bounds.center.z),
+        engine.math.Vec3.new(bounds.center.x - bounds.half.x, bounds.center.y, bounds.center.z + bounds.half.z),
+        engine.math.Vec3.new(bounds.center.x, bounds.center.y, bounds.center.z + bounds.half.z),
+        engine.math.Vec3.new(bounds.center.x + bounds.half.x, bounds.center.y, bounds.center.z + bounds.half.z),
+        engine.math.Vec3.new(bounds.center.x + bounds.half.x, bounds.center.y, bounds.center.z),
+        engine.math.Vec3.new(bounds.center.x + bounds.half.x, bounds.center.y, bounds.center.z - bounds.half.z),
+        engine.math.Vec3.new(bounds.center.x, bounds.center.y, bounds.center.z - bounds.half.z),
+        engine.math.Vec3.new(bounds.center.x, bounds.center.y + bounds.half.y, bounds.center.z),
+    ]
+    let wear_thresholds: [f32; 9] = [15.0, 15.0, 15.0, 15.0, 15.0, 15.0, 15.0, 15.0, 1.0]
+    let driven_wheels: [bool; 4] = [wheels[0].steers, wheels[1].steers, wheels[2].steers, wheels[3].steers]
+    engine.vehicle.ImpactModel {
+        references,
+        wear_thresholds,
+        wear_scales: [0.05; 9],
+        wear_delay_ms: 5500,
+        event_threshold,
+        driven_wheels,
+        ceiling_height: hull_box.half.y * 0.3 + hull_box.center.y,
+    }
+}
+
+pub fn prepare_model(
+    source: packs.car_model.CarModel,
+    shape: engine.vehicle.CarShape,
+    tuning: engine.vehicle.Tuning,
+    auxiliary: Auxiliary,
+    mut w: engine.world.World,
+    mut state: engine.world.State,
+) -> PreparedCar fails { world.Error } {
+    if source.wheels.len() != 4 {
+        fail world.Error.new("unsupported non-four-wheel car model")
+    }
+    if shape.manual_wheel_positions == 0 {
+        fail world.Error.new("unsupported automatic wheel placement")
+    }
+    let wheels = build_wheels(source, shape, tuning)?
+    let (source_collision, template) = prepare_geometry(source, tuning, mut wheels, mut state)?
+    let (center, half, average) = wheel_bounds(wheels.view_of(), shape.wheel_height)
+    let body = build_body(tuning, center, half, average)
+    let local_inverse_inertia = box_inertia(tuning.inertia_mass, tuning.inertia_half)
+    let archived_bounds = shape.bounds
+    let water_box = if archived_bounds.half.x < 0.0 {
+        engine.math.Aabb.new(center, half)
+    } else {
+        archived_bounds
+    }
+    let hull_box = shape_bounds(template, w, state)
+    let water_shape = make_water_shape(shape.water_bounds, mut w)
+    let impacts = build_impact_model(water_box, hull_box, wheels.view_of(), auxiliary.geometry.impact_event_threshold)
+    let mats: Vec<engine.vehicle.SurfaceMaterial> = Vec.with_capacity(80)
+    for i in 0..80u64 {
+        let slot = auxiliary.material_slots[i].to_u64()
+        mats.push(auxiliary.materials[slot].clone())
+    }
+    let eff: Vec<bool> = Vec.with_capacity(source.wheels.len())
+    for w in source.wheels {
+        eff.push(w.steering != 0)
+    }
+    let geometry = engine.vehicle.ForceGeometry {
+        mass: tuning.mass,
+        center_of_mass: body.center(),
+        reference_center: body.center(),
+        water_box,
+        contact_box: shape.water_bounds,
+        wheels,
+        materials: mats,
+        material14_alias: w.statics.material14_alias,
+        thrust_scale: 1.0,
+        steering_scale: 1.0,
+        gravity_scale: 1.0,
+        grip_scale: 1.0,
+        local_inverse_inertia,
+        axle_span: shape.front_axle - shape.rear_axle,
+        effect_contacts: eff,
+    }
+    let spawn = build_spawn_assets(tuning, geometry)
+    PreparedCar {
+        impacts,
+        body,
+        geometry,
+        spawn,
+        source_collision,
+        template,
+        water_shape,
+    }
+}

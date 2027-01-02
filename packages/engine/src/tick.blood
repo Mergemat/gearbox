@@ -1,0 +1,520 @@
+namespace engine.session
+
+pub const DT: f32 = 0.010000001
+
+pub fn Session.tick(
+    mut s: Session,
+    now: u32,
+    controls: Controls,
+    seed: Option<u32>,
+    input: engine.race.InputState,
+    observe: |engine.world.World, engine.world.State, engine.dyna.Dyna, engine.vehicle.Vehicle, f32, engine.vehicle.step.ForcePhase| -> (),
+) {
+    s.replay_inputs(input, seed)
+    s.scene_update(now)
+    s.arena_begin(now)
+    s.apply_controls(now, controls)
+    s.before_dyna(now)
+    let triggers = s.physics(now, observe)
+    s.after_dyna()
+    s.post(now)
+    let crossed: Option<u64> = if !triggers.is_empty() && s.respawns is .Some(_) {
+        .Some(s.checkpoint_count().to_u64())
+    } else {
+        .None
+    }
+    s.race_contacts(now, triggers.view_of())
+    if crossed is .Some(c) {
+        s.remember_for_respawn(now, c)
+    }
+    s.transform_car(now)
+}
+
+fn Session.replay_inputs(mut s: Session, input: engine.race.InputState, seed_opt: Option<u32>) {
+    let .Some(seed) = seed_opt else { return }
+    let key = s.vehicle.key
+    for i in 0..s.race.players.len() {
+        if s.race.players[i].has_entity(key) {
+            let p = s.race.players[i].player
+            p.replay_inputs(input, seed)
+            s.race.players[i].player = p
+        }
+    }
+}
+
+fn Session.scene_update(mut s: Session, now: u32) {
+    let idx = s.config.scene
+    assert s.state.scene[idx].pending_events == 0
+    s.state.scene[idx].pending_events = 0
+    s.state.scene[idx].time = now
+    if s.state.scene[idx].updates_collision {
+        let items = std.mem.replace(mut s.state.dynamic_item, [])
+        s.state.collision_world[s.config.manager].world_update(mut items)
+        s.state.dynamic_item = move items
+    }
+    assert s.state.scene[idx].callbacks_len == 0
+}
+
+fn Session.arena_begin(mut s: Session, now: u32) {
+    engine.vehicle.maintenance.vehicle_reset_step(mut s.vehicle)
+    engine.arena.begin_one(s.race, mut s.vehicle, s.config.options)
+    engine.arena.players_vehicles_one(s.race, mut s.vehicle, now)
+    engine.vehicle.spawn.clear_current_inputs(mut s.vehicle)
+}
+
+fn Session.apply_controls(mut s: Session, now: u32, controls: Controls) {
+    s.countdown(now)
+    engine.arena.car_phy_update_one(s.vehicle, s.config.grid)
+    s.vehicle.controls.gas = controls.gas
+    s.vehicle.controls.brake = controls.brake
+    s.vehicle.controls.steer = controls.steer
+}
+
+fn Session.before_dyna(mut s: Session, now: u32) {
+    let scratch = engine.vehicle.before.Scratch {}
+    let options = engine.vehicle.before.Options {
+        fast: true,
+        recent_event_duration: s.config.recent_event_duration,
+        zone_source: false,
+        pending: 0,
+        registration: .None,
+    }
+    let choice = s.vehicle.model_choice
+    let model = s.config.model(choice)
+    let events: Vec<engine.vehicle.step.Event> = []
+    engine.vehicle.before.before_dyna(
+        mut s.world,
+        mut s.state,
+        s.config.manager,
+        mut s.dyna,
+        mut s.vehicle,
+        model.assets.tuning,
+        model.assets.geometry,
+        model.body,
+        now,
+        false,
+        mut events,
+        mut scratch,
+        options,
+    )
+    for racer in s.race.players {
+        engine.arena.mute_seats_one(racer, mut s.vehicle)
+    }
+}
+
+fn Session.physics(
+    mut s: Session,
+    now: u32,
+    observe: |engine.world.World, engine.world.State, engine.dyna.Dyna, engine.vehicle.Vehicle, f32, engine.vehicle.step.ForcePhase| -> (),
+) -> Vec<engine.vehicle.contacts.TriggerContact> {
+    s.continuous()
+    let active = engine.vehicle.step.prepare_substeps(mut s.vehicle, s.dyna)
+    if !active || !engine.vehicle.step.collision_enabled(s.vehicle, now) || !s.reuse_vehicle_entries() {
+        s.rebuild_entries()
+    }
+    let triggers: Vec<engine.vehicle.contacts.TriggerContact> = []
+    let last_sample: Option<i64> = .None
+    if active {
+        let contacts = s.config.ghosts.contacts(s.clock.race_ms.to_f32() * 0.001)
+        let choice = s.vehicle.model_choice
+        let model = s.config.model(choice)
+        let meta = engine.vehicle.step.StepMeta {
+            manager: s.config.manager,
+            tick: now,
+            dt: DT,
+            record_events: false,
+        }
+        let events: Vec<engine.vehicle.step.Event> = []
+        engine.vehicle.step.for_each_substep(
+            mut s.world,
+            mut s.state,
+            mut s.dyna,
+            mut s.vehicle,
+            model.assets.tuning,
+            model.assets.geometry,
+            model.assets.impacts,
+            model.assets.fluid,
+            meta,
+            contacts.view_of(),
+            mut events,
+            observe,
+            |move frame: engine.vehicle.step.CollisionFrame, mut work: engine.dyna.solver.SolverWork| -> () {
+                last_sample = .Some(frame.time_ns)
+                for tr in frame.output.triggers {
+                    triggers.push(tr)
+                }
+                work.vehicle_records = move frame.contacts.recycle()
+                frame.output.pushes.clear()
+                work.pushes = move frame.output.pushes
+            },
+        )
+    }
+    s.dyna_step(now, last_sample)
+    triggers
+}
+
+fn Session.dyna_step(mut s: Session, now: u32, last_sample: Option<i64>) {
+    let tick = engine.dyna.Tick { ms: now, dt: DT }
+    let all_ok = true
+    for row in s.dyna.constraints {
+        if row.body.raw == s.vehicle.body {
+            all_ok = false
+            break
+        }
+        if s.dyna.bodies[s.dyna.body_slot(row.body)].item is .Some(item) {
+            let same_veh = match s.vehicle.item {
+                .Some(vi) => vi == item,
+                .None => false,
+            }
+            if same_veh || !(s.state.dynamic_item[item.index()].shape is .Shared(_)) {
+                all_ok = false
+                break
+            }
+        }
+    }
+    let current = last_sample == .Some(now.to_i64() * 1000000) && all_ok
+    let dc = engine.collision.DynaCollision {
+        world: move std.mem.replace(mut s.world, engine.world.World {}),
+        state: move std.mem.replace(mut s.state, engine.world.State {}),
+        manager: s.config.manager,
+    }
+    if current {
+        s.dyna.finish_step(tick, mut dc)
+    } else {
+        s.dyna.step(tick, mut dc)
+    }
+    s.world = move dc.world
+    s.state = move dc.state
+}
+
+fn Session.after_dyna(mut s: Session) {
+    engine.vehicle.maintenance.process_contact_points(0, 0, 0)
+    s.continuous()
+    engine.arena.consume_surface_effects_one(s.race, mut s.vehicle)
+}
+
+fn Session.post(mut s: Session, now: u32) {
+    let choice = s.vehicle.model_choice
+    let model = s.config.model(choice)
+    let params = engine.vehicle.post.PostParams {
+        tick: now,
+        dt: DT,
+        parts_count: 0,
+        record_events: false,
+    }
+    let events: Vec<engine.vehicle.post.Event> = []
+    engine.vehicle.post.post_with_model(
+        mut s.vehicle,
+        model.assets.tuning,
+        model.assets.geometry,
+        model.assets.post,
+        s.dyna,
+        s.world.water,
+        params,
+        mut s.rng,
+        mut events,
+        s.config.recent_event_duration,
+        true,
+    )
+}
+
+fn Session.countdown(mut s: Session, now: u32) {
+    let rules_start = s.config.rules_start
+    let initial_pose = s.config.initial_pose
+    for i in 0..s.race.players.len() {
+        let respawn_lm = engine.race.countdown.update_step(mut s.race.players[i], mut s.vehicle, rules_start, now)
+        if respawn_lm is .Some(landmark) {
+            let sequence = s.vehicle.respawn_sequence
+            let pose = engine.vehicle.spawn.arena_pose(initial_pose, .None, s.race.rules.waypoints.view_of(), landmark)
+            s.respawn_at_pose(now, pose, engine.vehicle.spawn.RESET_FULL)
+            s.vehicle.respawn_sequence = sequence
+            s.vehicle.control_flags = engine.race.countdown.ControlFlags.new(s.vehicle.control_flags).countdown().raw
+        }
+    }
+}
+
+pub enum TrainingError {
+    NotReady,
+}
+
+pub fn Session.place_for_training(
+    mut s: Session,
+    pose: engine.math.Iso,
+    velocity: engine.math.Vec3,
+    spin: engine.math.Vec3,
+) fails { TrainingError } {
+    if s.race_ms() != 0 || s.try_body().is_none() {
+        fail TrainingError.NotReady
+    }
+    s.respawn_at_pose(s.clock.now, pose, engine.vehicle.spawn.RESET_FULL)
+    let handle = engine.dyna.BodyHandle.new(s.vehicle.body)
+    let slot = s.dyna.body_slot(handle)
+    s.dyna.bodies[slot].state.vel = velocity
+    s.dyna.bodies[slot].state.ang_vel = spin
+    s.vehicle.vel = velocity
+    s.vehicle.ang_vel = spin
+}
+
+pub fn Session.respawn_at_pose(
+    mut s: Session,
+    now: u32,
+    pose: engine.math.Iso,
+    reset: engine.vehicle.spawn.Reset,
+) {
+    let choice = s.vehicle.model_choice
+    let model = s.config.model(choice)
+    let meta = engine.vehicle.vis.VisMeta { tick: now, recent_event_duration: s.config.recent_event_duration }
+    let events: Vec<engine.vehicle.effects.Event> = []
+    engine.vehicle.spawn.respawn(
+        mut s.vehicle,
+        model.spawn,
+        mut s.dyna,
+        pose,
+        reset,
+        s.world,
+        mut s.state,
+        mut s.effects,
+        false,
+        mut events,
+        |mut v: engine.vehicle.Vehicle, d: engine.dyna.Dyna, _fresh: bool| -> () {
+            engine.vehicle.vis.vehicle_vis(mut v, d, model.assets.tuning, model.assets.geometry, meta, 1)
+        },
+    )
+}
+
+fn Session.continuous(mut s: Session) {
+    let items = std.mem.replace(mut s.state.dynamic_item, [])
+    s.state.collision_world[s.config.manager].update_continuous(mut items)
+    s.state.dynamic_item = move items
+}
+
+fn Session.reuse_vehicle_entries(s: Session) -> bool {
+    let .Some(id) = s.vehicle.item else { return false }
+    let manager = s.state.collision_world[s.config.manager]
+    let entries = s.state.shape_entry
+    if manager.discrete_items.is_empty() {
+        return false
+    }
+    let moving_len = manager.discrete_items.len() - 1
+    let last = manager.discrete_items[moving_len]
+    if last != id || manager.shape_entries.start != 0 || manager.shape_entries.end != entries.len().to_u32() {
+        return false
+    }
+    let item = s.state.dynamic_item[id.index()]
+    if item.layer == 0
+        || item.entry_start.to_u64() != moving_len
+        || moving_len + item.entry_count.to_u64() != entries.len()
+    {
+        return false
+    }
+    if moving_len != 0 {
+        if moving_len != s.dyna.constraints.len() {
+            return false
+        }
+        for i in 0..moving_len {
+            let other = manager.discrete_items[i]
+            let row = s.dyna.constraints[i]
+            let moving_item = s.state.dynamic_item[other.index()]
+            let entry = entries[i]
+            let is_mesh_or_convex = match entry.shape {
+                .Shared(sid) => match s.world.statics.shapes[sid.index()].geometry {
+                    .Mesh(_) | .Convex(_) => true,
+                    _ => false,
+                },
+                .Owned(oid) => match s.state.owned_shape[oid.index()].geometry {
+                    .Mesh(_) | .Convex(_) => true,
+                    _ => false,
+                },
+                _ => false,
+            }
+            if s.dyna.bodies[s.dyna.body_slot(row.body)].item != .Some(other)
+                || moving_item.layer == 0
+                || moving_item.entry_start.to_u64() != i
+                || moving_item.entry_count != 1
+                || entry.item != .Some(engine.ids.ItemId.Dynamic(other))
+                || entry.shape != moving_item.shape
+                || entry.tag != engine.static_world.NO_CHILD_TAG
+                || !is_mesh_or_convex
+            {
+                return false
+            }
+        }
+    }
+    let .Compound(inst_id) = item.shape else { return false }
+    let instance = s.state.compound_instance[inst_id.index()]
+    let base_children: [engine.ids.ShapeId] = match instance.base {
+        .Shared(sid) => match s.world.statics.shapes[sid.index()].geometry {
+            .Compound(c) => c.children.view_of(),
+            _ => return false,
+        },
+        .Owned(oid) => match s.state.owned_shape[oid.index()].geometry {
+            .Compound(c) => c.children.view_of(),
+            _ => return false,
+        },
+        _ => return false,
+    }
+    let veh_entries_len = entries.len() - moving_len
+    if veh_entries_len != instance.tags.len() {
+        return false
+    }
+    for i in 0..veh_entries_len {
+        let e = entries[moving_len + i]
+        let ok_shape = (e.shape is .Ellipsoid(_)) || (e.shape is .Sphere(_))
+        if !ok_shape
+            || e.shape != base_children[i]
+            || e.tag != instance.tags[i]
+            || e.item != .Some(engine.ids.ItemId.Dynamic(id))
+        {
+            return false
+        }
+    }
+    true
+}
+
+fn Session.rebuild_entries(mut s: Session) {
+    let entries = std.mem.replace(mut s.state.shape_entry, [])
+    entries.clear()
+    let disc = s.state.collision_world[s.config.manager].discrete_items.clone()
+    for id in disc {
+        let item = s.state.dynamic_item[id.index()]
+        if item.layer != 0 {
+            let start = entries.len().to_u16()
+            engine.shape.add_entries(
+                s.world,
+                s.state,
+                item.shape,
+                item.iso,
+                .Some(engine.ids.ItemId.Dynamic(id)),
+                engine.static_world.NO_CHILD_TAG,
+                mut entries,
+            )
+            let count = (entries.len() - start.to_u64()).to_u16()
+            s.state.dynamic_item[id.index()].entry_start = start
+            s.state.dynamic_item[id.index()].entry_count = count
+        }
+    }
+    s.state.collision_world[s.config.manager].shape_entries = engine.collision.RangeU32.new(0, entries.len().to_u32())
+    s.state.shape_entry = move entries
+}
+
+fn Session.race_contacts(mut s: Session, now: u32, triggers: [engine.vehicle.contacts.TriggerContact]) {
+    if triggers.is_empty() {
+        assert !(s.race.rules.clear_untouched && !s.race.players.is_empty())
+        return
+    }
+    let raw: Vec<engine.race.TriggerContact> = []
+    for contact in triggers {
+        if engine.collision.entry(s.world, s.state, contact.contact.source_entry()).tag != engine.static_world.NO_CHILD_TAG {
+            continue
+        }
+        let .Some(item) = contact.item.static_item() else { continue }
+        raw.push(engine.race.TriggerContact {
+            item: item.raw,
+            vehicle: engine.ids.VehicleId.new(0),
+            time: contact.time,
+        })
+    }
+    if raw.is_empty() {
+        assert !(s.race.rules.clear_untouched && !s.race.players.is_empty())
+        return
+    }
+    let contacts = engine.race.TriggerContacts {}
+    contacts.begin()
+    contacts.flush(raw.view_of())
+    let vehicles: Vec<engine.vehicle.Vehicle> = [move s.vehicle]
+    engine.race.on_events(mut s.race, s.world.statics, mut vehicles, now, contacts.contacts.view_of())
+    s.vehicle = move (vehicles.pop() ?? engine.vehicle.Vehicle {})
+}
+
+pub fn Session.transform_car(mut s: Session, now: u32) {
+    let pending = std.mem.replace(mut s.vehicle.pending_car_changes, [])
+    for choice in pending {
+        if choice != s.vehicle.model_choice {
+            s.change_car(choice, now)
+            return
+        }
+    }
+}
+
+pub fn Session.select_car(mut s: Session, choice: engine.vehicle.ModelChoice) {
+    if choice == s.vehicle.model_choice {
+        return
+    }
+    let model = s.config.model(choice)
+    let .Some(shape_id) = s.vehicle.shape else { assert false; return }
+    let .Some(compound) = shape_id.compound() else { assert false; return }
+    s.state.compound_instance[compound.index()] = model.collision.clone()
+    if s.vehicle.body != std.u32.MAX {
+        let handle = engine.dyna.BodyHandle.new(s.vehicle.body)
+        let slot = s.dyna.body_slot(handle)
+        s.dyna.bodies[slot].model = model.body
+        s.dyna.bodies[slot].inertia.diagonal = model.body.inverse_inertia()
+    }
+    let shapes: [u32; 4] = [std.u32.MAX, std.u32.MAX, std.u32.MAX, std.u32.MAX]
+    for i in 0..model.spawn.wheels.len() {
+        shapes[i] = model.spawn.wheels[i].shape
+    }
+    s.vehicle.wheel_transform_0 = shapes[0]
+    s.vehicle.wheel_transform_1 = shapes[1]
+    s.vehicle.wheel_transform_2 = shapes[2]
+    s.vehicle.wheel_transform_3 = shapes[3]
+    s.vehicle.model_choice = choice
+}
+
+fn Session.change_car(mut s: Session, choice: engine.vehicle.ModelChoice, now: u32) {
+    if choice == s.vehicle.model_choice {
+        return
+    }
+    let new_tuning_h = s.config.model(choice).assets.tuning.transform_suspension_length
+        - s.config.model(choice).assets.tuning.transform_height_offset
+    let old_tuning_h = s.config.model(s.vehicle.model_choice).assets.tuning.transform_suspension_length
+        - s.config.model(s.vehicle.model_choice).assets.tuning.transform_height_offset
+    let height = new_tuning_h - old_tuning_h
+    let rotation = engine.math.Mat3.from_quat(s.vehicle.quat)
+    let pose = engine.math.Iso.new(
+        rotation,
+        s.vehicle.pos.add(rotation.transform_y_first(engine.math.Vec3.new(0.0, height, 0.0))),
+    )
+    s.select_car(choice)
+    let model = s.config.model(choice)
+    let previous = std.mem.replace(mut s.vehicle, engine.vehicle.Vehicle {})
+    let vehicle = engine.vehicle.spawn.constructed(previous.key)
+    vehicle.body_enabled = previous.body_enabled
+    vehicle.item = previous.item
+    vehicle.shape = previous.shape
+    vehicle.wheel_count = 4
+    vehicle.model_choice = choice
+    vehicle.tag = previous.tag
+    let meta = engine.vehicle.vis.VisMeta { tick: now, recent_event_duration: s.config.recent_event_duration }
+    let events: Vec<engine.vehicle.effects.Event> = []
+    engine.vehicle.spawn.respawn(
+        mut vehicle,
+        model.spawn,
+        mut s.dyna,
+        pose,
+        engine.vehicle.spawn.RESET_FULL,
+        s.world,
+        mut s.state,
+        mut s.effects,
+        false,
+        mut events,
+        |mut v: engine.vehicle.Vehicle, d: engine.dyna.Dyna, _fresh: bool| -> () {
+            engine.vehicle.vis.vehicle_vis(mut v, d, model.assets.tuning, model.assets.geometry, meta, 1)
+        },
+    )
+    vehicle.body = previous.body
+    vehicle.transfer_motion(previous)
+    vehicle.pos = pose.pos
+    vehicle.quat = engine.math.Quat.from_mat3(pose.rot)
+    vehicle.control_flags = vehicle.control_flags & (15u32 ^ std.u32.MAX)
+    vehicle.pivot_state = 0
+    vehicle.fixed_wheel_spin = 0
+    for i in 0..4u64 {
+        vehicle.wheels[i].suspension_length = model.assets.tuning.transform_suspension_length
+    }
+    if vehicle.surface_effect == 0 {
+        vehicle.surface_effect = choice.effect()
+    }
+    engine.vehicle.vis.vehicle_vis(mut vehicle, s.dyna, model.assets.tuning, model.assets.geometry, meta, 1)
+    s.vehicle = move vehicle
+}

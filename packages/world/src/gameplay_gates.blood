@@ -1,0 +1,111 @@
+namespace world.gameplay.gates
+
+const ADJACENT_TOLERANCE: f32 = 0.01
+
+@derive(Copy, Eq, Show)
+pub struct Properties {
+    pub effect: u8 = 0,
+    pub mergeable: bool = false,
+}
+
+@derive(Copy)
+struct Mergeable {
+    index: u64 = 0,
+    bounds: engine.math.Aabb = engine.math.AABB_EMPTY,
+    inverse: engine.math.Quat = engine.math.QUAT_IDENTITY,
+}
+
+pub fn build(
+    sw: engine.static_world.StaticWorld,
+    properties: Map<u32, Properties>,
+) -> Vec<engine.race.GateRecord> fails { world.Error } {
+    let gates: Vec<engine.race.GateRecord> = []
+    let mergeable: Vec<Mergeable> = []
+    for item in sw.items {
+        if !(item.entity is .Gate(_)) {
+            continue
+        }
+        let .Some(property) = properties.lookup(item.shape) else {
+            fail world.Error.new("gate has no first material gameplay metadata")
+        }
+        let shape = sw.shapes[item.shape.to_u64()]
+        let direction = shape.main_dir
+        let rows = item.iso.rot.rows
+        let dir = engine.math.Vec3.new(
+            direction.y * rows[0].y + direction.x * rows[0].x + direction.z * rows[0].z,
+            direction.x * rows[1].x + direction.y * rows[1].y + direction.z * rows[1].z,
+            direction.x * rows[2].x + direction.y * rows[2].y + direction.z * rows[2].z,
+        )
+        if property.mergeable && property.effect == engine.gameplay.SLOW_MOTION {
+            let rotation = engine.math.Quat.from_mat3(item.iso.rot)
+            mergeable.push(Mergeable {
+                index: gates.len(),
+                bounds: world.statics.shapes.bounds(shape).transform(item.iso),
+                inverse: engine.math.Quat.new(rotation.w, -rotation.x, -rotation.y, -rotation.z),
+            })
+        }
+        gates.push(engine.race.GateRecord { effect: property.effect, dir, id: std.u32.MAX })
+    }
+    merge_gates(mut gates, mergeable.view_of())
+    gates
+}
+
+fn root(parents: [u32], index_in: u32) -> u32 {
+    let index = index_in
+    while parents[index.to_u64()] < index {
+        index = parents[index.to_u64()]
+    }
+    index
+}
+
+fn merge_gates(mut gates: Vec<engine.race.GateRecord>, mergeable: [Mergeable]) {
+    let count: u32 = 0
+    let joins: Vec<(u32, u32)> = []
+    for i in 0..mergeable.len() {
+        let first = mergeable[i]
+        let half = first.inverse.rotate(first.bounds.half)
+        for j in (i + 1)..mergeable.len() {
+            let second = mergeable[j]
+            let other_half = first.inverse.rotate(second.bounds.half)
+            let delta = first.inverse.rotate(second.bounds.center.sub(first.bounds.center))
+            let adjacent = std.f32.abs(delta.z) <= ADJACENT_TOLERANCE
+                && std.f32.abs(delta.x) <= std.f32.abs(half.x + other_half.x) + ADJACENT_TOLERANCE
+                && std.f32.abs(delta.y) <= std.f32.abs(half.y + other_half.y) + ADJACENT_TOLERANCE
+                && (std.f32.abs(delta.x) <= ADJACENT_TOLERANCE || std.f32.abs(delta.y) <= ADJACENT_TOLERANCE)
+            if !adjacent {
+                continue
+            }
+            let left = gates[first.index].id
+            let right = gates[second.index].id
+            if left == std.u32.MAX && right == std.u32.MAX {
+                gates[first.index].id = count
+                gates[second.index].id = count
+                count = count + 1
+            } else if left == std.u32.MAX {
+                gates[first.index].id = right
+            } else if right == std.u32.MAX {
+                gates[second.index].id = left
+            } else if left != right {
+                let hi = if left > right { left } else { right }
+                let lo = if left < right { left } else { right }
+                joins.push((hi, lo))
+            }
+        }
+    }
+    let parents: Vec<u32> = Vec.with_capacity(count.to_u64())
+    for k in 0..count {
+        parents.push(k)
+    }
+    for (left, right) in joins {
+        let rl = root(parents.view_of(), left)
+        let rr = root(parents.view_of(), right)
+        let hi = if rl > rr { rl } else { rr }
+        let lo = if rl < rr { rl } else { rr }
+        parents[hi.to_u64()] = lo
+    }
+    for i in 0..gates.len() {
+        if gates[i].id != std.u32.MAX {
+            gates[i].id = root(parents.view_of(), gates[i].id)
+        }
+    }
+}

@@ -1,0 +1,196 @@
+namespace engine.tree
+
+@derive(Eq, Show)
+pub struct AabbTree {
+    pub nodes: Vec<engine.arrays.TreeNode> = [],
+    pub bounds: engine.math.Aabb = engine.math.AABB_ZERO,
+    pub leaf_count: u32 = 0,
+    pub depth: u32 = 0,
+    pub leaf_size: u32 = 0,
+}
+
+pub fn AabbTree.default() -> AabbTree {
+    AabbTree {
+        nodes: [],
+        bounds: engine.math.AABB_ZERO,
+        leaf_count: 0,
+        depth: 0,
+        leaf_size: 0,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct AabbQuery {
+    pub cursor: u64 = 0,
+    pub bounds: engine.math.Aabb = engine.math.AABB_ZERO,
+}
+
+pub fn AabbQuery.new(bounds: engine.math.Aabb) -> AabbQuery {
+    AabbQuery { cursor: 0, bounds }
+}
+
+@inline
+@overflow(wrap)
+pub fn AabbQuery.next(mut q: AabbQuery, nodes: [engine.arrays.TreeNode]) -> Option<u32> {
+    let len = nodes.len()
+    let c = q.bounds.center
+    let h = q.bounds.half
+    let cursor = q.cursor
+    while cursor < len {
+        let n = nodes[cursor]
+        let nc = n.bounds.center
+        let nh = n.bounds.half
+        let sep = (if nh.z + h.z < std.f32.abs(nc.z - c.z) { 1u32 } else { 0u32 })
+            | (if nh.y + h.y < std.f32.abs(nc.y - c.y) { 1u32 } else { 0u32 })
+            | (if nh.x + h.x < std.f32.abs(nc.x - c.x) { 1u32 } else { 0u32 })
+        let leaf = (n.link & 1) != 0
+        cursor = cursor + if sep == 0u32 || leaf { 1u64 } else { (n.link >> 1).to_u64() }
+        if sep == 0u32 && leaf {
+            q.cursor = cursor
+            return .Some(n.link >> 1)
+        }
+    }
+    q.cursor = cursor
+    .None
+}
+
+@inline
+pub fn query_aabb(nodes: [engine.arrays.TreeNode], bounds: engine.math.Aabb, f: |u32| -> ()) {
+    let q = AabbQuery.new(bounds)
+    while true {
+        let .Some(id) = q.next(nodes) else { break }
+        f(id)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Segment {
+    pub center: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub half: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub abs_half: engine.math.Vec3 = engine.math.VEC3_ZERO,
+}
+
+pub const SEGMENT_ZERO: Segment = Segment {
+    center: engine.math.VEC3_ZERO,
+    half: engine.math.VEC3_ZERO,
+    abs_half: engine.math.VEC3_ZERO,
+}
+
+pub fn Segment.new(origin: engine.math.Vec3, direction: engine.math.Vec3) -> Segment {
+    let half = direction.scale(0.5)
+    Segment { center: half.add(origin), half, abs_half: half.abs() }
+}
+
+pub fn Segment.bounds(s: Segment) -> engine.math.Aabb {
+    engine.math.Aabb.new(s.center, s.abs_half)
+}
+
+@inline
+pub fn Segment.crosses(s: Segment, bounds: engine.math.Aabb) -> bool {
+    let c = s.center
+    let h = s.half
+    let a = s.abs_half
+    let bc = bounds.center
+    let be = bounds.half
+    let dx = c.x - bc.x
+    let rx = be.x + a.x
+    if -dx > rx || dx > rx {
+        return false
+    }
+    let dz = c.z - bc.z
+    let rz = be.z + a.z
+    if -dz > rz || dz > rz {
+        return false
+    }
+    let dy = c.y - bc.y
+    let ry = be.y + a.y
+    if -dy > ry || dy > ry {
+        return false
+    }
+    if std.f32.abs(h.y * dz - h.z * dy) > be.y * a.z + be.z * a.y {
+        return false
+    }
+    if std.f32.abs(h.z * dx - h.x * dz) > be.x * a.z + be.z * a.x {
+        return false
+    }
+    !(std.f32.abs(h.x * dy - h.y * dx) > be.y * a.x + be.x * a.y)
+}
+
+@derive(Copy, Eq, Show)
+pub struct SegmentQuery {
+    pub cursor: u64 = 0,
+    pub segment: Segment = SEGMENT_ZERO,
+}
+
+pub fn SegmentQuery.new(segment: Segment) -> SegmentQuery {
+    SegmentQuery { cursor: 0, segment }
+}
+
+@inline
+@overflow(wrap)
+pub fn SegmentQuery.next(mut q: SegmentQuery, nodes: [engine.arrays.TreeNode]) -> Option<u32> {
+    let len = nodes.len()
+    let cursor = q.cursor
+    while cursor < len {
+        let n = nodes[cursor]
+        let hit = q.segment.crosses(n.bounds)
+        let leaf = (n.link & 1) != 0
+        cursor = cursor + if hit || leaf { 1u64 } else { (n.link >> 1).to_u64() }
+        if hit && leaf {
+            q.cursor = cursor
+            return .Some(n.link >> 1)
+        }
+    }
+    q.cursor = cursor
+    .None
+}
+
+@inline
+pub fn query_segment(nodes: [engine.arrays.TreeNode], segment: Segment, f: |u32| -> ()) {
+    let q = SegmentQuery.new(segment)
+    while true {
+        let .Some(id) = q.next(nodes) else { break }
+        f(id)
+    }
+}
+
+@inline
+pub fn inside(a: engine.math.Aabb, b: engine.math.Aabb) -> bool {
+    if b.center.x - b.half.x > a.center.x - a.half.x { return false }
+    if b.center.y - b.half.y > a.center.y - a.half.y { return false }
+    if b.center.z - b.half.z > a.center.z - a.half.z { return false }
+    if a.half.x + a.center.x > b.half.x + b.center.x { return false }
+    if a.half.y + a.center.y > b.half.y + b.center.y { return false }
+    !(a.half.z + a.center.z > b.half.z + b.center.z)
+}
+
+@inline
+pub fn overlap(a: engine.math.Aabb, b: engine.math.Aabb) -> bool {
+    let dx = a.center.x - b.center.x
+    let sx = b.half.x + a.half.x
+    if dx > sx || -dx > sx { return false }
+    let dz = a.center.z - b.center.z
+    let sz = b.half.z + a.half.z
+    if dz > sz || -dz > sz { return false }
+    let dy = a.center.y - b.center.y
+    let sy = b.half.y + a.half.y
+    !(dy > sy || -dy > sy)
+}
+
+pub fn union(boxes: [engine.math.Aabb]) -> engine.math.Aabb {
+    let neg_max = -std.f32.MAX
+    let lo = engine.math.Vec3.new(std.f32.MAX, std.f32.MAX, std.f32.MAX)
+    let hi = engine.math.Vec3.new(neg_max, neg_max, neg_max)
+    let i: u64 = 0
+    while i < boxes.len() {
+        let b = boxes[i]
+        let k: u64 = 0
+        while k < 3 {
+            lo.set(k, engine.math.minss(b.center.at(k) - b.half.at(k), lo.at(k)))
+            hi.set(k, engine.math.maxss(b.center.at(k) + b.half.at(k), hi.at(k)))
+            k = k + 1
+        }
+        i = i + 1
+    }
+    engine.math.Aabb.new(hi.add(lo).scale(0.5), hi.sub(lo).scale(0.5))
+}

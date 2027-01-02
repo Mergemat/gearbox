@@ -1,0 +1,36 @@
+namespace engine.collision
+
+@derive(Eq, Show)
+pub struct ByteGrid {
+    pub scale: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub offset: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub size: [u32; 3] = [0, 0, 0],
+    pub default: u32 = 0,
+    pub data: Vec<u8> = [],
+}
+
+pub fn ByteGrid.default() -> ByteGrid {
+    ByteGrid {
+        scale: engine.math.VEC3_ZERO,
+        offset: engine.math.VEC3_ZERO,
+        size: [0, 0, 0],
+        default: 0,
+        data: [],
+    }
+}
+
+@overflow(wrap)
+pub fn ByteGrid.sample(g: ByteGrid, position: engine.math.Vec3) -> u32 {
+    let x = engine.math.cvtt(position.x * g.scale.x + g.offset.x).to_u32()
+    let y = engine.math.cvtt(position.y * g.scale.y + g.offset.y).to_u32()
+    let z = engine.math.cvtt(position.z * g.scale.z + g.offset.z).to_u32()
+    let nx = g.size[0]
+    let ny = g.size[1]
+    let nz = g.size[2]
+    if x < nx && y < ny && z < nz {
+        let index = ((x * ny + y) * nz + z).to_u64()
+        g.data[index].to_u32()
+    } else {
+        g.default
+    }
+}

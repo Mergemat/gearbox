@@ -1,0 +1,81 @@
+namespace engine.curve
+
+const EPS: f32 = 0.00001
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct Key {
+    pub x: f32 = 0.0,
+    pub y: f32 = 0.0,
+}
+
+@derive(Eq, Show)
+pub struct Curve {
+    pub flags: u32 = 0,
+    pub keys: Vec<Key> = [],
+}
+
+pub const CURVE_STEP: u32 = 1
+pub const CURVE_SMOOTH: u32 = 2
+pub const CURVE_SPLINE: u32 = 0x10
+
+pub fn Curve.new(flags: u32, move keys: Vec<Key>) -> Curve {
+    Curve { flags, keys }
+}
+
+pub fn Curve.default() -> Curve {
+    Curve { flags: 0, keys: [] }
+}
+
+@inline
+@overflow(wrap)
+pub fn Curve.eval(c: Curve, x: f32) -> f32 {
+    let n = c.keys.len()
+    if n == 0 { return 0.0 }
+    if n == 1 { return c.keys[0].y }
+    if !(c.keys[0].x + EPS <= x) {
+        return c.keys[0].y
+    }
+    let last = n - 1
+    if !(x <= c.keys[last].x - EPS) {
+        return c.keys[last].y
+    }
+    let i: u64 = 1
+    let x0 = c.keys[0].x
+    let x1 = c.keys[1].x
+    while i < last && x1 + EPS < x {
+        i = i + 1
+        x0 = x1
+        x1 = c.keys[i].x
+    }
+    if EPS <= std.f32.abs(x1 - x0) && (c.flags & CURVE_STEP) == 0 {
+        let t = (x - x0) / (x1 - x0)
+        if (c.flags & CURVE_SMOOTH) == 0 {
+            assert (c.flags & CURVE_SPLINE) == 0
+        } else {
+            t = t * 3.0 * t - (t + t) * t * t
+        }
+        return (1.0 - t) * c.keys[i - 1].y + t * c.keys[i].y
+    }
+    c.keys[i - 1].y
+}
+
+@inline
+@overflow(wrap)
+pub fn Curve.eval_step(c: Curve, x: f32) -> f32 {
+    let n = c.keys.len()
+    if n == 0 { return 0.0 }
+    if n == 1 { return c.keys[0].y }
+    if c.keys[0].x + EPS > x {
+        return c.keys[0].y
+    }
+    let last = n - 1
+    if x > c.keys[last].x - EPS {
+        return c.keys[last].y
+    }
+    let i: u64 = 1
+    while i < last && x > c.keys[i].x + EPS {
+        i = i + 1
+    }
+    c.keys[i - 1].y
+}

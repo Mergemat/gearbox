@@ -1,0 +1,284 @@
+namespace world.gameplay
+
+const LOCAL_RACE_MODE: u8 = 0x88
+const NO_GROUP: u32 = std.u32.MAX
+const LINKED_KEY: u32 = 0x8000_0000
+
+pub struct Gameplay {
+    pub race: engine.race.Race = engine.race.Race {},
+    pub settings: engine.race.RaceRules = engine.race.RaceRules {},
+    pub scene: engine.arena.Scene = engine.arena.Scene {},
+    pub entities: Vec<EntityBinding> = [],
+    pub ghost: engine.arena.GhostTarget = engine.arena.GhostTarget {},
+    pub spawn: u32 = 0,
+    pub initial_pose: engine.math.Iso = engine.math.ISO_IDENTITY,
+}
+
+pub struct Layout {
+    pub waypoints: Vec<engine.race.RaceWaypoint> = [],
+    pub checkpoints_per_lap: u32 = 0,
+    pub spawn: u32 = 0,
+    pub blocks: u64 = 0,
+}
+
+pub fn block_waypoint(
+    block: gbx.map.Block,
+    assets: packs.assets.Assets,
+    environment: str,
+) -> Option<str> {
+    assets.block_waypoint(block.name, environment)
+}
+
+fn bits_to_iso(pose: [u32; 12]) -> engine.math.Iso {
+    let arr: [f32; 12] = [0.0f32; 12]
+    for i in 0..12u64 {
+        arr[i] = std.f32.from_bits(pose[i])
+    }
+    engine.math.Iso.from_array(arr)
+}
+
+fn landmark(
+    kind: str,
+    placed: Option<gbx.map.Waypoint>,
+    pose: [u32; 12],
+    respawn_pose: [u32; 12],
+    respawn: bool,
+) -> (engine.race.RaceWaypoint, bool) fails { world.Error } {
+    let flags: engine.race.WaypointFlags = if kind == "Spawn" {
+        engine.race.WAYPOINT_FLAGS_SPAWN
+    } else if kind == "Checkpoint" {
+        engine.race.WAYPOINT_FLAGS_CHECKPOINT
+    } else if kind == "Goal" {
+        engine.race.WAYPOINT_FLAGS_GOAL
+    } else if kind == "StartFinish" {
+        engine.race.WaypointFlags { raw: engine.race.WAYPOINT_FLAGS_SPAWN.raw | engine.race.WAYPOINT_FLAGS_GOAL.raw }
+    } else {
+        fail world.Error.new("unsupported waypoint kind $kind")
+    }
+    let is_linked_tag = match placed {
+        .Some(wp) => match wp.tag {
+            .Some(t) => t == "LinkedCheckpoint",
+            .None => false,
+        },
+        .None => false,
+    }
+    let linked = is_linked_tag && (flags.contains(engine.race.WAYPOINT_FLAGS_CHECKPOINT) || flags.contains(engine.race.WAYPOINT_FLAGS_GOAL))
+    let order: u32 = match placed {
+        .Some(wp) => wp.order.to_u32(),
+        .None => 0,
+    }
+    let counts = flags.counts()
+    let rp = if counts { respawn_pose } else { pose }
+    (
+        engine.race.RaceWaypoint {
+            flags,
+            group: NO_GROUP,
+            order,
+            pose: bits_to_iso(pose),
+            respawn_pose: bits_to_iso(rp),
+            linked: counts,
+            respawn,
+        },
+        linked,
+    )
+}
+
+fn select_spawn(landmarks: [(engine.race.RaceWaypoint, bool)]) -> u32 fails { world.Error } {
+    for i in 0..landmarks.len() {
+        if landmarks[i].0.flags == engine.race.WAYPOINT_FLAGS_SPAWN {
+            return i.to_u32()
+        }
+    }
+    for i in 0..landmarks.len() {
+        if landmarks[i].0.flags.contains(engine.race.WAYPOINT_FLAGS_SPAWN) {
+            return i.to_u32()
+        }
+    }
+    fail world.Error.new("map has no start")
+}
+
+fn bsearch_u32(xs: [u32], target: u32) -> Option<u32> {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if xs[mid] == target {
+            return .Some(mid.to_u32())
+        } else if xs[mid] < target {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+fn build_groups(move landmarks: Vec<(engine.race.RaceWaypoint, bool)>) -> (Vec<engine.race.RaceWaypoint>, u32) {
+    let keys: Vec<u32> = Vec.with_capacity(landmarks.len())
+    let unique: Vec<u32> = []
+    for index in 0..landmarks.len() {
+        let (mark, linked) = landmarks[index]
+        let key: u32 = if mark.flags == engine.race.WAYPOINT_FLAGS_SPAWN {
+            NO_GROUP
+        } else if linked {
+            mark.order | LINKED_KEY
+        } else {
+            index.to_u32()
+        }
+        keys.push(key)
+        if key != NO_GROUP {
+            unique.push(key)
+        }
+    }
+    engine.numeric.quicksort(mut unique, |a, b| {
+        if a < b { -1 } else if a > b { 1 } else { 0 }
+    })
+    let dedup: Vec<u32> = []
+    for u in unique {
+        if dedup.is_empty() || dedup[dedup.len() - 1] != u {
+            dedup.push(u)
+        }
+    }
+    let checkpoints: Set<u32> = Set.new()
+    let waypoints: Vec<engine.race.RaceWaypoint> = Vec.with_capacity(landmarks.len())
+    for i in 0..landmarks.len() {
+        let mark = landmarks[i].0
+        let key = keys[i]
+        mark.group = bsearch_u32(dedup.view_of(), key) ?? NO_GROUP
+        if mark.flags.contains(engine.race.WAYPOINT_FLAGS_CHECKPOINT) {
+            let _ = checkpoints.insert(key)
+        }
+        waypoints.push(mark)
+    }
+    (waypoints, checkpoints.len().to_u32())
+}
+
+pub fn build_layout_with_catalog(
+    map: gbx.map.Map,
+    assets: packs.assets.Assets,
+    ps: packs.packs.PackSet,
+    catalog: world.statics.model.Catalog,
+    item_wps: [Option<str>],
+) -> Layout needs { std.sys.Fs } fails { world.Error } {
+    let env = world.statics.packs.environment(map)?
+    let landmarks: Vec<(engine.race.RaceWaypoint, bool)> = []
+    for block in map.blocks {
+        let .Some(kind) = assets.block_waypoint(block.name, env) else { continue }
+        let pose = world.statics.spawn.block_pose(map, block, assets, ps, catalog)?
+        let respawn = !assets.block_no_respawn(block.name, env)
+        landmarks.push(landmark(kind, block.waypoint, pose, pose, respawn)?)
+    }
+    let blocks_count = landmarks.len()
+    for i in 0..map.items.len() {
+        let .Some(kind) = item_wps[i] else { continue }
+        let (pose, rpose) = world.statics.spawn.item_poses(map, map.items[i], assets, ps)?
+        landmarks.push(landmark(kind, map.items[i].waypoint, pose, rpose, true)?)
+    }
+    let spawn = select_spawn(landmarks.view_of())?
+    let (waypoints, checkpoints_per_lap) = build_groups(move landmarks)
+    Layout { waypoints, checkpoints_per_lap, spawn, blocks: blocks_count }
+}
+
+pub fn build_layout(
+    map: gbx.map.Map,
+    assets: world.statics.MapAssets,
+) -> Layout needs { std.sys.Fs } fails { world.Error } {
+    let catalog = assets.geometry(map)?
+    let item_wps = world.statics.spawn.item_waypoint_tags(map, assets.assets, assets.packs)?
+    build_layout_with_catalog(map, assets.assets, assets.packs, catalog, item_wps.view_of())?
+}
+
+pub fn Layout.recorded_start(l: Layout, index: u32) -> Option<u32> {
+    let i = index.to_u64()
+    if i >= l.blocks {
+        if i < l.waypoints.len() && l.waypoints[i].flags.contains(engine.race.WAYPOINT_FLAGS_SPAWN) {
+            return .Some(index)
+        }
+        return .None
+    }
+    let want = l.blocks - 1 - i
+    let seen: u64 = 0
+    let j = l.blocks
+    while j > 0 {
+        j = j - 1
+        if l.waypoints[j].flags.contains(engine.race.WAYPOINT_FLAGS_SPAWN) {
+            if seen == want {
+                return .Some(j.to_u32())
+            }
+            seen = seen + 1
+        }
+    }
+    .None
+}
+
+pub fn Layout.gameplay(
+    l: Layout,
+    map: gbx.map.Map,
+    start: u32,
+    now: u32,
+    start_landmark: Option<u32>,
+) -> Gameplay fails { world.Error } {
+    let spawn: u32 = match start_landmark {
+        .None => l.spawn,
+        .Some(i) => match l.recorded_start(i) {
+            .Some(s) => s,
+            .None => fail world.Error.new("invalid start landmark $i"),
+        },
+    }
+    let checkpoints_per_lap = l.checkpoints_per_lap
+    let initial_pose = engine.math.Iso.from_array([0.0f32; 12])
+    let settings = engine.race.RaceRules {
+        start,
+        mode_bits: LOCAL_RACE_MODE,
+        checkpoints: checkpoints_per_lap,
+        ..engine.race.RaceRules {}
+    }
+    Gameplay {
+        race: engine.race.Race {
+            rules: engine.race.Rules {
+                mode: engine.race.Mode.Race,
+                checkpoints_per_lap,
+                lap_race: map.lap_race,
+                laps: if map.lap_race { map.laps } else { 0 },
+                waypoints: l.waypoints.clone(),
+                clear_untouched: false,
+            },
+            store: build_store(start),
+            players: [build_racer(start, spawn, 0)],
+        },
+        settings,
+        scene: build_scene(now),
+        entities: [EntityBinding { handle: 0, kind: EntityKind.Vehicle, index: 0 }],
+        ghost: engine.arena.GhostTarget {},
+        spawn,
+        initial_pose,
+    }
+}
+
+pub fn build(
+    map: gbx.map.Map,
+    assets: world.statics.MapAssets,
+    start: u32,
+    now: u32,
+) -> Gameplay needs { std.sys.Fs } fails { world.Error } {
+    let l = build_layout(map, assets)?
+    l.gameplay(map, start, now, .None)?
+}
+
+test "only_start_landmarks_can_spawn_in_recorded_order" {
+    let kinds: [str; 7] = ["StartFinish", "Checkpoint", "Spawn", "Goal", "Checkpoint", "Spawn", "Goal"]
+    let wps: Vec<engine.race.RaceWaypoint> = []
+    for i in 0..7u64 {
+        let (wp, _) = landmark(kinds[i], .None, [0u32; 12], [0u32; 12], true)?
+        wps.push(wp)
+    }
+    let l = Layout { waypoints: wps, blocks: 4, checkpoints_per_lap: 0, spawn: 2 }
+    assert l.recorded_start(0) == .None
+    assert l.recorded_start(1) == .None
+    assert l.recorded_start(2) == .Some(0u32)
+    assert l.recorded_start(3) == .Some(2u32)
+    assert l.recorded_start(4) == .None
+    assert l.recorded_start(5) == .Some(5u32)
+    assert l.recorded_start(6) == .None
+    assert l.recorded_start(7) == .None
+}

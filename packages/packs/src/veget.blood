@@ -1,0 +1,100 @@
+namespace packs.veget
+
+@derive(Copy, Eq, Show)
+pub struct Params {
+    pub scale_variation: f32,
+    pub tilt_degrees: f32,
+    pub random_y: bool,
+}
+
+fn count(mut r: gbx.reader.Reader, max: u32) -> u32 fails { packs.Error } {
+    let n = try {
+        r.u32()?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+    if n > max {
+        fail packs.err("vegetation count $n exceeds $max")
+    }
+    n
+}
+
+pub fn collision(ctx: packs.prefab.Ctx) -> (Option<packs.surface.Surface>, Params) fails { packs.Error } {
+    if ctx.layout.head.class_id != 0x2f086000 {
+        fail packs.err("not a vegetation tree model")
+    }
+    try {
+        let r = gbx.reader.Reader.new(ctx.buf.view_of())
+        r.skip(ctx.layout.head.body_start)?
+        let version = r.u32()?
+        if version != 21 {
+            fail packs.err("vegetation tree version $version")
+        }
+        let _ = r.u32()?
+        let lods = count(mut r, 3)?
+        let leaves = count(mut r, 2)?
+        let materials = count(mut r, 8)?
+        let visual_only: Vec<bool> = []
+        for _ in 0..materials.to_u64() {
+            for _ in 0..9u64 {
+                let _ = ctx.noderef_skip(mut r)?
+            }
+            visual_only.push(r.u8()? != 0)
+        }
+        let ids = count(mut r, 8)?
+        for _ in 0..ids.to_u64() {
+            let _ = r.id()?
+        }
+        let collision_visual = false
+        for _ in 0..lods.to_u64() {
+            let visuals = count(mut r, 8)?
+            for _ in 0..visuals.to_u64() {
+                let material = r.u16()?.to_u64()
+                if material >= visual_only.len() {
+                    fail packs.err("vegetation material slot $material")
+                }
+                let vis = ctx.noderef_skip(mut r)?
+                if !(vis is .Null) && !visual_only[material] {
+                    collision_visual = true
+                }
+                let _ = r.u8()?
+            }
+        }
+        r.skip(leaves.to_u64() * 4)?
+        r.skip(1 + 4 + 1 + 1)?
+        r.skip(8)?
+        let tilt_degrees = r.f32()?
+        let scale_variation = r.f32()?
+        let random_y = r.u32()? != 0
+        let params = Params {
+            scale_variation,
+            tilt_degrees,
+            random_y,
+        }
+        let surf_version = r.u32()?
+        let surf = packs.surface.read_surf(mut r, surf_version)?
+        let no_collision = r.u32()? != 0
+        if no_collision {
+            return (.None, params)
+        }
+        if surf is .None {
+            if !collision_visual {
+                return (.None, params)
+            }
+            fail packs.err("tree collision from lowest visual LOD not implemented")
+        }
+        (
+            .Some(packs.surface.Surface {
+                version: 0,
+                surf_version,
+                surf,
+                materials: [],
+                material_ids: [],
+            }),
+            params,
+        )
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}

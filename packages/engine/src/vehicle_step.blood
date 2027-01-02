@@ -1,0 +1,436 @@
+namespace engine.vehicle.step
+
+const COLLISION_CLIP: f32 = 0.01
+const SPIN_RESPONSE_THRESHOLD: f32 = 0.1
+const NS_PER_MS: i64 = 1000000
+const NS_PER_SECOND: f64 = -1000000000.0
+
+@derive(Copy, Eq, Show)
+pub enum Event {
+    Force(engine.arena.VehicleEvent),
+    Surface(engine.vehicle.effects.Event),
+    Waypoint(engine.vehicle.before.WaypointEvent),
+    Locked(u32, u32),
+}
+
+@derive(Eq, Show)
+pub struct CollisionFrame {
+    pub time_ns: i64 = 0,
+    pub dt: f32 = 0.0,
+    pub contacts: engine.collision.ContactList = engine.collision.ContactList {},
+    pub output: engine.vehicle.contacts.Output = engine.vehicle.contacts.Output {},
+}
+
+@derive(Copy, Eq, Show)
+pub struct Schedule {
+    pub remaining: f32 = 0.0,
+    pub substep: f32 = 0.0,
+    pub clock_step: i64 = 0,
+    pub repeats: u32 = 0,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ForcePhase {
+    BeforeForces,
+    Integrated,
+}
+
+@derive(Copy, Eq, Show)
+pub struct StepMeta {
+    pub manager: u64 = 0,
+    pub tick: u32 = 0,
+    pub dt: f32 = 0.0,
+    pub record_events: bool = false,
+}
+
+fn vec_length_checked(value: engine.math.Vec3) -> f32 {
+    let squared = (value.x * value.x + value.y * value.y) + value.z * value.z
+    assert !(0.0 > squared)
+    std.f32.sqrt(squared)
+}
+
+pub fn schedule(
+    vehicle: engine.vehicle.Vehicle,
+    tuning: engine.vehicle.Tuning,
+    dyna: engine.dyna.Dyna,
+    dt: f32,
+) -> Schedule {
+    let slot = dyna.body_slot(engine.dyna.BodyHandle.new(vehicle.body))
+    let power = engine.vehicle.forces.vehicle_level_power(vehicle, tuning)
+    let remaining = power * dt
+    let distance = vec_length_checked(dyna.bodies[slot].state.vel) + vec_length_checked(dyna.bodies[slot].state.ang_vel)
+    distance = distance + vec_length_checked(vehicle.extra_linear_velocity)
+    distance = distance + vec_length_checked(vehicle.extra_angular_velocity)
+    distance = distance * remaining
+    distance = distance / dyna.bodies[slot].model.substep_distance
+    let count = engine.numeric.wrap_add_u32(engine.math.cvtt64(distance).to_u32(), 1)
+    let maximum = engine.dyna.solver.MAX_SUBSTEPS.to_u32()
+    let substep: f32 = 0.0
+    let interval: f32 = 0.0
+    let repeats: u32 = 0
+    if count > maximum {
+        interval = dt / maximum.to_f32()
+        substep = power * interval
+        repeats = maximum - 1
+    } else if count > 1 {
+        interval = dt / count.to_f32()
+        substep = interval * power
+        repeats = count - 1
+    } else {
+        substep = power
+        interval = 0.0
+        repeats = 0
+    }
+    Schedule {
+        remaining,
+        substep,
+        repeats,
+        clock_step: engine.math.cvtt64d(interval.to_f64() * NS_PER_SECOND),
+    }
+}
+
+pub fn collision_enabled(vehicle: engine.vehicle.Vehicle, tick: u32) -> bool {
+    engine.race.countdown.ControlFlags.new(vehicle.control_flags).phase()
+        != engine.race.countdown.ControlPhase.Countdown
+        || engine.numeric.wrap_sub_u32(tick, vehicle.race_start).to_i32() >= -50
+}
+
+pub fn prepare_substeps(mut vehicle: engine.vehicle.Vehicle, dyna: engine.dyna.Dyna) -> bool {
+    if engine.race.countdown.ControlFlags.new(vehicle.control_flags).phase()
+        == engine.race.countdown.ControlPhase.Forced
+    {
+        return false
+    }
+    let flags = engine.vehicle.contacts.ContactFlags.new(vehicle.flags)
+    flags.set(engine.vehicle.contacts.CONTACT_FLAGS_HARD, false)
+    flags.set(engine.vehicle.contacts.CONTACT_FLAGS_OPPOSING, false)
+    vehicle.flags = flags.raw
+    if vehicle.zone_mode != 0 && vehicle.zone_mode != 3 {
+        vehicle.previous_controls = vehicle.controls
+        return false
+    }
+    vehicle.body != std.u32.MAX && dyna.is_dynamic_body(engine.dyna.BodyHandle.new(vehicle.body))
+}
+
+@overflow(wrap)
+pub fn for_each_substep(
+    mut world: engine.world.World,
+    mut state: engine.world.State,
+    mut dyna: engine.dyna.Dyna,
+    mut vehicle: engine.vehicle.Vehicle,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    impacts: engine.vehicle.ImpactModel,
+    fluid: engine.water.drag.FluidTuning,
+    meta: StepMeta,
+    ghost_contacts: [engine.vehicle.ghost.Contact],
+    mut events: Vec<Event>,
+    observe: |engine.world.World, engine.world.State, engine.dyna.Dyna, engine.vehicle.Vehicle, f32, ForcePhase| -> (),
+    emit: |move CollisionFrame, mut engine.dyna.solver.SolverWork| -> (),
+) {
+    let plan = schedule(vehicle, tuning, dyna, meta.dt)
+    let remaining = plan.remaining
+    let now = meta.tick.to_i64() * NS_PER_MS
+    let i: u32 = 0
+    while i < plan.repeats {
+        remaining = remaining - plan.substep
+        let frame = substep(
+            mut world,
+            mut state,
+            mut dyna,
+            mut vehicle,
+            tuning,
+            geometry,
+            impacts,
+            fluid,
+            meta,
+            ghost_contacts,
+            mut events,
+            now,
+            plan.substep,
+            remaining,
+            observe,
+        )
+        emit(move frame, mut dyna.work)
+        now = now - plan.clock_step
+        i = i + 1u32
+    }
+    let last_frame = substep(
+        mut world,
+        mut state,
+        mut dyna,
+        mut vehicle,
+        tuning,
+        geometry,
+        impacts,
+        fluid,
+        meta,
+        ghost_contacts,
+        mut events,
+        now,
+        remaining,
+        0.0,
+        observe,
+    )
+    emit(move last_frame, mut dyna.work)
+    let flags = engine.vehicle.contacts.ContactFlags.new(vehicle.flags)
+    let phase = engine.race.countdown.ControlFlags.new(vehicle.control_flags).phase()
+    if flags.contains(engine.vehicle.contacts.CONTACT_FLAGS_OPPOSING)
+        && flags.contains(engine.vehicle.contacts.CONTACT_FLAGS_SOLVED)
+        && vehicle.contact_solve_residual > SPIN_RESPONSE_THRESHOLD
+        && phase != engine.race.countdown.ControlPhase.Forced
+        && phase != engine.race.countdown.ControlPhase.Locked
+    {
+        lock_vehicle(mut vehicle, meta, mut events)
+    }
+}
+
+fn lock_vehicle(mut vehicle: engine.vehicle.Vehicle, meta: StepMeta, mut events: Vec<Event>) {
+    vehicle.control_flags = engine.race.countdown.ControlFlags.new(vehicle.control_flags).locked().raw
+    vehicle.control_entity = meta.tick
+    if meta.record_events {
+        events.push(Event.Locked(meta.tick, vehicle.key))
+    }
+}
+
+fn substep(
+    mut world: engine.world.World,
+    mut state: engine.world.State,
+    mut dyna: engine.dyna.Dyna,
+    mut vehicle: engine.vehicle.Vehicle,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    impacts: engine.vehicle.ImpactModel,
+    fluid: engine.water.drag.FluidTuning,
+    meta: StepMeta,
+    ghost_contacts: [engine.vehicle.ghost.Contact],
+    mut events: Vec<Event>,
+    now: i64,
+    dt: f32,
+    remaining: f32,
+    observe: |engine.world.World, engine.world.State, engine.dyna.Dyna, engine.vehicle.Vehicle, f32, ForcePhase| -> (),
+) -> CollisionFrame {
+    let handle = engine.dyna.BodyHandle.new(vehicle.body)
+    let slot = dyna.body_slot(handle)
+    if engine.vehicle.ghost.response(geometry.contact_box, mut dyna.bodies[slot].state, ghost_contacts, remaining) {
+        vehicle.flags = vehicle.flags | engine.vehicle.race_flags.GHOST_RESPONSE.raw
+    }
+    if !dyna.animations.is_empty() || !dyna.constraints.is_empty() {
+        engine.collision.with_dyna_collision(mut world, mut state, meta.manager, |mut dc| -> () {
+            dyna.kinematic_update(now, mut dc)
+        })
+    }
+    dyna.clear_acc(handle)
+    let scale = dyna.bodies[slot].record.coefficient * geometry.mass
+    dyna.add_force(handle, engine.math.Vec3.scale_l(scale, dyna.gravity))
+    observe(world, state, dyna, vehicle, dt, ForcePhase.BeforeForces)
+    if dyna.bodies[slot].forces == engine.dyna.ForceModels.Vehicle {
+        run_compute_forces(world, mut state, mut dyna, mut vehicle, tuning, geometry, fluid, meta, mut events, now, dt)
+    }
+    engine.vehicle.integrate.integrate_body(mut vehicle, geometry, mut dyna, dt)
+    observe(world, state, dyna, vehicle, dt, ForcePhase.Integrated)
+    let frame = collision_step(
+        mut world,
+        mut state,
+        mut dyna,
+        mut vehicle,
+        tuning,
+        geometry,
+        impacts,
+        meta,
+        mut events,
+        now,
+        dt,
+        COLLISION_CLIP,
+    )
+    let forward = dyna.local_velocity(handle).z
+    let surface_events: Vec<engine.vehicle.effects.Event> = []
+    engine.vehicle.effects.surface_effects(
+        mut vehicle,
+        tuning,
+        forward,
+        meta.tick,
+        dt,
+        meta.record_events,
+        mut surface_events,
+    )
+    if meta.record_events {
+        for ev in surface_events {
+            events.push(Event.Surface(ev))
+        }
+    }
+    frame
+}
+
+pub fn collision_step(
+    mut world: engine.world.World,
+    mut state: engine.world.State,
+    mut dyna: engine.dyna.Dyna,
+    mut vehicle: engine.vehicle.Vehicle,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    impacts: engine.vehicle.ImpactModel,
+    meta: StepMeta,
+    mut events: Vec<Event>,
+    now: i64,
+    dt: f32,
+    clip: f32,
+) -> CollisionFrame {
+    let handle = engine.dyna.BodyHandle.new(vehicle.body)
+    let slot = dyna.body_slot(handle)
+    assert !dyna.bodies[slot].record.has_pre_collision_callback
+    let run = collision_enabled(vehicle, meta.tick)
+    let records = std.mem.replace(mut dyna.work.vehicle_records, [])
+    let list = engine.collision.ContactList.with_records(engine.vehicle.contacts.CONTACT_CAPACITY, move records)
+    let output = engine.vehicle.contacts.Output {}
+    if run {
+        if vehicle.item is .Some(vehicle_item) {
+            let pose = dyna.bodies[slot].state.pose()
+            let shape = state.dynamic_item[vehicle_item.index()].shape
+            let scale = tuning.collision_scale
+            if scale != 1.0 {
+                engine.shape.scale_shape(mut state, shape, scale)
+            }
+            engine.collision.set_item_placement(world, mut state, meta.manager, vehicle_item, pose)
+            let item = state.dynamic_item[vehicle_item.index()]
+            let f0 = engine.collision.QueryFilter {
+                lists: engine.collision.LISTS_SURFACES,
+                layers: engine.collision.layers.MASKS[item.layer.to_u64()],
+                excluded_flags: item.flags,
+                ignored: [.Some(engine.ids.ItemId.Dynamic(vehicle_item)), .None],
+                ..engine.collision.QueryFilter.default()
+            }
+            let f1 = engine.collision.QueryFilter {
+                lists: engine.collision.LISTS_DISCRETE,
+                layers: 1048576,
+                excluded_flags: item.flags,
+                ignored: [.Some(engine.ids.ItemId.Dynamic(vehicle_item)), .None],
+                ..engine.collision.QueryFilter.default()
+            }
+            let disc = state.collision_world[meta.manager].discrete_items
+            let alone = disc.len() == 1 && disc[0] == vehicle_item
+            if alone {
+                let filters1: [engine.collision.QueryFilter; 1] = [f0]
+                state.collision_world[meta.manager].append_item_queries(
+                    world,
+                    state,
+                    vehicle_item,
+                    filters1,
+                    mut dyna.work.contact_pool,
+                    mut list,
+                    mut dyna.work.query_results,
+                )
+            } else {
+                let filters2: [engine.collision.QueryFilter; 2] = [f0, f1]
+                state.collision_world[meta.manager].append_item_queries(
+                    world,
+                    state,
+                    vehicle_item,
+                    filters2,
+                    mut dyna.work.contact_pool,
+                    mut list,
+                    mut dyna.work.query_results,
+                )
+            }
+            if alone && item.entry_count != 0 {
+                dyna.work.contact_pool.clear()
+            }
+            if scale != 1.0 {
+                let inverse = 1.0 / scale
+                engine.shape.scale_shape(mut state, shape, inverse)
+                engine.collision.set_item_placement(world, mut state, meta.manager, vehicle_item, pose)
+                let used = list.len()
+                for ci in 0..used {
+                    list.records[ci].rescale(pose, inverse)
+                }
+            }
+            let step = make_force_step(vehicle, geometry, meta, now, dt)
+            output = engine.vehicle.contacts.vehicle_contacts(
+                world,
+                state,
+                mut vehicle,
+                mut dyna,
+                step,
+                tuning,
+                geometry,
+                impacts,
+                mut list,
+            )
+            let push = engine.dyna.solver.clip_sum(clip, output.pushes.view_of())
+            dyna.add_position(handle, push)
+        }
+    }
+    vehicle.end_collision_step(tuning)
+    CollisionFrame { time_ns: now, dt, contacts: move list, output: move output }
+}
+
+fn make_force_step(
+    vehicle: engine.vehicle.Vehicle,
+    geometry: engine.vehicle.ForceGeometry,
+    meta: StepMeta,
+    now: i64,
+    dt: f32,
+) -> engine.vehicle.forces.ForceStep {
+    engine.vehicle.forces.ForceStep {
+        manager: meta.manager,
+        body_handle: engine.dyna.BodyHandle.new(vehicle.body),
+        body_mass: geometry.mass,
+        body_inverse_inertia: vehicle.world_inverse_inertia,
+        vehicle_item: vehicle.item,
+        record_events: meta.record_events,
+        tick: meta.tick,
+        time_ns: now,
+        dt,
+        local_velocity: engine.math.VEC3_ZERO,
+        local_angular_velocity: engine.math.VEC3_ZERO,
+        local_force: engine.math.VEC3_ZERO,
+    }
+}
+
+fn run_compute_forces(
+    world: engine.world.World,
+    mut state: engine.world.State,
+    mut dyna: engine.dyna.Dyna,
+    mut vehicle: engine.vehicle.Vehicle,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    fluid: engine.water.drag.FluidTuning,
+    meta: StepMeta,
+    mut events: Vec<Event>,
+    now: i64,
+    dt: f32,
+) {
+    let instance_idx: Option<u64> = match vehicle.shape {
+        .Some(s) => match s.compound() {
+            .Some(c) => .Some(c.index()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let transforms: Vec<engine.math.Iso> = match instance_idx {
+        .Some(idx) => std.mem.replace(mut state.compound_instance[idx].transforms, []),
+        .None => [],
+    }
+    let force_events: Vec<engine.arena.VehicleEvent> = []
+    let step = make_force_step(vehicle, geometry, meta, now, dt)
+    engine.vehicle.forces.compute_forces(
+        world,
+        state,
+        mut vehicle,
+        mut dyna,
+        mut transforms,
+        mut force_events,
+        mut step,
+        tuning,
+        geometry,
+        fluid,
+    )
+    if instance_idx is .Some(idx) {
+        state.compound_instance[idx].transforms = move transforms
+    }
+    if meta.record_events {
+        for ev in force_events {
+            events.push(Event.Force(ev))
+        }
+    }
+}

@@ -1,0 +1,106 @@
+namespace trace
+
+pub struct TypedFactory {
+    pub packs: str = "",
+}
+
+pub fn TypedFactory.new(packs: str) -> TypedFactory {
+    TypedFactory { packs: packs.clone() }
+}
+
+pub fn TypedFactory.name(_f: TypedFactory) -> str {
+    "typed"
+}
+
+pub fn TypedFactory.session(
+    f: TypedFactory,
+    map: str,
+    t0: i32,
+    seed: Option<u32>,
+    packs_override: Option<str>,
+) -> engine.session.Session needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let pk = match packs_override {
+        .Some(p) => p,
+        .None => f.packs,
+    }
+    match try world.session.open_file(map, pk, world.session.OpenOptions { t0, seed, car: .None }) {
+        .Ok(s) => s,
+        .Err(e) => fail Error.new(e.message),
+    }
+}
+
+pub fn TypedFactory.open(
+    f: TypedFactory,
+    setup: Setup,
+) -> engine.session.Session needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    f.session(setup.map, setup.t0, setup.seed, setup.packs)?
+}
+
+pub fn session_state(session: engine.session.Session) -> TickState {
+    let body = session.body()
+    let car = session.vehicle
+    let wheels: [Wheel; 4] = [Wheel {}, Wheel {}, Wheel {}, Wheel {}]
+    for index in 0..4u64 {
+        let wheel = car.wheels[index]
+        let pos = car.wheel_poses[index].transform.pos.to_array()
+        wheels[index] = Wheel {
+            contact: wheel.contact,
+            material: wheel.material,
+            spin: F32.new(wheel.spin_angle),
+            spin_rate: F32.new(wheel.spin),
+            steer: F32.new(wheel.steering_angle),
+            suspension: F32.new(wheel.suspension_length),
+            position: [F32.new(pos[0]), F32.new(pos[1]), F32.new(pos[2])],
+        }
+    }
+    let race: Option<Race> = if session.race.players.is_empty() {
+        .None
+    } else if session.race.store.run(session.race.players[0].player.race_run).is_some() {
+        let cp_count = session.checkpoint_count().to_u64()
+        let finish = session.finish_ms()
+        if cp_count == 0 {
+            .Some(Race { checkpoints: [], laps: 0, finish, waypoints: [] })
+        } else {
+            let checkpoints = Vec.with_capacity<u32>(cp_count)
+            let waypoints = Vec.with_capacity<u32>(cp_count)
+            let laps = session.lap_count()
+            for ci in 0..cp_count {
+                if session.checkpoint_at(ci) is .Some((ms, wp)) {
+                    checkpoints.push(ms)
+                    waypoints.push(wp)
+                }
+            }
+            .Some(Race { checkpoints: move checkpoints, laps, finish, waypoints: move waypoints })
+        }
+    } else {
+        .None
+    }
+    let rot = body.rot.to_array()
+    let bpos = body.pos.to_array()
+    let bq = body.quat.to_array()
+    let bvel = body.vel.to_array()
+    let bang = body.ang_vel.to_array()
+    let cn = car.contact_normal.to_array()
+    TickState {
+        race_ms: session.race_ms(),
+        body: Body {
+            rotation: [
+                F32.new(rot[0]), F32.new(rot[1]), F32.new(rot[2]),
+                F32.new(rot[3]), F32.new(rot[4]), F32.new(rot[5]),
+                F32.new(rot[6]), F32.new(rot[7]), F32.new(rot[8]),
+            ],
+            position: [F32.new(bpos[0]), F32.new(bpos[1]), F32.new(bpos[2])],
+            quaternion: [F32.new(bq[0]), F32.new(bq[1]), F32.new(bq[2]), F32.new(bq[3])],
+            linear_velocity: [F32.new(bvel[0]), F32.new(bvel[1]), F32.new(bvel[2])],
+            angular_velocity: [F32.new(bang[0]), F32.new(bang[1]), F32.new(bang[2])],
+        },
+        vehicle: Vehicle {
+            contact_flags: car.flags,
+            contact_normal: [F32.new(cn[0]), F32.new(cn[1]), F32.new(cn[2])],
+            rpm: F32.new(car.rpm),
+            gear: car.gear,
+            wheels,
+        },
+        race: move race,
+    }
+}

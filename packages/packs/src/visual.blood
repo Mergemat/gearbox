@@ -1,0 +1,282 @@
+namespace packs.visual
+
+pub const IDENTITY: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+
+@derive(Eq)
+pub struct Mesh {
+    pub name: str = "",
+    pub positions: Vec<[f32; 3]> = [],
+    pub normals: Vec<[f32; 3]> = [],
+    pub uvs: Vec<Vec<[f32; 2]>> = [],
+    pub tangent_u: Vec<[f32; 3]> = [],
+    pub tangent_v: Vec<[f32; 3]> = [],
+    pub colors: Vec<Vec<[f32; 4]>> = [],
+    pub joint_indices: Vec<[u8; 4]> = [],
+    pub blend_weights: Vec<[f32; 2]> = [],
+    pub skin_bones: Vec<str> = [],
+    pub vegetation: Option<packs.veget.Params> = .None,
+    pub indices: Vec<u32> = [],
+    pub submeshes: Vec<Submesh> = [],
+    pub lod: u32 = 0,
+}
+
+pub fn Mesh.default() -> Mesh {
+    Mesh {}
+}
+
+@derive(Copy, Eq, Show)
+pub struct Submesh {
+    pub first_index: u32,
+    pub index_count: u32,
+    pub material: u64,
+    pub lod_mask: u32,
+}
+
+@derive(Eq)
+pub struct Material {
+    pub name: str = "",
+    pub surface_id: Option<u8> = .None,
+    pub gameplay_id: Option<u8> = .None,
+    pub textures: Vec<TextureBinding> = [],
+    pub base_color: Option<[f32; 4]> = .None,
+}
+
+pub fn Material.default() -> Material {
+    Material {}
+}
+
+@derive(Eq, Show)
+pub struct TextureBinding {
+    pub sampler: str,
+    pub role: TextureRole,
+    pub texture: u64,
+    pub bitmap_usage: Option<u8>,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum TextureRole {
+    Albedo,
+    Normal,
+    Specular,
+    Emissive,
+    Other,
+}
+
+@derive(Eq)
+pub struct Instance {
+    pub name: str,
+    pub mesh_id: u64,
+    pub transform: [f32; 12],
+    pub material_overrides: Map<u64, u64>,
+}
+
+@derive(Eq, Show)
+pub struct Diagnostic {
+    pub feature: str,
+    pub asset: str,
+    pub message: str,
+}
+
+@derive(Eq)
+pub struct Scene {
+    pub instances: Vec<Instance> = [],
+    pub diagnostics: Vec<Diagnostic> = [],
+    pub bounds_checks: Vec<BoundsCheck> = [],
+    pub placements: u64 = 0,
+    pub decoded_placements: u64 = 0,
+}
+
+pub fn Scene.default() -> Scene {
+    Scene {}
+}
+
+@derive(Eq, Show)
+pub struct BoundsCheck {
+    pub block: str,
+    pub visual: [[f32; 3]; 2],
+    pub collision: [[f32; 3]; 2],
+    pub overlap: bool,
+}
+
+@derive(Eq)
+pub struct Part {
+    pub mesh: u64,
+    pub chain: Vec<packs.assets.Loc>,
+}
+
+struct Decoded {
+    result: Result<Vec<Part>, str>,
+    diagnostics: Vec<Diagnostic>,
+}
+
+pub struct VisualCache {
+    pub meshes: Vec<Mesh>,
+    pub materials: Vec<Material>,
+    pub textures: Vec<Texture>,
+    pub diagnostics: Vec<Diagnostic>,
+    priv packs: Option<packs.packs.PackSet>,
+    priv cars: Map<engine.vehicle.Car, CarVisual>,
+    priv files: Map<str, Vec<u8>>,
+    priv decoded: Map<str, Decoded>,
+    priv material_ids: Map<str, u64>,
+    priv texture_ids: Map<str, u64>,
+    priv embedded: Map<str, Vec<u8>>,
+    priv embedded_models: Map<str, str>,
+}
+
+pub fn VisualCache.new(packs: packs.packs.PackSet) -> VisualCache {
+    VisualCache {
+        meshes: [],
+        materials: [],
+        textures: [],
+        diagnostics: [],
+        packs: .Some(packs.clone()),
+        cars: Map.new(),
+        files: Map.new(),
+        decoded: Map.new(),
+        material_ids: Map.new(),
+        texture_ids: Map.new(),
+        embedded: Map.new(),
+        embedded_models: Map.new(),
+    }
+}
+
+pub fn VisualCache.empty() -> VisualCache {
+    VisualCache {
+        meshes: [],
+        materials: [],
+        textures: [],
+        diagnostics: [],
+        packs: .None,
+        cars: Map.new(),
+        files: Map.new(),
+        decoded: Map.new(),
+        material_ids: Map.new(),
+        texture_ids: Map.new(),
+        embedded: Map.new(),
+        embedded_models: Map.new(),
+    }
+}
+
+pub fn VisualCache.model(
+    mut c: VisualCache,
+    path: str,
+    variant: u64,
+) -> Vec<Instance> needs { std.sys.Fs } fails { packs.Error } {
+    let parts = c.file_parts(path, variant, 0)?
+    let out = Vec.with_capacity<Instance>(parts.len())
+    for i in 0..parts.len() {
+        out.push(Instance {
+            name: path.clone(),
+            mesh_id: parts[i].mesh,
+            transform: transform(chain(parts[i].chain.view_of())),
+            material_overrides: Map.new(),
+        })
+    }
+    out
+}
+
+pub fn VisualCache.car(
+    mut c: VisualCache,
+    car: engine.vehicle.Car,
+) -> CarVisual needs { std.sys.Fs } fails { packs.Error } {
+    if c.cars.lookup(car) is .Some(visual) {
+        for i in 0..visual.diagnostics.len() {
+            c.diagnostics.push(visual.diagnostics[i].clone())
+        }
+        return visual
+    }
+    let visual = car_load(mut c, car)?
+    c.cars.insert(car, visual.clone())
+    visual
+}
+
+pub fn VisualCache.report(mut c: VisualCache, feature: str, asset: str, message: str) {
+    c.diagnostics.push(Diagnostic {
+        feature: feature.clone(),
+        asset: asset.clone(),
+        message: message.clone(),
+    })
+}
+
+pub fn VisualCache.read(
+    mut c: VisualCache,
+    path: str,
+) -> Vec<u8> needs { std.sys.Fs } fails { packs.Error } {
+    let key = norm(path)
+    if c.files.lookup(key) is .Some(bytes) {
+        return bytes
+    }
+    let bytes: Vec<u8> = match c.embedded.lookup(key) {
+        .Some(b) => {
+            if b.len() >= 3 && b[0] == 0x47 && b[1] == 0x42 && b[2] == 0x58 {
+                packs.embedded.plain_gbx(b.view_of())?
+            } else {
+                b
+            }
+        },
+        .None => match c.packs {
+            .Some(ps) => ps.read_path(path)?,
+            .None => fail packs.err("$path: no pack set"),
+        },
+    }
+    c.files.insert(key, bytes.clone())
+    bytes
+}
+
+pub fn norm(path: str) -> str {
+    std.text.ascii_lower_str(path.replace("/", "\\"))
+}
+
+pub fn transform(loc: packs.assets.Loc) -> [f32; 12] {
+    let out = IDENTITY
+    let x = loc.rotation[0]
+    let y = loc.rotation[1]
+    let z = loc.rotation[2]
+    let w = loc.rotation[3]
+    let m = packs.reader_math.quat_matrix([w, x, y, z])
+    for i in 0..9u64 {
+        out[i] = m[i]
+    }
+    for i in 0..3u64 {
+        out[9 + i] = loc.position[i]
+    }
+    out
+}
+
+pub fn chain(items: [packs.assets.Loc]) -> packs.assets.Loc {
+    if items.is_empty() {
+        return packs.assets.LOC_IDENTITY
+    }
+    let idx = items.len() - 1
+    let acc = items[idx]
+    while idx > 0 {
+        idx = idx - 1
+        acc = iso_loc(packs.placement.compose(loc_iso(items[idx]), loc_iso(acc)))
+    }
+    acc
+}
+
+pub fn point(t: [f32; 12], p: [f32; 3]) -> [f32; 3] {
+    [
+        (t[0] * p[0] + t[1] * p[1]) + t[2] * p[2] + t[9],
+        (t[3] * p[0] + t[4] * p[1]) + t[5] * p[2] + t[10],
+        (t[6] * p[0] + t[7] * p[1]) + t[8] * p[2] + t[11],
+    ]
+}
+
+pub fn bounds(points: [[f32; 3]]) -> Option<[[f32; 3]; 2]> {
+    if points.is_empty() {
+        return .None
+    }
+    let lo: [f32; 3] = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let hi: [f32; 3] = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    for i in 0..points.len() {
+        let p = points[i]
+        for k in 0..3u64 {
+            lo[k] = std.f32.min(lo[k], p[k])
+            hi[k] = std.f32.max(hi[k], p[k])
+        }
+    }
+    .Some([lo, hi])
+}

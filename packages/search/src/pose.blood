@@ -1,0 +1,212 @@
+namespace search.pose
+
+@derive(Copy, Eq, Show)
+pub struct Pose {
+    pub position: [f32; 3] = [0.0, 0.0, 0.0],
+    pub rotation: [f32; 4] = [1.0, 0.0, 0.0, 0.0],
+    pub velocity: [f32; 3] = [0.0, 0.0, 0.0],
+}
+
+pub fn Pose.from_body(body: search.Body) -> Pose {
+    Pose {
+        position: body.position(),
+        rotation: body.quat(),
+        velocity: body.local_velocity(),
+    }
+}
+
+pub fn Pose.validate(p: Pose) fails { search.Error } {
+    for k in 0..3u64 {
+        if !std.f32.is_finite(p.position[k]) || !std.f32.is_finite(p.velocity[k]) {
+            fail search.Error.new("non-finite pose")
+        }
+    }
+    let _ = unit(p.rotation)?
+}
+
+pub fn unit(q: [f32; 4]) -> [f32; 4] fails { search.Error } {
+    let sum: f64 = 0.0
+    for k in 0..4u64 {
+        let v = q[k].to_f64()
+        sum = sum + v * v
+    }
+    let n = std.f64.sqrt(sum)
+    if !std.f64.is_finite(n) || n <= 1.0e-12 {
+        fail search.Error.new("invalid quaternion")
+    }
+    [
+        (q[0].to_f64() / n).to_f32(),
+        (q[1].to_f64() / n).to_f32(),
+        (q[2].to_f64() / n).to_f32(),
+        (q[3].to_f64() / n).to_f32(),
+    ]
+}
+
+fn quat_norm(q: [f32; 4]) -> f64 {
+    let sum: f64 = 0.0
+    for k in 0..4u64 {
+        let v = q[k].to_f64()
+        sum = sum + v * v
+    }
+    std.f64.sqrt(sum)
+}
+
+pub fn rotation_distance(a: [f32; 4], b: [f32; 4]) -> f64 {
+    let n = quat_norm(a) * quat_norm(b)
+    if !std.f64.is_finite(n) || n <= 1.0e-24 {
+        return std.f64.INFINITY
+    }
+    let dot: f64 = 0.0
+    for k in 0..4u64 {
+        dot = dot + a[k].to_f64() * b[k].to_f64()
+    }
+    let ratio = std.f64.clamp(std.f64.abs(dot) / n, 0.0, 1.0)
+    2.0 * std.f64.acos(ratio)
+}
+
+@derive(Copy, Eq)
+pub struct PoseGoal {
+    pub pose: Pose = Pose {},
+    pub position_tolerance: [f32; 3] = [0.0, 0.0, 0.0],
+    pub angle_tolerance: f32 = 0.0,
+    pub velocity_tolerance: Option<[f32; 3]> = .None,
+    pub position_weights: [f32; 3] = [0.0, 0.0, 0.0],
+    pub angle_weight: f32 = 0.0,
+    pub velocity_weights: [f32; 3] = [0.0, 0.0, 0.0],
+}
+
+pub fn PoseGoal.validate(g: PoseGoal) fails { search.Error } {
+    g.pose.validate()?
+    for k in 0..3u64 {
+        if !std.f32.is_finite(g.position_tolerance[k]) || g.position_tolerance[k] < 0.0
+            || !std.f32.is_finite(g.position_weights[k]) || g.position_weights[k] < 0.0
+            || !std.f32.is_finite(g.velocity_weights[k]) || g.velocity_weights[k] < 0.0
+        {
+            fail search.Error.new("invalid pose tolerance/weight")
+        }
+    }
+    if g.velocity_tolerance is .Some(vt) {
+        for k in 0..3u64 {
+            if !std.f32.is_finite(vt[k]) || vt[k] < 0.0 {
+                fail search.Error.new("invalid pose tolerance/weight")
+            }
+        }
+    }
+    if !std.f32.is_finite(g.angle_tolerance) || g.angle_tolerance < 0.0
+        || !std.f32.is_finite(g.angle_weight) || g.angle_weight < 0.0
+    {
+        fail search.Error.new("invalid pose tolerance/weight")
+    }
+    let has_pos = g.position_weights[0] > 0.0 || g.position_weights[1] > 0.0 || g.position_weights[2] > 0.0
+    let has_vel = g.velocity_tolerance.is_some()
+        && (g.velocity_weights[0] > 0.0 || g.velocity_weights[1] > 0.0 || g.velocity_weights[2] > 0.0)
+    if !has_pos && !(g.angle_weight > 0.0) && !has_vel {
+        fail search.Error.new("pose metric has no positive weight")
+    }
+}
+
+pub fn PoseGoal.error(g: PoseGoal, actual: Pose) -> f64 {
+    let rd = rotation_distance(g.pose.rotation, actual.rotation)
+    let error = g.angle_weight.to_f64() * rd * rd
+    for k in 0..3u64 {
+        let dp = actual.position[k].to_f64() - g.pose.position[k].to_f64()
+        error = error + g.position_weights[k].to_f64() * dp * dp
+        if g.velocity_tolerance.is_some() {
+            let dv = actual.velocity[k].to_f64() - g.pose.velocity[k].to_f64()
+            error = error + g.velocity_weights[k].to_f64() * dv * dv
+        }
+    }
+    if std.f64.is_finite(error) { error } else { std.f64.INFINITY }
+}
+
+pub fn PoseGoal.contains(g: PoseGoal, actual: Pose) -> bool {
+    for k in 0..3u64 {
+        if std.f32.abs(actual.position[k] - g.pose.position[k]) > g.position_tolerance[k] {
+            return false
+        }
+    }
+    if rotation_distance(g.pose.rotation, actual.rotation) > g.angle_tolerance.to_f64() {
+        return false
+    }
+    if g.velocity_tolerance is .Some(t) {
+        for k in 0..3u64 {
+            if std.f32.abs(actual.velocity[k] - g.pose.velocity[k]) > t[k] {
+                return false
+            }
+        }
+    }
+    true
+}
+
+@derive(Copy, Eq, Show)
+pub struct Placement {
+    pub pose: Pose = Pose {},
+    pub angular_velocity: [f32; 3] = [0.0, 0.0, 0.0],
+    pub reset_contacts: bool = false,
+}
+
+pub fn place(mut native: engine.session.Session, placement: Placement) fails { search.Error } {
+    placement.pose.validate()?
+    for k in 0..3u64 {
+        if !std.f32.is_finite(placement.angular_velocity[k]) {
+            fail search.Error.new("non-finite angular velocity")
+        }
+    }
+    let q = unit(placement.pose.rotation)?
+    let rotation = engine.math.Mat3.from_quat(engine.math.Quat.new(q[0], q[1], q[2], q[3]))
+    native.place_car(
+        engine.math.Iso.new(rotation, engine.math.Vec3.from_array(placement.pose.position)),
+        engine.math.Vec3.from_array(placement.pose.velocity),
+        engine.math.Vec3.from_array(placement.angular_velocity),
+        placement.reset_contacts,
+    )
+}
+
+fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
+        a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
+        a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1],
+        a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0],
+    ]
+}
+
+fn quat_about(axis: u64, a: f32) -> [f32; 4] {
+    let q: [f32; 4] = [std.f32.cos(a / 2.0), 0.0, 0.0, 0.0]
+    q[axis] = std.f32.sin(a / 2.0)
+    q
+}
+
+pub fn turned(p: Placement, yaw: f32, pitch: f32, roll: f32, speed: f32) -> Placement {
+    let q = quat_mul(quat_mul(quat_mul(p.pose.rotation, quat_about(2, yaw)), quat_about(1, pitch)), quat_about(3, roll))
+    let len = std.f32.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+    let v = p.pose.velocity
+    let c = std.f32.cos(yaw)
+    let s = std.f32.sin(yaw)
+    let out = p
+    out.pose.rotation = [q[0] / len, q[1] / len, q[2] / len, q[3] / len]
+    out.pose.velocity = [(v[0] * c + v[2] * s) * speed, v[1] * speed, (-v[0] * s + v[2] * c) * speed]
+    out
+}
+
+test "a_turned_car_keeps_a_unit_rotation_and_its_speed_scales" {
+    let p = Placement {
+        pose: Pose { position: [0.0, 0.0, 0.0], rotation: [1.0, 0.0, 0.0, 0.0], velocity: [0.0, 0.0, 30.0] },
+        angular_velocity: [0.0, 0.0, 0.0],
+        reset_contacts: false,
+    }
+    let q = turned(p, 0.4, -0.2, 0.1, 1.2)
+    let rn = std.f32.sqrt(
+        q.pose.rotation[0] * q.pose.rotation[0]
+            + q.pose.rotation[1] * q.pose.rotation[1]
+            + q.pose.rotation[2] * q.pose.rotation[2]
+            + q.pose.rotation[3] * q.pose.rotation[3],
+    )
+    let vn = std.f32.sqrt(
+        q.pose.velocity[0] * q.pose.velocity[0]
+            + q.pose.velocity[1] * q.pose.velocity[1]
+            + q.pose.velocity[2] * q.pose.velocity[2],
+    )
+    assert std.f32.abs(rn - 1.0) < 1.0e-5
+    assert std.f32.abs(vn - 36.0) < 1.0e-3
+}

@@ -1,0 +1,58 @@
+namespace engine.shape
+
+const MIN_NORMAL_SQUARED: f32 = 1.00000005e-20
+
+pub fn cook_mesh(vertices: [engine.math.Vec3], triangles: [engine.arrays.Triangle]) -> Vec<engine.arrays.CookedTriangle> {
+    let out: Vec<engine.arrays.CookedTriangle> = []
+    let i: u64 = 0
+    while i < triangles.len() {
+        let triangle = triangles[i]
+        let p0 = vertices[triangle.verts[0].to_u64()]
+        let p1 = vertices[triangle.verts[1].to_u64()]
+        let p2 = vertices[triangle.verts[2].to_u64()]
+        let e1 = p1.sub(p0)
+        let e2 = p2.sub(p0)
+        let normal = engine.math.Vec3.new(
+            e1.y * e2.z - e1.z * e2.y,
+            e1.z * e2.x - e1.x * e2.z,
+            e1.x * e2.y - e1.y * e2.x,
+        )
+        let l2 = normal.y * normal.y + normal.x * normal.x + normal.z * normal.z
+        if l2 > MIN_NORMAL_SQUARED {
+            normal = normal.scale(1.0 / std.f32.sqrt(l2))
+        }
+        out.push(engine.arrays.CookedTriangle {
+            normal,
+            offset: (-normal.x) * p0.x - normal.y * p0.y - normal.z * p0.z,
+            verts: triangle.verts,
+            ids: triangle.surface.to_u16() | (triangle.gameplay.to_u16() << 8),
+        })
+        i = i + 1
+    }
+    out
+}
+
+pub fn build_mesh_tree(vertices: [engine.math.Vec3], triangles: [engine.arrays.Triangle]) -> engine.tree.AabbTree {
+    let leaves: Vec<engine.tree.Leaf> = []
+    let i: u64 = 0
+    while i < triangles.len() {
+        let triangle = triangles[i]
+        let a = vertices[triangle.verts[0].to_u64()]
+        let b = vertices[triangle.verts[1].to_u64()]
+        let c = vertices[triangle.verts[2].to_u64()]
+        let lo = engine.math.VEC3_ZERO
+        let hi = engine.math.VEC3_ZERO
+        let k: u64 = 0
+        while k < 3 {
+            lo.set(k, engine.math.minss(c.at(k), engine.math.minss(b.at(k), a.at(k))))
+            hi.set(k, engine.math.maxss(c.at(k), engine.math.maxss(b.at(k), a.at(k))))
+            k = k + 1
+        }
+        leaves.push(engine.tree.Leaf {
+            bounds: engine.math.Aabb.new(hi.add(lo).scale(0.5), hi.sub(lo).scale(0.5)),
+            index: i.to_u32(),
+        })
+        i = i + 1
+    }
+    engine.tree.AabbTree.build(mut leaves, 2)
+}

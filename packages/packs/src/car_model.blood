@@ -1,0 +1,362 @@
+namespace packs.car_model
+
+@derive(Eq)
+pub struct Skeleton {
+    pub names: Vec<str>,
+    pub transforms: Vec<[u32; 12]>,
+}
+
+@derive(Eq)
+pub struct Collision {
+    pub surface: packs.surface.Surface,
+    pub skeleton: Option<Skeleton>,
+}
+
+@derive(Eq, Show)
+pub struct Wheel {
+    pub name: str,
+    pub driven: u32,
+    pub steering: u32,
+}
+
+@derive(Eq)
+pub struct CarModel {
+    pub car: str,
+    priv aux: packs.car_aux.Aux,
+    pub path: str,
+    pub shape: engine.vehicle.CarShape,
+    pub wheels: Vec<Wheel>,
+    pub collision: Collision,
+    pub tuning_path: str,
+}
+
+pub fn CarModel.auxiliary(m: CarModel) -> view packs.car_aux.Aux from { m } {
+    m.aux
+}
+
+fn head(buf: [u8]) -> packs.unpack.GbxHead fails { packs.Error } {
+    match packs.unpack.parse_head(buf) {
+        .Some(.Ok(h)) => h,
+        .Some(.Err(e)) => fail e,
+        .None => fail packs.err("truncated model header"),
+    }
+}
+
+fn skeleton(mut r: gbx.reader.Reader) -> Skeleton fails { packs.Error } {
+    try {
+        if r.u32()? != 0x090ba000 {
+            fail packs.err("skeleton chunk")
+        }
+        if r.u32()? != 20 {
+            fail packs.err("unsupported skeleton version")
+        }
+        let _ = r.id()?
+        let n = r.u16()?.to_u64()
+        if n >= 1024 {
+            fail packs.err("skeleton joint count $n")
+        }
+        let names = Vec.with_capacity<str>(n)
+        let transforms = Vec.with_capacity<[u32; 12]>(n)
+        for _ in 0..n {
+            let .Some(nm) = r.id()? else {
+                fail packs.err("null joint name")
+            }
+            names.push(nm)
+            let _ = r.i16()?
+            let t: [u32; 12] = [0u32; 12]
+            for i in 0..12u64 {
+                t[i] = r.u32()?
+            }
+            transforms.push(t)
+        }
+        if r.u32()? != 0 {
+            fail packs.err("unsupported skeleton joint expression path")
+        }
+        if r.u32()? != 0 {
+            fail packs.err("unsupported skeleton sockets")
+        }
+        if r.u32()? != 0 {
+            fail packs.err("unsupported skeleton constraints")
+        }
+        for _ in 0..3u64 {
+            let nb = r.u32()?.to_u64()
+            r.skip(nb)?
+        }
+        let n4 = r.u32()?.to_u64()
+        r.skip(n4 * 12)?
+        let _ = r.u8()?
+        let _ = r.u32()?
+        if r.u32()? != gbx.reader.FACADE {
+            fail packs.err("skeleton end")
+        }
+        Skeleton { names, transforms }
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn read_collision(buf: [u8], pos: u64) -> (Collision, u64) fails { packs.Error } {
+    let skel_pos: Vec<u64> = []
+    let (surface, end) = packs.surface.read_node(buf, pos) { mut r, idx =>
+        if idx == std.u32.MAX {
+            return
+        }
+        let cls = try {
+            r.u32()?
+        } catch {
+            gbx.Error { msg } => fail packs.err(msg),
+        }
+        if cls != 0x090ba000 {
+            fail packs.err("collision reference class")
+        }
+        skel_pos.push(r.pos())
+        let _ = skeleton(mut r)?
+    }?
+    let skel: Option<Skeleton> = if !skel_pos.is_empty() {
+        let last_start = skel_pos[skel_pos.len() - 1]
+        let sr = gbx.reader.Reader.new(buf)
+        try {
+            sr.skip(last_start)?
+        } catch {
+            gbx.Error { msg } => fail packs.err(msg),
+        }
+        .Some(skeleton(mut sr)?)
+    } else {
+        .None
+    }
+    (Collision { surface, skeleton: skel }, end)
+}
+
+struct Archive {
+    buf: Vec<u8>,
+    r: gbx.reader.Reader,
+    h: packs.unpack.GbxHead,
+    path: str,
+}
+
+fn Archive.collision_ref(
+    mut a: Archive,
+    ps: packs.packs.PackSet,
+) -> Collision needs { std.sys.Fs } fails { packs.Error } {
+    try {
+        let idx = a.r.u32()?
+        if a.h.ref_path(a.path, idx) is .Some(p) {
+            let b = ps.read_path(p)?
+            let h = head(b.view_of())?
+            if h.class_id != 0x0900c000 {
+                fail packs.err("$p: not surface")
+            }
+            let (c, _) = read_collision(b.view_of(), h.body_start)?
+            return c
+        }
+        if idx == std.u32.MAX {
+            fail packs.err("missing collision shape")
+        }
+        if a.r.u32()? != 0x0900c000 {
+            fail packs.err("inline collision class")
+        }
+        let cur_pos = a.r.pos()
+        let (c, end) = read_collision(a.buf.view_of(), cur_pos)?
+        let l = packs.nodes.layout(a.buf.view_of())?
+        let skel_start_opt: Option<u64> = .None
+        for i in 0..l.nodes.len() {
+            let s = l.nodes[i]
+            if s.class_id == 0x090ba000 && s.start >= cur_pos && s.start < end {
+                skel_start_opt = .Some(s.start)
+                break
+            }
+        }
+        if skel_start_opt is .Some(skel_start) {
+            a.r.skip(skel_start - a.r.pos())?
+            let _ = skeleton(mut a.r)?
+        }
+        a.r.skip(end - a.r.pos())?
+        c
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn Archive.bounds(mut a: Archive) -> engine.math.Aabb fails { packs.Error } {
+    try {
+        let cx = a.r.f32()?
+        let cy = a.r.f32()?
+        let cz = a.r.f32()?
+        let hx = a.r.f32()?
+        let hy = a.r.f32()?
+        let hz = a.r.f32()?
+        engine.math.Aabb.new(engine.math.Vec3.new(cx, cy, cz), engine.math.Vec3.new(hx, hy, hz))
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+}
+
+fn Archive.shape(
+    mut a: Archive,
+    ps: packs.packs.PackSet,
+) -> (engine.vehicle.CarShape, Vec<Wheel>, Collision) needs { std.sys.Fs } fails { packs.Error } {
+    try {
+        if a.r.u32()? != 0x0910e000 {
+            fail packs.err("car shape class")
+        }
+        if a.r.u32()? != 0x0910e000 {
+            fail packs.err("car shape chunk")
+        }
+        if a.r.u32()? != 6 {
+            fail packs.err("unsupported car shape archive version")
+        }
+        let shape = engine.vehicle.CarShape {
+            lateral_offset: a.r.f32()?,
+        }
+        if a.r.u32()? != std.u32.MAX {
+            fail packs.err("unsupported legacy solid reference")
+        }
+        let collision = a.collision_ref(ps)?
+        let n = a.r.u32()?.to_u64()
+        if n > 4 {
+            fail packs.err("wheel count $n")
+        }
+        let wheels = Vec.with_capacity<Wheel>(n)
+        for _ in 0..n {
+            let driven = a.r.u32()?
+            let steering = a.r.u32()?
+            let .Some(name) = a.r.id()? else {
+                fail packs.err("null wheel name")
+            }
+            wheels.push(Wheel { name, driven, steering })
+        }
+        shape.bounds = a.bounds()?
+        shape.manual_wheel_positions = a.r.u32()?
+        shape.wheel_height = a.r.f32()?
+        shape.front_axle = a.r.f32()?
+        shape.rear_axle = a.r.f32()?
+        shape.front_half_track = a.r.f32()?
+        shape.rear_half_track = a.r.f32()?
+        let wr0 = a.r.f32()?
+        let wr1 = a.r.f32()?
+        shape.wheel_radius = [wr0, wr1]
+        let ww0 = a.r.f32()?
+        let ww1 = a.r.f32()?
+        shape.wheel_width = [ww0, ww1]
+        if a.r.u32()? != 0 {
+            fail packs.err("unsupported shape identifier array")
+        }
+        shape.water_bounds = a.bounds()?
+        a.r.skip(4 * 16)?
+        if a.r.u32()? != std.u32.MAX {
+            fail packs.err("unsupported auxiliary collision")
+        }
+        let np = a.r.u32()?
+        if np != 6 {
+            fail packs.err("shape point count $np")
+        }
+        a.r.skip(4 * 18)?
+        for _ in 0..3u64 {
+            if a.r.u32()? != std.u32.MAX {
+                fail packs.err("unsupported additional car collision reference")
+            }
+        }
+        if a.r.u32()? != gbx.reader.FACADE {
+            fail packs.err("car shape end")
+        }
+        (shape, wheels, collision)
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+pub fn load_with_tuning_materials(
+    ps: packs.packs.PackSet,
+    car: str,
+    decode_tuning_materials: |[u8]| -> Option<Vec<engine.vehicle.SurfaceMaterial>> fails E,
+) -> CarModel needs { std.sys.Fs } fails { packs.Error, E } {
+    let (path, visual_path) = packs.car_aux.selection(ps, car)?
+    let bytes = ps.read_path(path)?
+    let h = head(bytes.view_of())?
+    if h.class_id != 0x090ea000 {
+        fail packs.err("not vehicle model")
+    }
+    let body_start = h.body_start
+    let r = gbx.reader.Reader.new(bytes.view_of())
+    let a = Archive {
+        buf: move bytes,
+        r: move r,
+        h: move h,
+        path: path.clone(),
+    }
+    let (shape, wheels, collision, tuning_path, material_paths): (
+        engine.vehicle.CarShape,
+        Vec<Wheel>,
+        Collision,
+        str,
+        [Option<str>; 2],
+    ) = try {
+        a.r.skip(body_start)?
+        if a.r.u32()? != 0x090ea003 {
+            fail packs.err("vehicle tuning chunk")
+        }
+        let ti = a.r.u32()?
+        let .Some(tp) = a.h.ref_path(path, ti) else {
+            fail packs.err("tuning reference")
+        }
+        if a.r.u32()? != 0x090ea008 {
+            fail packs.err("vehicle shape chunk")
+        }
+        if a.r.u32()? != 14 {
+            fail packs.err("unsupported vehicle model version")
+        }
+        let _ = a.r.u32()?
+        let (sh, wh, col) = a.shape(ps)?
+        if a.r.u32()? != 0 {
+            fail packs.err("unsupported extra physics model objects")
+        }
+        let nc = a.r.u32()?
+        if nc != 0 {
+            fail packs.err("unsupported additional contact definitions")
+        }
+        let _ = a.r.u32()?
+        if a.r.u32()? != 0x090ea009 || a.r.u32()? != 1 {
+            fail packs.err("material reference chunk")
+        }
+        let mpaths: [Option<str>; 2] = [.None, .None]
+        for i in 0..2u64 {
+            let idx = a.r.u32()?
+            if idx != std.u32.MAX {
+                let .Some(mp) = a.h.ref_path(path, idx) else {
+                    fail packs.err("material reference")
+                }
+                mpaths[i] = .Some(mp)
+            }
+        }
+        if a.r.u32()? != gbx.reader.FACADE || a.r.remaining() != 0 {
+            fail packs.err("model trailing data at ${a.r.pos()}")
+        }
+        (sh, wh, col, tp, mpaths)
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+    let aux = packs.car_aux.load(ps, visual_path, material_paths)?
+    let tuning_bytes = ps.read_path(tuning_path)?
+    if decode_tuning_materials(tuning_bytes.view_of())? is .Some(materials) {
+        for i in 0..materials.len() {
+            aux.materials.push(materials[i].clone())
+        }
+    }
+    CarModel {
+        aux,
+        car: car.clone(),
+        path,
+        shape,
+        wheels,
+        collision,
+        tuning_path,
+    }
+}
+
+pub fn load(ps: packs.packs.PackSet, car: str) -> CarModel needs { std.sys.Fs } fails { packs.Error } {
+    load_with_tuning_materials(ps, car) { b => packs.tuning.decode(b)?.active_materials() }?
+}

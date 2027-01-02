@@ -1,0 +1,337 @@
+namespace packs.material
+
+@derive(Copy, Eq, Hash, Show)
+pub struct MaterialIds {
+    pub surface: u8,
+    pub gameplay: u8,
+}
+
+pub fn material_ids(buf: [u8]) -> MaterialIds fails { packs.Error } {
+    let found: Option<u64> = .None
+    if buf.len() >= 4 {
+        let limit = buf.len() - 4
+        let i: u64 = 0
+        while i <= limit {
+            // 0x09079017u32.to_le_bytes() = [0x17, 0x90, 0x07, 0x09]
+            if buf[i] == 0x17 && buf[i + 1] == 0x90 && buf[i + 2] == 0x07 && buf[i + 3] == 0x09 {
+                found = .Some(i)
+                break
+            }
+            i = i + 1
+        }
+    }
+    let .Some(p) = found else {
+        fail packs.err("material without chunk 0x09079017")
+    }
+    try {
+        let reader = gbx.reader.Reader.new(buf[p + 4..buf.len()])
+        let v = reader.u32()?
+        if v < 1 || v > 16 {
+            fail packs.err("material chunk 0x09079017 version $v")
+        }
+        let surface = reader.u8()?
+        let gameplay = reader.u8()?
+        MaterialIds { surface, gameplay }
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+@derive(Eq, Show)
+pub struct UserMaterial {
+    pub ids: MaterialIds,
+    pub link: Option<str>,
+    pub has_parameters: bool,
+}
+
+fn read_crystal_id(mut r: gbx.reader.Reader) -> (u32, Option<str>) fails { gbx.Error } {
+    let v = r.u32()?
+    if v == 3 {
+        v = r.u32()?
+    }
+    let name: Option<str> = if v != std.u32.MAX && (v & 0xc000_0000) != 0 && (v & 0x3fff_ffff) == 0 {
+        .Some(r.string()?)
+    } else {
+        .None
+    }
+    (v, name)
+}
+
+pub fn user_material(buf: [u8], start: u64) -> UserMaterial fails { packs.Error } {
+    try {
+        let r = gbx.reader.Reader.new(buf)
+        r.skip(start)?
+        if r.u32()? != 0x090fd000 {
+            fail packs.err("user material chunk")
+        }
+        let version = r.u32()?
+        if version < 8 || version > 11 {
+            fail packs.err("user material version $version")
+        }
+        let linked = version < 11 || r.bool8()?
+        let _ = read_crystal_id(mut r)?
+        let _ = read_crystal_id(mut r)?
+        let _ = r.string()?
+        let surface = r.u8()?
+        let gameplay = if version >= 10 { r.u8()? } else { 0u8 }
+        let link: Option<str> = if linked && version >= 9 {
+            let s = r.string()?
+            if !s.is_empty() {
+                .Some(material_link_path(s))
+            } else {
+                .None
+            }
+        } else {
+            let _ = read_crystal_id(mut r)?
+            .None
+        }
+        let has_parameters = r.len()? != 0
+        UserMaterial {
+            ids: MaterialIds { surface, gameplay },
+            link,
+            has_parameters,
+        }
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+pub fn material_link_path(link: str) -> str {
+    if std.text.ascii_lower_str(link).ends_with(".gbx") {
+        link.clone()
+    } else if link.contains("\\") || link.contains("/") {
+        "${link}.Material.Gbx"
+    } else {
+        "Stadium\\Media\\Material\\${link}.Material.Gbx"
+    }
+}
+
+@derive(Eq, Show)
+pub struct Modifier {
+    pub skin: Option<str>,
+    pub inline_skinned: Vec<(str, str)>,
+    pub folder: str,
+}
+
+pub fn modifier(buf: [u8], path: str) -> Modifier fails { packs.Error } {
+    let lay = packs.nodes.layout(buf)?
+    let found: Option<u64> = .None
+    for i in 0..lay.nodes.len() {
+        if lay.nodes[i].class_id == 0x0915d000 {
+            found = .Some(lay.nodes[i].start)
+            break
+        }
+    }
+    let .Some(start) = found else {
+        fail packs.err("no material modifier")
+    }
+    modifier_at(buf, lay, path, start)?
+}
+
+pub fn modifier_at(buf: [u8], lay: packs.nodes.Layout, path: str, start: u64) -> Modifier fails { packs.Error } {
+    try {
+        let r = gbx.reader.Reader.new(buf)
+        r.skip(start)?
+        if r.u32()? != 0x0915d000 {
+            fail packs.err("material modifier chunk")
+        }
+        let inline_skinned: Vec<(str, str)> = []
+        let skin: Option<str> = .None
+        let idx = r.u32()?
+        if idx != std.u32.MAX {
+            if lay.head.refs.contains(idx) {
+                let p = match lay.head.ref_path(path, idx) {
+                    .Some(s) => s,
+                    .None => "<resource $idx>",
+                }
+                skin = .Some(p)
+            } else {
+                let node_start = r.pos() + 4
+                if lay.by_start.lookup(node_start) is .Some(ni) {
+                    if lay.nodes[ni].index == idx {
+                        r.skip(4)?
+                        let inline_start = r.pos()
+                        let .Some(ni2) = lay.by_start.lookup(inline_start) else {
+                            fail packs.err("no node at $inline_start")
+                        }
+                        let .Some(end_pos) = lay.nodes[ni2].end else {
+                            fail packs.err("cannot skip node of class ${lay.nodes[ni2].class_id} archived without chunks")
+                        }
+                        r.skip(end_pos - r.pos())?
+                        inline_skinned = material_paths(buf[inline_start..r.pos()])
+                    }
+                }
+            }
+        }
+        let folder = r.string()?
+        Modifier { skin, inline_skinned, folder }
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn material_paths(b: [u8]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let prev: Option<(u64, str)> = .None
+    let p: u64 = 0
+    while p + 4 <= b.len() {
+        let n = (b[p].to_u32()
+            | (b[p + 1].to_u32() << 8)
+            | (b[p + 2].to_u32() << 16)
+            | (b[p + 3].to_u32() << 24)).to_u64()
+        if n >= 1 && n < 400 && n <= b.len() - (p + 4) {
+            let s = b[p + 4..p + 4 + n]
+            let all_ascii = true
+            for i in 0..s.len() {
+                if s[i] < 0x20 || s[i] >= 0x7f {
+                    all_ascii = false
+                    break
+                }
+            }
+            if all_ascii {
+                let t = s.to_vec().into_str_lossy()
+                if std.text.ascii_lower_str(t).ends_with(".material.gbx") {
+                    let name: str = match prev {
+                        .Some((end_pos, nm)) => {
+                            if end_pos == p {
+                                nm.clone()
+                            } else {
+                                file_stem(t)
+                            }
+                        },
+                        .None => file_stem(t),
+                    }
+                    let dup = false
+                    for i in 0..out.len() {
+                        if out[i].0 == name && out[i].1 == t {
+                            dup = true
+                            break
+                        }
+                    }
+                    if !dup {
+                        out.push((name, t))
+                    }
+                    prev = .None
+                } else {
+                    prev = .Some((p + 4 + n, t))
+                }
+                p = p + 4 + n
+                continue
+            }
+        }
+        p = p + 1
+    }
+    out
+}
+
+fn file_stem(path: str) -> str {
+    let norm = path.replace("\\", "/")
+    let parts = norm.split("/")
+    let f = if parts.len() > 0 { parts[parts.len() - 1] } else { path }
+    let dots = f.split(".")
+    if dots.len() > 0 { dots[0].clone() } else { "" }
+}
+
+pub fn skin_materials(buf: [u8]) -> Vec<(str, str)> fails { packs.Error } {
+    let head = match packs.unpack.parse_head(buf) {
+        .Some(.Ok(h)) => h,
+        .Some(.Err(e)) => fail e,
+        .None => fail packs.err("truncated header"),
+    }
+    material_paths(buf[0..head.body_start])
+}
+
+pub fn skin_files(buf: [u8]) -> Vec<(u32, str, str)> fails { packs.Error } {
+    try {
+        let c = gbx.container.Container.parse(buf)?
+        if c.class_id != 0x090f4000 {
+            fail packs.err("not a game skin")
+        }
+        let .Some(hdr) = c.header_chunk(0x090f4000) else {
+            fail packs.err("game skin header absent")
+        }
+        let r = gbx.reader.Reader.new(hdr)
+        let version = r.u8()?
+        if version > 8 {
+            fail packs.err("game skin header version $version")
+        }
+        let _ = r.string()?
+        if version >= 1 {
+            let _ = r.string()?
+            let _ = r.string()?
+        }
+        let n = r.u8()?.to_u64()
+        let out = Vec.with_capacity<(u32, str, str)>(n)
+        for _ in 0..n {
+            let a = r.u32()?
+            let b = r.string()?
+            let s = r.string()?
+            if version >= 2 {
+                let _ = r.bool32()?
+            }
+            out.push((a, b, s))
+        }
+        out
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+@inline
+fn norm_path_byte(c: u8) -> u8 {
+    if c == 0x2F {
+        0x5C
+    } else if c >= 0x41 && c <= 0x5A {
+        c + 32
+    } else {
+        c
+    }
+}
+
+fn path_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if norm_path_byte(a.byte(i)) != norm_path_byte(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn replacement(
+    material: str,
+    folder: str,
+    skin_folder: Option<str>,
+    skinned: [(str, str)],
+) -> Option<str> {
+    let found_idx: Option<u64> = .None
+    for i in 0..skinned.len() {
+        if path_eq_ignore_case(skinned[i].1, material) {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(fi) = found_idx else {
+        return .None
+    }
+    let nm = skinned[fi].0
+    let use_folder: str = folder.clone()
+    let use_name: str = nm.clone()
+    if nm.starts_with("*") {
+        use_folder = match skin_folder {
+            .Some(sf) => sf.clone(),
+            .None => folder.clone(),
+        }
+        use_name = nm[1..nm.len()].clone()
+    }
+    if use_folder.is_empty() {
+        return .None
+    }
+    .Some("${use_folder}${use_name}.Material.Gbx")
+}

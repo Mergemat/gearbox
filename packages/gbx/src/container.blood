@@ -1,0 +1,145 @@
+namespace gbx.container
+
+pub struct HeaderChunk {
+    pub id: u32,
+    pub data: Vec<u8>,
+}
+
+pub struct Container {
+    pub class_id: u32,
+    pub header_chunks: Vec<HeaderChunk>,
+    pub body_at: u64,
+    pub body: Vec<u8>,
+}
+
+struct Header {
+    class_id: u32,
+    chunks: Vec<HeaderChunk>,
+    body_compression: u8,
+}
+
+fn read_header(mut r: gbx.reader.Reader) -> Header fails { gbx.Error } {
+    let magic = r.bytes(3)?
+    if magic.len() != 3 || magic[0] != 0x47 || magic[1] != 0x42 || magic[2] != 0x58 {
+        fail gbx.err("not a GBX file")
+    }
+    let version = r.u16()?
+    if version < 6 {
+        fail gbx.err("GBX version $version not supported (TM2020 files are version 6)")
+    }
+    let format = r.u8()?
+    if format != 0x42 { // 'B'
+        fail gbx.err("text GBX format is not supported")
+    }
+    let _ref_table_compression = r.u8()?
+    let body_compression = r.u8()?
+    let _unknown = r.u8()?
+    let class_id = r.u32()?
+
+    let user_data = r.data_vec()?
+    let chunks = parse_header_chunks(user_data)?
+    Header { class_id, chunks, body_compression }
+}
+
+fn parse_header_chunks(user_data: [u8]) -> Vec<HeaderChunk> fails { gbx.Error } {
+    if user_data.len() == 0 {
+        return []
+    }
+    let r = gbx.reader.Reader.new(user_data)
+    let count = r.count(8)?
+    let ids = Vec.with_capacity<u32>(count)
+    let sizes = Vec.with_capacity<u64>(count)
+    for _ in 0..count {
+        let id = r.u32()?
+        let size = (r.u32()? & 0x7FFFFFFF).to_u64()
+        ids.push(id)
+        sizes.push(size)
+    }
+    let out = Vec.with_capacity<HeaderChunk>(count)
+    for i in 0..count {
+        let data = r.bytes_vec(sizes[i])?
+        out.push(HeaderChunk { id: ids[i], data })
+    }
+    out
+}
+
+fn skip_ref_table(mut r: gbx.reader.Reader) fails { gbx.Error } {
+    let count = r.len()?
+    if count == 0 {
+        return
+    }
+    let _ancestor_level = r.i32()?
+    skip_dirs(mut r)?
+    for _ in 0..count {
+        let flags = r.i32()?
+        let is_resource = (flags & 4) != 0
+        if is_resource {
+            let _ = r.i32()?
+        } else {
+            let _ = r.string()?
+        }
+        let _node_index = r.i32()?
+        let _use_file = r.bool32()?
+        if !is_resource {
+            let _dir_index = r.i32()?
+        }
+    }
+}
+
+fn skip_dirs(mut r: gbx.reader.Reader) fails { gbx.Error } {
+    let pending = r.count(8)?
+    while pending != 0 {
+        let _ = r.data()?
+        pending = pending - 1
+        let children = r.count(8)?
+        if children > std.u64.MAX - pending {
+            fail gbx.err("directory count overflow")
+        }
+        pending = pending + children
+        if pending > r.remaining() / 8 {
+            fail gbx.err("truncated directory tree")
+        }
+    }
+}
+
+pub fn Container.parse(buf: [u8]) -> Container fails { gbx.Error } {
+    let r = gbx.reader.Reader.new(buf)
+    let h = read_header(mut r)?
+    let _ = r.u32()?
+    skip_ref_table(mut r)?
+
+    let body_at = r.pos()
+    let body = match h.body_compression {
+        0x43 => { // 'C'
+            let uncompressed = r.len()?
+            let data = r.data_vec()?
+            gbx.lzo.decompress_all(data, .Some(uncompressed))?
+        },
+        0x55 => { // 'U'
+            r.bytes_vec(r.remaining())?
+        },
+        c => fail gbx.err("unknown body compression byte $c"),
+    }
+
+    Container {
+        class_id: h.class_id,
+        header_chunks: h.chunks,
+        body_at,
+        body,
+    }
+}
+
+pub fn Container.header(buf: [u8]) -> (u32, Vec<HeaderChunk>) fails { gbx.Error } {
+    let r = gbx.reader.Reader.new(buf)
+    let h = read_header(mut r)?
+    (h.class_id, h.chunks)
+}
+
+pub fn Container.header_chunk(c: Container, id: u32) -> Option<[u8]> from { c } {
+    for i in 0..c.header_chunks.len() {
+        if c.header_chunks[i].id == id {
+            return .Some(c.header_chunks[i].data.view_of())
+        }
+    }
+    .None
+}

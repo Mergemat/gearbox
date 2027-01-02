@@ -1,0 +1,312 @@
+namespace packs.map_model
+
+@derive(Eq)
+pub struct WaterVolume {
+    pub boxes: Vec<[i32; 6]>,
+    pub position: [f32; 3],
+    pub yaw: f32,
+    pub cell: [f32; 3],
+}
+
+fn find_word_in_range(buf: [u8], begin: u64, end: u64, word: u32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if end < begin || end - begin < 4 || end > buf.len() {
+        return out
+    }
+    let b0 = (word & 0xFF).to_u8()
+    let b1 = ((word >> 8) & 0xFF).to_u8()
+    let b2 = ((word >> 16) & 0xFF).to_u8()
+    let b3 = ((word >> 24) & 0xFF).to_u8()
+    let limit = end - 4
+    let p = begin
+    while p <= limit {
+        if buf[p] == b0 && buf[p + 1] == b1 && buf[p + 2] == b2 && buf[p + 3] == b3 {
+            out.push(p)
+        }
+        p = p + 1
+    }
+    out
+}
+
+fn is_own(nested: [(u64, u64)], p: u64) -> bool {
+    for i in 0..nested.len() {
+        let (s, e) = nested[i]
+        if s <= p && p < e {
+            return false
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+fn has_word_le(buf: [u8], b0: u8, b1: u8, b2: u8, b3: u8) -> bool {
+    if buf.len() < 4 {
+        return false
+    }
+    let limit = buf.len() - 4
+    let p: u64 = 0
+    while p <= limit {
+        if buf[p] == b0 && buf[p + 1] == b1 && buf[p + 2] == b2 && buf[p + 3] == b3 {
+            return true
+        }
+        p = p + 1
+    }
+    false
+}
+
+pub fn water_volumes(buf: [u8], path: str, ground: bool, index: u64) -> Vec<WaterVolume> fails { packs.Error } {
+    if !has_word_le(buf, 0x0bu8, 0xb0u8, 0x15u8, 0x03u8) {
+        return []
+    }
+    let l = packs.nodes.layout(buf)?
+    let info = packs.blockinfo.read_block_info(buf, l, path)?
+    let selected_opt: Option<u64> = .None
+    for i in 0..info.variants.len() {
+        let v = info.variants[i]
+        if (v.kind == packs.blockinfo.VariantKind.Ground) == ground && v.index == index {
+            selected_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(selected) = selected_opt else {
+        fail packs.err("water variant absent")
+    }
+    let nested = packs.blockinfo.nested_blocks(buf, l)
+    let raw_starts = find_word_in_range(buf, l.head.body_start, buf.len(), 0x0315b002u32)
+    let starts: Vec<u64> = []
+    for i in 0..raw_starts.len() {
+        if is_own(nested.view_of(), raw_starts[i]) {
+            starts.push(raw_starts[i])
+        }
+    }
+    if starts.len() != info.variants.len() {
+        fail packs.err("water variant boundaries ${starts.len()} != ${info.variants.len()}")
+    }
+    let begin = starts[selected]
+    let end = if selected + 1 < starts.len() { starts[selected + 1] } else { buf.len() }
+    let raw_chunks = find_word_in_range(buf, begin, end, 0x0315b00bu32)
+    let chunks: Vec<u64> = []
+    for i in 0..raw_chunks.len() {
+        if is_own(nested.view_of(), raw_chunks[i]) {
+            chunks.push(raw_chunks[i])
+        }
+    }
+    if chunks.len() > 1 {
+        fail packs.err("multiple water chunks in a variant")
+    }
+    if chunks.is_empty() {
+        return []
+    }
+    let at = chunks[0]
+    try {
+        let r = gbx.reader.Reader.new(buf)
+        r.skip(at + 4)?
+        let version = r.u32()?
+        if version != 1 {
+            fail packs.err("water volume archive version $version")
+        }
+        let n = r.u32()?
+        if n > 4096 {
+            fail packs.err("water volume count $n")
+        }
+        let out: Vec<WaterVolume> = []
+        for _ in 0..n.to_u64() {
+            let count = r.u32()?
+            if count > (1u32 << 20) {
+                fail packs.err("water box count $count")
+            }
+            let boxes = Vec.with_capacity<[i32; 6]>(count.to_u64())
+            for _ in 0..count.to_u64() {
+                let b0 = r.i32()?
+                let b1 = r.i32()?
+                let b2 = r.i32()?
+                let b3 = r.i32()?
+                let b4 = r.i32()?
+                let b5 = r.i32()?
+                boxes.push([b0, b1, b2, b3, b4, b5])
+            }
+            let position = r.vec3()?
+            let yaw = r.f32()?
+            let cell = r.vec3()?
+            let id = r.u32()?
+            if id == 3 {
+                id = r.u32()?
+            }
+            if id != std.u32.MAX && (id & 0xc000_0000) != 0 && (id & 0x3fff_ffff) == 0 {
+                let _ = r.string()?
+            }
+            out.push(WaterVolume { boxes, position, yaw, cell })
+        }
+        out
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+@derive(Eq)
+pub struct Animation {
+    pub translation: Vec<(u8, u8, u32)>,
+    pub rotation: Vec<(u8, u8, u32)>,
+    pub trans_axis: u8,
+    pub trans_range: [f32; 2],
+    pub rot_axis: u8,
+    pub rot_range: [f32; 2],
+}
+
+pub fn animation(buf: [u8]) -> Animation fails { packs.Error } {
+    let h = match packs.unpack.parse_head(buf) {
+        .Some(.Ok(head)) => head,
+        .Some(.Err(e)) => fail e,
+        .None => fail packs.err("animation header"),
+    }
+    if h.class_id != 0x2f0ca000 {
+        fail packs.err("animation class ${h.class_id}")
+    }
+    let r = gbx.reader.Reader.new(buf)
+    try {
+        r.skip(h.body_start)?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+    animation_node(mut r)?
+}
+
+fn read_curve(mut r: gbx.reader.Reader) -> Vec<(u8, u8, u32)> fails { packs.Error } {
+    try {
+        if r.u32()? != 1 {
+            fail packs.err("unsupported normalised animation curve")
+        }
+        let n = r.u32()?
+        if n > 4 {
+            fail packs.err("animation curve has $n segments")
+        }
+        let out = Vec.with_capacity<(u8, u8, u32)>(n.to_u64())
+        for _ in 0..n.to_u64() {
+            let a = r.u8()?
+            let b = r.u8()?
+            let c = r.u32()?
+            out.push((a, b, c))
+        }
+        out
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+pub fn animation_node(mut r: gbx.reader.Reader) -> Animation fails { packs.Error } {
+    try {
+        if r.u32()? != 0 {
+            fail packs.err("unsupported legacy kinematic archive")
+        }
+        if r.u32()? != 3 {
+            fail packs.err("unsupported kinematic archive subversion")
+        }
+        let translation = read_curve(mut r)?
+        let rotation = read_curve(mut r)?
+        let shader = r.u32()?
+        if shader > 1 {
+            fail packs.err("shader animation kind $shader")
+        }
+        if r.u32()? != 0 {
+            fail packs.err("unsupported shader curve archive version")
+        }
+        let n = r.u32()?
+        if n > 12 {
+            fail packs.err("shader curve has $n segments")
+        }
+        r.skip(n.to_u64() * 8)?
+        if shader == 1 {
+            r.skip(16)?
+        }
+        let trans_axis = r.u8()?
+        let tr0 = r.f32()?
+        let tr1 = r.f32()?
+        let rot_axis = r.u8()?
+        let rr0 = r.f32()?
+        let rr1 = r.f32()?
+        if trans_axis >= 3 || rot_axis >= 3 {
+            fail packs.err("invalid animation axis")
+        }
+        Animation {
+            translation,
+            rotation,
+            trans_axis,
+            trans_range: [tr0, tr1],
+            rot_axis,
+            rot_range: [rr0, rr1],
+        }
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+@derive(Eq)
+pub struct Dyna {
+    pub dynamize_on_spawn: bool,
+    pub mass: f32,
+    pub animation: Option<str>,
+    pub physical_animation: bool,
+}
+
+pub fn dyna(buf: [u8], path: str) -> packs.prefab.DynaObject fails { packs.Error } {
+    let l = packs.nodes.layout(buf)?
+    let body_start = l.head.body_start
+    let owned = buf.to_vec()
+    let ctx = packs.prefab.Ctx.from_vec(move owned, move l, path)
+    let r = gbx.reader.Reader.new(buf)
+    try {
+        r.skip(body_start)?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+    ctx.dyna_object(mut r)?
+}
+
+fn test_push_u32(mut buf: Vec<u8>, v: u32) {
+    buf.push((v & 0xFF).to_u8())
+    buf.push(((v >> 8) & 0xFF).to_u8())
+    buf.push(((v >> 16) & 0xFF).to_u8())
+    buf.push(((v >> 24) & 0xFF).to_u8())
+}
+
+fn test_push_f32(mut buf: Vec<u8>, v: f32) {
+    test_push_u32(mut buf, std.f32.to_bits(v))
+}
+
+test "animation_node_parses_valid" {
+    let buf: Vec<u8> = []
+    test_push_u32(mut buf, 0)
+    test_push_u32(mut buf, 3)
+    // translation curve: version 1, 1 segment
+    test_push_u32(mut buf, 1)
+    test_push_u32(mut buf, 1)
+    buf.push(1u8)
+    buf.push(2u8)
+    test_push_u32(mut buf, 500)
+    // rotation curve: version 1, 0 segments
+    test_push_u32(mut buf, 1)
+    test_push_u32(mut buf, 0)
+    // shader: kind 0, version 0, 0 segments
+    test_push_u32(mut buf, 0)
+    test_push_u32(mut buf, 0)
+    test_push_u32(mut buf, 0)
+    // axes & ranges
+    buf.push(1u8)
+    test_push_f32(mut buf, -2.5)
+    test_push_f32(mut buf, 2.5)
+    buf.push(2u8)
+    test_push_f32(mut buf, 0.0)
+    test_push_f32(mut buf, 90.0)
+    let r = gbx.reader.Reader.new(buf.view_of())
+    let anim = animation_node(mut r)?
+    assert anim.translation.len() == 1
+    assert anim.translation[0] == (1u8, 2u8, 500u32)
+    assert anim.rotation.len() == 0
+    assert anim.trans_axis == 1
+    assert anim.trans_range == [-2.5f32, 2.5f32]
+    assert anim.rot_axis == 2
+    assert anim.rot_range == [0.0f32, 90.0f32]
+}

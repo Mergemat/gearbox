@@ -1,0 +1,289 @@
+namespace engine.vehicle.forces
+
+const FROZEN_STATE: u32 = 1
+const JUMP_ACTION: u32 = 8
+const BOUNCE_ACTION: u32 = 0x10
+const BOOST_ACTION: u32 = 0x200
+const EXTERNAL_JUMP_SCALE: f32 = 1.3333334
+
+pub fn compute_forces(
+    world: engine.world.World,
+    state: engine.world.State,
+    mut vehicle: engine.vehicle.Vehicle,
+    mut dyna: engine.dyna.Dyna,
+    mut wheel_transforms: Vec<engine.math.Iso>,
+    mut events: Vec<engine.arena.VehicleEvent>,
+    mut step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    fluid_tuning: engine.water.drag.FluidTuning,
+) {
+    step.local_velocity = body_local_velocity(dyna, step)
+    step.local_angular_velocity = body_local_angular_velocity(dyna, step)
+    step.local_force = body_local_force(dyna, step)
+    if (vehicle.control_flags & 0xf) == FROZEN_STATE || 0.0 > geometry.water_box.half.x {
+        freeze(mut dyna, step)
+        return
+    }
+    spin_up(mut vehicle, mut dyna, mut events, step, geometry)
+    cap_speed(mut dyna, mut step, tuning)
+    pre_forces_jumps(mut vehicle, step, tuning, geometry)
+    bumper_impulse(vehicle, mut dyna, mut events, step, tuning, geometry)
+    vehicle_pre_forces_effects(mut vehicle, tuning, step.tick, geometry.effect_contacts.view_of())
+    match tuning.car_model_kind() {
+        .Legacy(_) => {
+            model1_forces(
+                world,
+                state,
+                mut vehicle,
+                mut dyna,
+                mut wheel_transforms,
+                mut step,
+                tuning,
+                geometry,
+                fluid_tuning,
+            )
+        },
+        .Sport => {
+            model5_forces(
+                world,
+                state,
+                mut vehicle,
+                mut dyna,
+                mut wheel_transforms,
+                mut step,
+                tuning,
+                geometry,
+                fluid_tuning,
+            )
+        },
+        .Other(kind) => {
+            if kind == 3 || kind == 4 || kind == 6 || kind == 0xb {
+                assert false
+            }
+        },
+    }
+    post_bookkeeping(mut vehicle, tuning)
+    let control = vehicle.signed_speed_control
+    if control != 0.0 {
+        let force = speed_drag(
+            body_state(dyna, step).vel,
+            asym_scale(control),
+            0.0,
+            tuning.control_speed_scale,
+            geometry.mass,
+        )
+        body_add_force(mut dyna, step, force)
+    }
+    post_forces(vehicle, mut dyna, step, geometry)
+}
+
+fn freeze(mut dyna: engine.dyna.Dyna, step: ForceStep) {
+    body_set_local_velocity(mut dyna, step, engine.math.VEC3_ZERO)
+    body_set_local_angular_velocity(mut dyna, step, engine.math.VEC3_ZERO)
+    body_set_local_force(mut dyna, step, engine.math.VEC3_ZERO)
+    body_set_local_torque(mut dyna, step, engine.math.VEC3_ZERO)
+}
+
+fn spin_up(
+    mut vehicle: engine.vehicle.Vehicle,
+    mut dyna: engine.dyna.Dyna,
+    mut events: Vec<engine.arena.VehicleEvent>,
+    step: ForceStep,
+    geometry: engine.vehicle.ForceGeometry,
+) {
+    let duration = vehicle.spin_up_duration
+    if vehicle.spin_up_begin == std.u32.MAX {
+        vehicle.spin_up_begin = step.tick
+        if duration != 0 {
+            post_event(vehicle, mut events, step, engine.arena.VehicleEventKind.SpinUp)
+        }
+    }
+    if duration != 0 {
+        let start = vehicle.spin_up_begin
+        let dur = vehicle.spin_up_duration
+        if step.tick >= start && step.tick <= engine.numeric.wrap_add_u32(start, dur) {
+            let torque = (step.tick - start).to_f32() / dur.to_f32() * vehicle.spin_up_torque * geometry.mass
+            body_add_local_torque(mut dyna, step, engine.math.Vec3.new(torque, 0.0, 0.0))
+        }
+    }
+}
+
+fn cap_speed(
+    mut dyna: engine.dyna.Dyna,
+    mut step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+) {
+    let velocity = step.local_velocity
+    let cap = tuning.maximum_speed
+    let squared = velocity.x * velocity.x + velocity.y * velocity.y + velocity.z * velocity.z
+    if squared > cap * cap && cap > EPS {
+        let scale = cap / std.f32.sqrt(squared)
+        step.local_velocity = engine.math.Vec3.new(velocity.x * scale, velocity.y * scale, velocity.z * scale)
+        body_set_local_velocity(mut dyna, step, step.local_velocity)
+    }
+}
+
+pub fn pre_forces_jumps(
+    mut vehicle: engine.vehicle.Vehicle,
+    step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+) {
+    let mass = geometry.mass
+    let contact = vehicle_any_wheel_contact(vehicle)
+    let elapsed = engine.numeric.wrap_sub_u32(step.tick, vehicle.last_jump)
+    let actions = vehicle.controls.actions
+    let previous = vehicle.previous_controls.actions
+    let has_impulse = false
+    let stamp = false
+    if vehicle.jump_kind == 1 {
+        if contact
+            && (actions & JUMP_ACTION) != 0
+            && (previous & JUMP_ACTION) == 0
+            && elapsed > tuning.jump_rearm_ms
+        {
+            let _forward = mass * tuning.jump_forward
+            let _up = mass * tuning.jump_up
+            has_impulse = true
+            stamp = true
+        }
+    } else if vehicle.jump_kind == 2 && (actions & JUMP_ACTION) != 0 {
+        let flagged = (previous.to_u8() & JUMP_ACTION.to_u8()) != 0
+        let late = flagged
+        if !flagged {
+            if elapsed > tuning.jump_rearm_ms && (contact || vehicle.external_jump != 0) {
+                let _forward = mass * tuning.held_jump_forward
+                let scale: f32 = if vehicle.external_jump != 0 { EXTERNAL_JUMP_SCALE } else { 1.0 }
+                let _up = mass * tuning.held_jump_up * scale
+                has_impulse = true
+                stamp = true
+            }
+            late = !has_impulse && (previous.to_u8() & JUMP_ACTION.to_u8()) != 0
+        }
+        if late && elapsed < tuning.jump_repeat_ms {
+            let _forward = mass * tuning.repeat_jump_forward
+            let _up = mass * tuning.repeat_jump_up
+            has_impulse = true
+            stamp = false
+        }
+    }
+    if has_impulse {
+        if stamp {
+            vehicle.last_jump = step.tick
+        }
+        assert false
+    }
+    if (actions & BOUNCE_ACTION) != 0 && contact {
+        assert false
+    }
+    if (actions & BOOST_ACTION) != 0 && (previous & BOOST_ACTION) == 0 && contact {
+        assert false
+    }
+}
+
+fn find_surface_contact(vehicle: engine.vehicle.Vehicle, effect: u8, material: u8) -> Option<engine.math.Vec3> {
+    if effect == vehicle.surface_contact_effect {
+        let rotation = vehicle.quat
+        let inverse = engine.math.Quat.new(rotation.w, -rotation.x, -rotation.y, -rotation.z)
+        return .Some(inverse.rotate(vehicle.surface_contact_normal))
+    }
+    for i in 0..4u64 {
+        let wheel = vehicle.wheels[i]
+        if wheel.contact != 0 && effect == wheel.surface {
+            return .Some(wheel.surface_normal)
+        }
+    }
+    for i in 0..4u64 {
+        let wheel = vehicle.wheels[i]
+        if wheel.contact != 0 && wheel.material == material {
+            return .Some(wheel.surface_normal)
+        }
+    }
+    .None
+}
+
+pub fn bumper_impulse(
+    vehicle: engine.vehicle.Vehicle,
+    mut dyna: engine.dyna.Dyna,
+    mut events: Vec<engine.arena.VehicleEvent>,
+    step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+) {
+    let contact: Option<(engine.math.Vec3, bool)> = match find_surface_contact(vehicle, 10, engine.surface.BUMPER) {
+        .Some(normal) => .Some((normal, false)),
+        .None => match find_surface_contact(vehicle, 11, engine.surface.BUMPER_2) {
+            .Some(normal) => .Some((normal, true)),
+            .None => .None,
+        },
+    }
+    let .Some((normal_in, alternate)) = contact else { return }
+    let state = body_state(dyna, step)
+    let rotation = state.rot.to_array()
+    let offset = tuning.bumper_offset
+    let center = geometry.center_of_mass
+    let local_point = engine.math.Vec3.new(
+        normal_in.x * offset + center.x,
+        normal_in.y * offset + center.y,
+        normal_in.z * offset + center.z,
+    )
+    let point = engine.math.Vec3.new(
+        ((rotation[0] * local_point.x + rotation[1] * local_point.y) + rotation[2] * local_point.z) + state.pos.x,
+        ((rotation[3] * local_point.x + rotation[4] * local_point.y) + rotation[5] * local_point.z) + state.pos.y,
+        ((rotation[6] * local_point.x + rotation[7] * local_point.y) + rotation[8] * local_point.z) + state.pos.z,
+    )
+    let normal_scale = if alternate { tuning.bumper_alt_normal } else { tuning.bumper_normal }
+    let forward_scale = if alternate { tuning.bumper_alt_forward } else { tuning.bumper_forward }
+    let normal = engine.math.Vec3.new(
+        normal_in.x * normal_scale,
+        normal_in.y * normal_scale,
+        normal_in.z * normal_scale,
+    )
+    let forward = if tuning.car_model_kind().uses_primary_forward() {
+        engine.math.Vec3.new(vehicle.adhesion_normal_x, vehicle.adhesion_normal_y, vehicle.adhesion_normal_z)
+    } else {
+        vehicle.alternate_forward
+    }
+    let impulse = engine.math.Vec3.new(
+        ((rotation[0] * normal.x + rotation[1] * normal.y) + rotation[2] * normal.z) + forward_scale * forward.x,
+        ((rotation[3] * normal.x + rotation[4] * normal.y) + rotation[5] * normal.z) + forward_scale * forward.y,
+        ((rotation[6] * normal.x + rotation[7] * normal.y) + rotation[8] * normal.z) + forward_scale * forward.z,
+    )
+    body_apply_world_impulse(mut dyna, step, impulse, point)
+    post_event(vehicle, mut events, step, engine.arena.VehicleEventKind.Bumper)
+}
+
+fn post_event(
+    vehicle: engine.vehicle.Vehicle,
+    mut events: Vec<engine.arena.VehicleEvent>,
+    step: ForceStep,
+    kind: engine.arena.VehicleEventKind,
+) {
+    if step.record_events {
+        if engine.arena.vehicle_event(vehicle, step.tick, kind) is .Some(event) {
+            events.push(event)
+        }
+    }
+}
+
+fn post_bookkeeping(mut vehicle: engine.vehicle.Vehicle, tuning: engine.vehicle.Tuning) {
+    if engine.numeric.wrap_sub_u32(tuning.suspension_kind, 5) > 1 && vehicle_level_consistent(vehicle) {
+        for i in 0..4u64 {
+            let w = vehicle.wheels[i]
+            w.previous_contact = w.contact
+            w.contact = 0
+            w.contact_normal_x = 0.0
+            w.contact_normal_y = 0.0
+            w.contact_normal_z = 0.0
+            w.contact_point_x = 0.0
+            w.contact_point_y = 0.0
+            w.contact_point_z = 0.0
+            vehicle.wheels[i] = w
+        }
+    }
+    vehicle.previous_controls = vehicle.controls
+    vehicle.pending_contact_force = engine.math.VEC3_ZERO
+    vehicle.angular_freeze = 0
+    vehicle.body_contact = 0
+}

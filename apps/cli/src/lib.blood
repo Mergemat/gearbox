@@ -1,0 +1,121 @@
+namespace gearbox_cli
+
+pub struct Error {
+    pub message: str = "",
+}
+
+pub fn Error.new(message: str) -> Error {
+    Error { message: message.clone() }
+}
+
+pub fn println(s: str) needs { std.sys.Stdio } {
+    let line = "${s}\n"
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())
+}
+
+pub fn eprintln(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out = Vec.with_capacity<u8>(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push(if b >= 65 && b <= 90 { b + 32 } else { b })
+    }
+    out.into_str_lossy()
+}
+
+pub fn fmt_fixed(v: f64, decimals: u64) -> str {
+    if v != v {
+        return "NaN"
+    }
+    let neg = v < 0.0
+    let av = if neg { -v } else { v }
+    let scale: f64 = 1.0
+    for _ in 0..decimals {
+        scale = scale * 10.0
+    }
+    let scaled = (av * scale + 0.5).to_u64()
+    let divisor = scale.to_u64()
+    if decimals == 0 {
+        let sign = if neg && scaled != 0 { "-" } else { "" }
+        return "$sign$scaled"
+    }
+    let int_part = scaled / divisor
+    let frac_part = scaled % divisor
+    let b = std.bytes.Bytes.new()
+    if neg && (int_part != 0 || frac_part != 0) {
+        b.push_str("-")
+    }
+    b.push_u64(int_part)
+    b.push_str(".")
+    let frac_s = "$frac_part"
+    if frac_s.len() < decimals {
+        for _ in 0..(decimals - frac_s.len()) {
+            b.push_str("0")
+        }
+    }
+    b.push_str(frac_s)
+    (try b.to_str()).ok() ?? "0"
+}
+
+pub fn take_game(mut args: Vec<str>) -> Option<str> fails { Error } {
+    let game: Option<str> = .None
+    let rest: Vec<str> = Vec.with_capacity(args.len())
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        let dir_opt: Option<str> = .None
+        if arg == "--game" {
+            i = i + 1
+            if i >= args.len() {
+                fail Error.new("--game needs the Trackmania folder")
+            }
+            dir_opt = .Some(args[i].clone())
+        } else if arg.starts_with("--game=") {
+            dir_opt = .Some(arg[7..arg.len()].clone())
+        } else {
+            rest.push(arg.clone())
+            i = i + 1
+            continue
+        }
+        let .Some(dir) = dir_opt else {
+            i = i + 1
+            continue
+        }
+        if game.is_some() {
+            fail Error.new("specify --game only once")
+        }
+        if dir.is_empty() || dir.starts_with("--") {
+            fail Error.new("--game needs the Trackmania folder")
+        }
+        game = .Some(move dir)
+        i = i + 1
+    }
+    args = move rest
+    game
+}
+
+test "game_selection_is_local_to_each_invocation" {
+    let a1: Vec<str> = ["--game", "one", "golden", "list"]
+    assert (try take_game(mut a1)).ok() == .Some(.Some("one"))
+    assert a1 == ["golden", "list"]
+
+    let a2: Vec<str> = ["golden", "list", "--game=two"]
+    assert (try take_game(mut a2)).ok() == .Some(.Some("two"))
+    assert a2 == ["golden", "list"]
+
+    let a3: Vec<str> = ["golden", "list"]
+    assert (try take_game(mut a3)).ok() == .Some(.None)
+    assert a3 == ["golden", "list"]
+
+    let b1: Vec<str> = ["--game"]
+    assert (try take_game(mut b1)).is_err()
+    let b2: Vec<str> = ["--game="]
+    assert (try take_game(mut b2)).is_err()
+    let b3: Vec<str> = ["--game", "--dir"]
+    assert (try take_game(mut b3)).is_err()
+    let b4: Vec<str> = ["--game=a", "--game=b"]
+    assert (try take_game(mut b4)).is_err()
+}

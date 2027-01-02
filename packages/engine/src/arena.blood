@@ -1,0 +1,345 @@
+namespace engine.arena
+
+@derive(Copy, Eq, Show)
+pub struct GhostTarget {
+    pub override_window: Option<engine.race.countdown.Window> = .None,
+    pub explicit_start: Option<u32> = .None,
+    pub followed_window: Option<engine.race.countdown.Window> = .None,
+}
+
+pub fn GhostTarget.origin(g: GhostTarget, rules: engine.race.RaceRules) -> u32 {
+    if g.override_window is .None {
+        if g.explicit_start is .Some(start) {
+            return start
+        }
+    }
+    if rules.mode_bits.to_i8() < 0 || ArenaOptions.new(rules.flags).contains(ARENA_OPTIONS_FORCE_RACE_ORIGIN) {
+        return if rules.start == std.u32.MAX { 0 } else { rules.start }
+    }
+    let win: Option<engine.race.countdown.Window> = match g.override_window {
+        .Some(w) => .Some(w),
+        .None => g.followed_window,
+    }
+    let start = match win {
+        .Some(w) => w.start_time(rules.start),
+        .None => std.u32.MAX,
+    }
+    if start == std.u32.MAX { 0 } else { start }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ArenaOptions {
+    pub raw: u32 = 0,
+}
+
+pub const ARENA_OPTIONS_SCRIPTED_PLAYERS: ArenaOptions = ArenaOptions { raw: 0x400 }
+pub const ARENA_OPTIONS_FORCE_RACE_ORIGIN: ArenaOptions = ArenaOptions { raw: 0x800 }
+
+pub fn ArenaOptions.new(raw: u32) -> ArenaOptions { ArenaOptions { raw } }
+
+pub fn ArenaOptions.contains(a: ArenaOptions, flags: ArenaOptions) -> bool {
+    (a.raw & flags.raw) == flags.raw
+}
+
+pub fn begin_player(mut vehicles: Vec<engine.vehicle.Vehicle>, vehicle_id: Option<engine.ids.VehicleId>) {
+    if vehicle_id is .Some(id) {
+        let idx = id.index()
+        vehicles[idx].flags = vehicles[idx].flags | engine.vehicle.race_flags.PLAYER_STEP.raw
+    }
+}
+
+pub fn vehicle_flags(mut vehicles: Vec<engine.vehicle.Vehicle>) {
+    for i in 0..vehicles.len() {
+        vehicles[i].flags = engine.vehicle.race_flags.RaceFlags.new(vehicles[i].flags).begin().raw
+    }
+}
+
+pub fn player_vehicle(
+    racer: engine.race.Racer,
+    mut vehicles: Vec<engine.vehicle.Vehicle>,
+    vehicle_id: Option<engine.ids.VehicleId>,
+) {
+    let .Some(id) = vehicle_id else { return }
+    let idx = id.index()
+    if racer.has_entity(vehicles[idx].key) {
+        vehicles[idx].tag = racer.player.tag
+    }
+    let flags = engine.vehicle.race_flags.RaceFlags.new(vehicles[idx].flags)
+    flags.set(engine.vehicle.race_flags.PASSIVE, false)
+    let is_ghost = racer.player.ghost_active != 0
+        && racer.player.ghost_start != std.u32.MAX
+        && racer.player.ghost_start == racer.player.race_start
+    flags.set(engine.vehicle.race_flags.GHOST, is_ghost)
+    vehicles[idx].flags = flags.raw
+}
+
+pub fn mute_seats(racer: engine.race.Racer, mut vehicles: Vec<engine.vehicle.Vehicle>) {
+    let .Some(controller) = racer.controller else { return }
+    let seat_idx = controller.seat.to_u64()
+    if seat_idx >= 4 {
+        return
+    }
+    let driven = engine.race.SEAT_SLOTS[seat_idx].to_u64()
+    for i in 0..6u64 {
+        let handle = racer.player.seats[i]
+        if handle == engine.race.NO_ENTITY {
+            continue
+        }
+        for vi in 0..vehicles.len() {
+            if vehicles[vi].key == handle {
+                let flags = engine.vehicle.race_flags.RaceFlags.new(vehicles[vi].flags)
+                flags.set(engine.vehicle.race_flags.MUTED, i != driven)
+                vehicles[vi].flags = flags.raw
+                break
+            }
+        }
+    }
+}
+
+pub fn player_record(
+    racer: engine.race.Racer,
+    vehicles: [engine.vehicle.Vehicle],
+) -> Option<engine.ids.VehicleId> {
+    let handle = racer.controlled_entity()
+    if handle == engine.race.NO_ENTITY {
+        return .None
+    }
+    for i in 0..vehicles.len() {
+        if vehicles[i].key == handle {
+            return .Some(engine.ids.VehicleId.new(i.to_u32()))
+        }
+    }
+    .None
+}
+
+pub fn player_records(
+    race: engine.race.Race,
+    vehicles: [engine.vehicle.Vehicle],
+) -> Vec<Option<engine.ids.VehicleId>> {
+    let out = Vec.with_capacity<Option<engine.ids.VehicleId>>(race.players.len())
+    for racer in race.players {
+        out.push(player_record(racer, vehicles))
+    }
+    out
+}
+
+pub fn begin(
+    race: engine.race.Race,
+    mut vehicles: Vec<engine.vehicle.Vehicle>,
+    options: ArenaOptions,
+) {
+    assert !options.contains(ARENA_OPTIONS_SCRIPTED_PLAYERS)
+    for racer in race.players {
+        let vid = player_record(racer, vehicles.view_of())
+        assert racer.player.keyed == 0
+        begin_player(mut vehicles, vid)
+    }
+    vehicle_flags(mut vehicles)
+}
+
+pub fn player_timed_events(racer: engine.race.Racer, now: u32) {
+    for i in 0..8u64 {
+        let ev = racer.timed_events[i]
+        let handled = racer.player.handled_events[i]
+        assert !(ev.time <= now && ev.time != handled && ev.enabled)
+    }
+}
+
+pub fn players_vehicles(
+    race: engine.race.Race,
+    mut vehicles: Vec<engine.vehicle.Vehicle>,
+    now: u32,
+) {
+    for racer in race.players {
+        let vid = player_record(racer, vehicles.view_of())
+        if vid.is_some() {
+            player_timed_events(racer, now)
+        }
+        player_vehicle(racer, mut vehicles, vid)
+    }
+}
+
+pub fn scene_update(mut state: engine.world.State, scene_idx: u64, now: u32, manager: u64) {
+    assert state.scene[scene_idx].pending_events == 0
+    state.scene[scene_idx].pending_events = 0
+    state.scene[scene_idx].time = now
+    if state.scene[scene_idx].updates_collision {
+        let items = std.mem.replace(mut state.dynamic_item, [])
+        state.collision_world[manager].world_update(mut items)
+        state.dynamic_item = move items
+    }
+    assert state.scene[scene_idx].callbacks_len == 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum LayerState {
+    Inactive,
+    Active,
+    Other(u32),
+}
+
+pub fn LayerState.from_code(code: u32) -> LayerState {
+    match code {
+        0 => LayerState.Inactive,
+        2 => LayerState.Active,
+        other => LayerState.Other(other),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum VehicleEventKind {
+    SpinUp,
+    Bumper,
+}
+
+@derive(Copy, Eq, Show)
+pub struct VehicleEvent {
+    pub kind: VehicleEventKind,
+    pub time: u32,
+    pub tag: u8,
+    pub vehicle: u32,
+}
+
+pub fn vehicle_event(
+    vehicle: engine.vehicle.Vehicle,
+    time: u32,
+    kind: VehicleEventKind,
+) -> Option<VehicleEvent> {
+    if vehicle.tag == std.u8.MAX || engine.vehicle.race_flags.RaceFlags.new(vehicle.flags).contains(engine.vehicle.race_flags.MUTED) {
+        return .None
+    }
+    .Some(VehicleEvent { kind, time, tag: vehicle.tag, vehicle: vehicle.key })
+}
+
+@derive(Copy, Eq, Show)
+pub struct StateExitEvent {
+    pub time: u32,
+    pub tag: u8,
+    pub vehicle: u32,
+    pub layer: u8,
+}
+
+pub fn state_exit_events(
+    vehicle: engine.vehicle.Vehicle,
+    now: u32,
+    enabled: bool,
+    current: [LayerState; 5],
+    previous: [LayerState; 5],
+) -> Vec<StateExitEvent> {
+    if !enabled || vehicle.tag == std.u8.MAX || engine.vehicle.race_flags.RaceFlags.new(vehicle.flags).contains(engine.vehicle.race_flags.MUTED) {
+        return []
+    }
+    let out: Vec<StateExitEvent> = []
+    for layer in 0..5u64 {
+        if previous[layer] == LayerState.Active && current[layer] != LayerState.Active {
+            out.push(StateExitEvent {
+                time: now,
+                tag: vehicle.tag,
+                vehicle: vehicle.key,
+                layer: layer.to_u8(),
+            })
+        }
+    }
+    out
+}
+
+pub fn car_phy_update(vehicles: [engine.vehicle.Vehicle], grid: engine.collision.ByteGrid) {
+    for vehicle in vehicles {
+        if !engine.vehicle.race_flags.RaceFlags.new(vehicle.flags).contains(engine.vehicle.race_flags.ACTIVE) {
+            continue
+        }
+        assert grid.sample(vehicle.pos) == 0
+    }
+}
+
+pub fn consume_surface_effects(race: engine.race.Race, mut vehicles: Vec<engine.vehicle.Vehicle>) {
+    for racer in race.players {
+        assert racer.player.keyed == 0
+        let handle = racer.controlled_entity()
+        if handle == engine.race.NO_ENTITY {
+            continue
+        }
+        for i in 0..vehicles.len() {
+            if vehicles[i].key == handle {
+                vehicles[i].surface_effect = 0
+                break
+            }
+        }
+    }
+}
+
+pub fn begin_one(
+    race: engine.race.Race,
+    mut vehicle: engine.vehicle.Vehicle,
+    options: ArenaOptions,
+) {
+    assert !options.contains(ARENA_OPTIONS_SCRIPTED_PLAYERS)
+    for racer in race.players {
+        assert racer.player.keyed == 0
+        let handle = racer.controlled_entity()
+        if handle != engine.race.NO_ENTITY && vehicle.key == handle {
+            vehicle.flags = vehicle.flags | engine.vehicle.race_flags.PLAYER_STEP.raw
+        }
+    }
+    vehicle.flags = engine.vehicle.race_flags.RaceFlags.new(vehicle.flags).begin().raw
+}
+
+pub fn players_vehicles_one(
+    race: engine.race.Race,
+    mut vehicle: engine.vehicle.Vehicle,
+    now: u32,
+) {
+    for racer in race.players {
+        let handle = racer.controlled_entity()
+        if handle != engine.race.NO_ENTITY && vehicle.key == handle {
+            player_timed_events(racer, now)
+            if racer.has_entity(vehicle.key) {
+                vehicle.tag = racer.player.tag
+            }
+            let flags = engine.vehicle.race_flags.RaceFlags.new(vehicle.flags)
+            flags.set(engine.vehicle.race_flags.PASSIVE, false)
+            let is_ghost = racer.player.ghost_active != 0
+                && racer.player.ghost_start != std.u32.MAX
+                && racer.player.ghost_start == racer.player.race_start
+            flags.set(engine.vehicle.race_flags.GHOST, is_ghost)
+            vehicle.flags = flags.raw
+        }
+    }
+}
+
+pub fn car_phy_update_one(vehicle: engine.vehicle.Vehicle, grid: engine.collision.ByteGrid) {
+    if !engine.vehicle.race_flags.RaceFlags.new(vehicle.flags).contains(engine.vehicle.race_flags.ACTIVE) {
+        return
+    }
+    assert grid.sample(vehicle.pos) == 0
+}
+
+pub fn mute_seats_one(racer: engine.race.Racer, mut vehicle: engine.vehicle.Vehicle) {
+    let .Some(controller) = racer.controller else { return }
+    let seat_idx = controller.seat.to_u64()
+    if seat_idx >= 4 {
+        return
+    }
+    let driven = engine.race.SEAT_SLOTS[seat_idx].to_u64()
+    for i in 0..6u64 {
+        let handle = racer.player.seats[i]
+        if handle == engine.race.NO_ENTITY {
+            continue
+        }
+        if vehicle.key == handle {
+            let flags = engine.vehicle.race_flags.RaceFlags.new(vehicle.flags)
+            flags.set(engine.vehicle.race_flags.MUTED, i != driven)
+            vehicle.flags = flags.raw
+        }
+    }
+}
+
+pub fn consume_surface_effects_one(race: engine.race.Race, mut vehicle: engine.vehicle.Vehicle) {
+    for racer in race.players {
+        assert racer.player.keyed == 0
+        let handle = racer.controlled_entity()
+        if handle != engine.race.NO_ENTITY && vehicle.key == handle {
+            vehicle.surface_effect = 0
+        }
+    }
+}

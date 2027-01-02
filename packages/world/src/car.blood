@@ -1,0 +1,49 @@
+namespace world.car
+
+pub fn CarAssets.load(
+    ps: packs.packs.PackSet,
+    car: engine.vehicle.Car,
+    mut w: engine.world.World,
+    mut state: engine.world.State,
+) -> CarAssets needs { std.sys.Fs } fails { world.Error } {
+    let source = match try packs.car_model.load(ps, car.name()) {
+        .Ok(v) => v,
+        .Err(e) => fail world.Error.new(e.msg),
+    }
+    let tuning_bytes = match try ps.read_path(source.tuning_path) {
+        .Ok(v) => v,
+        .Err(e) => fail world.Error.new(e.msg),
+    }
+    let decoded = match try packs.tuning.decode(tuning_bytes.view_of()) {
+        .Ok(v) => v,
+        .Err(e) => fail world.Error.new(e.msg),
+    }
+    let index = decoded.active
+    let fluid = match try decoded.fluid(index) {
+        .Ok(v) => v,
+        .Err(e) => fail world.Error.new(e.msg),
+    }
+    let tunings = decoded.tunings
+    let tuning = tunings[index]
+    if tuning.model_kind != 0 && tuning.model_kind != 1 && tuning.model_kind != 2 && tuning.model_kind != 5 {
+        fail world.Error.new("unsupported car force model ${tuning.model_kind}")
+    }
+    let shape = source.shape
+    let auxiliary = build_auxiliary(source.auxiliary())?
+    let prepared = prepare_model(source, shape, tuning, auxiliary, mut w, mut state)?
+    CarAssets {
+        car,
+        tunings,
+        active_tuning: index,
+        fluid,
+        auxiliary,
+        shape,
+        impacts: prepared.impacts,
+        body: prepared.body,
+        geometry: prepared.geometry,
+        spawn: prepared.spawn,
+        source_collision: prepared.source_collision,
+        template: prepared.template,
+        water_shape: prepared.water_shape,
+    }
+}

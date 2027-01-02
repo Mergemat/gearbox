@@ -1,0 +1,715 @@
+namespace packs.install
+
+pub const NOT_FOUND: str = "Trackmania not found. Run: gearbox setup --game <path to Trackmania>"
+
+const INSTALLS: [str; 8] = [
+    "Program Files (x86)/Ubisoft/Ubisoft Game Launcher/games/Trackmania",
+    "Program Files/Ubisoft/Ubisoft Game Launcher/games/Trackmania",
+    "Program Files/Epic Games/TrackmaniaNext",
+    "Program Files/Epic Games/Trackmania",
+    "Program Files (x86)/Steam/steamapps/common/Trackmania",
+    "Program Files/Steam/steamapps/common/Trackmania",
+    "Program Files/Trackmania",
+    "Program Files (x86)/Trackmania",
+]
+
+@derive(Copy, Eq, Show)
+pub enum Origin {
+    Given,
+    Saved,
+    Detected,
+}
+
+@derive(Eq, Show)
+pub struct Game {
+    pub packs: str,
+    pub origin: Origin,
+}
+
+@derive(std.Json, Eq, Show)
+struct Config {
+    game: str,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Os {
+    Windows,
+    Linux,
+    Mac,
+}
+
+pub fn Os.current() -> Os {
+    match std.os.target() {
+        .Windows => .Windows,
+        .MacOs => .Mac,
+        _ => .Linux,
+    }
+}
+
+fn non_empty_env(name: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(v) {
+        if !v.is_empty() {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+fn home_dir() -> Option<str> needs { std.sys.Env } {
+    match Os.current() {
+        .Windows => {
+            if non_empty_env("USERPROFILE") is .Some(v) {
+                .Some(v)
+            } else {
+                non_empty_env("HOME")
+            }
+        },
+        _ => non_empty_env("HOME"),
+    }
+}
+
+fn temp_dir() -> str needs { std.sys.Env } {
+    if non_empty_env("TMPDIR") is .Some(v) {
+        return v
+    }
+    if non_empty_env("TEMP") is .Some(v) {
+        return v
+    }
+    if non_empty_env("TMP") is .Some(v) {
+        return v
+    }
+    "/tmp"
+}
+
+fn config_dir() -> Option<str> needs { std.sys.Env } {
+    match Os.current() {
+        .Mac => {
+            let .Some(home) = home_dir() else { return .None }
+            .Some(std.path.join(home, "Library/Application Support"))
+        },
+        .Windows => non_empty_env("APPDATA"),
+        .Linux => {
+            if non_empty_env("XDG_CONFIG_HOME") is .Some(v) {
+                .Some(v)
+            } else {
+                let .Some(home) = home_dir() else { return .None }
+                .Some(std.path.join(home, ".config"))
+            }
+        },
+    }
+}
+
+fn cache_dir_base() -> Option<str> needs { std.sys.Env } {
+    match Os.current() {
+        .Mac => {
+            let .Some(home) = home_dir() else { return .None }
+            .Some(std.path.join(home, "Library/Caches"))
+        },
+        .Windows => non_empty_env("LOCALAPPDATA"),
+        .Linux => {
+            if non_empty_env("XDG_CACHE_HOME") is .Some(v) {
+                .Some(v)
+            } else {
+                let .Some(home) = home_dir() else { return .None }
+                .Some(std.path.join(home, ".cache"))
+            }
+        },
+    }
+}
+
+fn data_dir_base() -> Option<str> needs { std.sys.Env } {
+    match Os.current() {
+        .Mac => {
+            let .Some(home) = home_dir() else { return .None }
+            .Some(std.path.join(home, "Library/Application Support"))
+        },
+        .Windows => non_empty_env("APPDATA"),
+        .Linux => {
+            if non_empty_env("XDG_DATA_HOME") is .Some(v) {
+                .Some(v)
+            } else {
+                let .Some(home) = home_dir() else { return .None }
+                .Some(std.path.join(home, ".local/share"))
+            }
+        },
+    }
+}
+
+fn document_dir() -> Option<str> needs { std.sys.Env } {
+    match Os.current() {
+        .Linux => {
+            if non_empty_env("XDG_DOCUMENTS_DIR") is .Some(v) {
+                .Some(v)
+            } else {
+                let .Some(home) = home_dir() else { return .None }
+                .Some(std.path.join(home, "Documents"))
+            }
+        },
+        _ => {
+            let .Some(home) = home_dir() else { return .None }
+            .Some(std.path.join(home, "Documents"))
+        },
+    }
+}
+
+pub fn Game.locate(given: Option<str>) -> Game needs { std.sys.Env, std.sys.Fs } fails { packs.Error } {
+    if given is .Some(path) {
+        return Game.at(path, .Given)?
+    }
+    if config_file() is .Some(file) {
+        if read_config(file)? is .Some(saved) {
+            return try {
+                Game.at(saved, .Saved)?
+            } catch {
+                packs.Error { msg } => {
+                    fail packs.err("the game saved in $file is gone. Run: gearbox setup --game <path to Trackmania>: $msg")
+                },
+            }
+        }
+    }
+    let .Some(game) = detect() else {
+        fail packs.err(NOT_FOUND)
+    }
+    game
+}
+
+pub fn Game.at(path: str, origin: Origin) -> Game needs { std.sys.Fs } fails { packs.Error } {
+    let .Some(packs_path) = packs_dir(path) else {
+        fail packs.err("$path: no Stadium.pak there or in its Packs folder; pass the Trackmania folder or its Packs folder")
+    }
+    let .Some(stadium) = child(packs_path, "Stadium.pak") else {
+        fail packs.err("Stadium.pak")
+    }
+    let pak = packs.pak.Pak.open(stadium, .None)?
+    let .Some(st_key) = packs.packs.key("stadium") else {
+        fail packs.err("Stadium key")
+    }
+    if !pak.check_key(st_key) {
+        fail packs.err("$stadium: does not open with the Stadium key; is it a Trackmania 2020 install?")
+    }
+    let canon = try {
+        std.sys.Fs.resolve(packs_path)?
+    } catch {
+        e => fail packs.err("$e"),
+    }
+    Game { packs: canon, origin }
+}
+
+pub fn Game.open(g: Game) -> packs.packs.PackSet needs { std.sys.Fs } fails { packs.Error } {
+    packs.packs.PackSet.open(g.packs)?
+}
+
+pub fn Game.save(g: Game) -> str needs { std.sys.Env, std.sys.Fs } fails { packs.Error } {
+    let .Some(file) = config_file() else {
+        fail packs.err("no configuration folder on this system")
+    }
+    write_config(file, g.packs)?
+    file
+}
+
+pub fn config_file() -> Option<str> needs { std.sys.Env } {
+    let .Some(base) = config_dir() else {
+        return .None
+    }
+    .Some(std.path.join(std.path.join(base, "gearbox"), "config.json"))
+}
+
+pub fn cache_dir() -> str needs { std.sys.Env } {
+    let base = match cache_dir_base() {
+        .Some(d) => d,
+        .None => temp_dir(),
+    }
+    std.path.join(base, "gearbox")
+}
+
+pub fn data_dir() -> str needs { std.sys.Env } {
+    let base = match data_dir_base() {
+        .Some(d) => d,
+        .None => temp_dir(),
+    }
+    std.path.join(base, "gearbox")
+}
+
+fn find_drive_c_ancestor(path: str) -> Option<str> {
+    let cur = path.clone()
+    while true {
+        if (try std.path.file_name(cur)) is .Ok(name) {
+            if std.text.eq_ignore_ascii_case(name, "drive_c") {
+                return .Some(cur)
+            }
+        }
+        let .Ok(parent) = try std.path.parent(cur) else {
+            return .None
+        }
+        if parent == cur || parent.is_empty() {
+            return .None
+        }
+        cur = parent
+    }
+    .None
+}
+
+fn dedup_consecutive(mut items: Vec<str>) {
+    let write: u64 = 0
+    for i in 0..items.len() {
+        if write == 0 || items[i] != items[write - 1] {
+            if write != i {
+                items[write] = items[i].clone()
+            }
+            write = write + 1
+        }
+    }
+    items.truncate(write)
+}
+
+pub fn maps_dirs(game: Option<Game>) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let dirs: Vec<str> = []
+    if document_dir() is .Some(d) {
+        dirs.push(std.path.join(std.path.join(d, "Trackmania"), "Maps"))
+    }
+    if game is .Some(g) {
+        if find_drive_c_ancestor(g.packs) is .Some(drive) {
+            let users = list(std.path.join(drive, "users"))
+            for i in 0..users.len() {
+                let user = users[i]
+                dirs.push(std.path.join(std.path.join(std.path.join(user, "Documents"), "Trackmania"), "Maps"))
+                dirs.push(std.path.join(std.path.join(std.path.join(user, "My Documents"), "Trackmania"), "Maps"))
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for i in 0..dirs.len() {
+        if is_dir(dirs[i]) {
+            out.push(dirs[i].clone())
+        }
+    }
+    dedup_consecutive(mut out)
+    out
+}
+
+pub fn read_config(file: str) -> Option<str> needs { std.sys.Fs } fails { packs.Error } {
+    let text = try {
+        std.sys.Fs.read_text(file)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, path: _ } => return .None,
+        std.sys.IoError { kind, path } => fail packs.err("reading $file ($path: $kind)"),
+        std.Malformed { at: _ } => fail packs.err("$file: not a gearbox configuration"),
+    }
+    let cfg = try {
+        std.json.decode<Config>(text)?
+    } catch {
+        _ => fail packs.err("$file: not a gearbox configuration"),
+    }
+    .Some(cfg.game)
+}
+
+pub fn write_config(file: str, packs_path: str) needs { std.sys.Fs } fails { packs.Error } {
+    let dir = try {
+        std.path.parent(file)?
+    } catch {
+        _ => fail packs.err("configuration file has no folder"),
+    }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        e => fail packs.err("creating $dir: $e"),
+    }
+    let compact = std.json.encode<Config>(Config { game: packs_path.clone() })
+    let pretty = match try std.json.format_pretty(compact) {
+        .Ok(p) => p,
+        .Err(_) => compact,
+    }
+    let text = "${pretty}\n"
+    try {
+        publish(file, std.bytes.of_str(text).view_of())?
+    } catch {
+        e => fail packs.err("writing $file: $e"),
+    }
+}
+
+pub fn publish(file: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(file, bytes)?
+}
+
+pub fn detect() -> Option<Game> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(home) = home_dir() else {
+        return .None
+    }
+    let drives: [str; 3] = ["C:\\", "D:\\", "E:\\"]
+    let cands = candidates(Os.current(), home, drives)
+    for i in 0..cands.len() {
+        let res: Result<Game, packs.Error> = try Game.at(cands[i], .Detected)
+        if res is .Ok(game) {
+            return .Some(game)
+        }
+    }
+    .None
+}
+
+pub fn candidates(os: Os, home: str, drives: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    match os {
+        .Windows => {
+            for i in 0..drives.len() {
+                let items = windows_installs(drives[i])
+                for j in 0..items.len() {
+                    out.push(items[j].clone())
+                }
+            }
+        },
+        .Linux => {
+            let steams: [str; 4] = [
+                ".steam/steam",
+                ".steam/root",
+                ".local/share/Steam",
+                ".var/app/com.valvesoftware.Steam/.local/share/Steam",
+            ]
+            for i in 0..4u64 {
+                let items = steam_installs(std.path.join(home, steams[i]))
+                for j in 0..items.len() {
+                    out.push(items[j].clone())
+                }
+            }
+            let prefixes: Vec<str> = [std.path.join(home, ".wine")]
+            let roots: [str; 4] = [
+                "Games",
+                ".local/share/lutris/prefixes",
+                ".local/share/bottles/bottles",
+                ".var/app/com.usebottles.bottles/data/bottles/bottles",
+            ]
+            for i in 0..4u64 {
+                let entries = list(std.path.join(home, roots[i]))
+                for j in 0..entries.len() {
+                    prefixes.push(entries[j].clone())
+                }
+            }
+            for i in 0..prefixes.len() {
+                let items = windows_installs(std.path.join(prefixes[i], "drive_c"))
+                for j in 0..items.len() {
+                    out.push(items[j].clone())
+                }
+            }
+        },
+        .Mac => {
+            let mac_drives: Vec<str> = [std.path.join(home, ".wine/drive_c")]
+            find_drives(std.path.join(home, "Library/Application Support"), 4, mut mac_drives)
+            find_drives(
+                std.path.join(home, "Library/Containers/com.isaacmarovitz.Whisky/Data/Library/Application Support"),
+                4,
+                mut mac_drives,
+            )
+            find_drives(
+                std.path.join(home, "Library/Containers/com.isaacmarovitz.Whisky/Bottles"),
+                2,
+                mut mac_drives,
+            )
+            for i in 0..mac_drives.len() {
+                let items = windows_installs(mac_drives[i])
+                for j in 0..items.len() {
+                    out.push(items[j].clone())
+                }
+            }
+        },
+    }
+    dedup_consecutive(mut out)
+    out
+}
+
+fn windows_installs(drive: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for i in 0..8u64 {
+        out.push(std.path.join(drive, INSTALLS[i]))
+    }
+    let steams: [str; 2] = ["Program Files (x86)/Steam", "Program Files/Steam"]
+    for i in 0..2u64 {
+        let items = steam_installs(std.path.join(drive, steams[i]))
+        for j in 0..items.len() {
+            out.push(items[j].clone())
+        }
+    }
+    let manifests = list(std.path.join(drive, "ProgramData/Epic/EpicGamesLauncher/Data/Manifests"))
+    for i in 0..manifests.len() {
+        if epic_install(manifests[i]) is .Some(at) {
+            out.push(at)
+        }
+    }
+    out
+}
+
+fn steam_installs(steam: str) -> Vec<str> needs { std.sys.Fs } {
+    let libraries: Vec<str> = [steam.clone()]
+    let vdf = std.path.join(steam, "steamapps/libraryfolders.vdf")
+    let text_opt: Option<str> = try std.sys.Fs.read_text(vdf)
+    if text_opt is .Some(text) {
+        let lines = text.lines()
+        for i in 0..lines.len() {
+            if vdf_path(lines[i]) is .Some(p) {
+                libraries.push(p)
+            }
+        }
+    }
+    let out = Vec.with_capacity<str>(libraries.len())
+    for i in 0..libraries.len() {
+        out.push(std.path.join(std.path.join(std.path.join(libraries[i], "steamapps"), "common"), "Trackmania"))
+    }
+    out
+}
+
+fn vdf_path(line: str) -> Option<str> {
+    let trimmed = line.trim()
+    if !trimmed.starts_with("\"path\"") {
+        return .None
+    }
+    let rest = trimmed[6..trimmed.len()].trim()
+    if rest.len() < 2 || !rest.starts_with("\"") || !rest.ends_with("\"") {
+        return .None
+    }
+    let value = rest[1..(rest.len() - 1)].clone()
+    .Some(value.replace("\\\\", "\\"))
+}
+
+fn epic_install(manifest: str) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(ext) = try std.path.extension(manifest) else {
+        return .None
+    }
+    if !std.text.eq_ignore_ascii_case(ext, "item") {
+        return .None
+    }
+    let .Ok(raw) = try std.sys.Fs.read(manifest) else {
+        return .None
+    }
+    let cur = std.json.Cursor.new(raw.view_of())
+    let .Ok(field) = try cur.field("InstallLocation") else {
+        return .None
+    }
+    let .Ok(at) = try field.as_str() else {
+        return .None
+    }
+    if std.text.ascii_lower_str(at).contains("trackmania") {
+        .Some(at)
+    } else {
+        .None
+    }
+}
+
+fn find_drives(dir: str, depth: u32, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = list(dir)
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        if !is_dir(entry) {
+            continue
+        }
+        let is_drive_c = match try std.path.file_name(entry) {
+            .Ok(n) => std.text.eq_ignore_ascii_case(n, "drive_c"),
+            .Err(_) => false,
+        }
+        if is_drive_c {
+            out.push(entry.clone())
+        } else if depth > 0 {
+            find_drives(entry, depth - 1, mut out)
+        }
+    }
+}
+
+fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => st.kind is .Dir,
+        .Err(_) => false,
+    }
+}
+
+fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => st.kind is .File,
+        .Err(_) => false,
+    }
+}
+
+fn list(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(dir) else {
+        return []
+    }
+    let out = Vec.with_capacity<str>(entries.len())
+    for i in 0..entries.len() {
+        out.push(std.path.join(dir, entries[i].name))
+    }
+    out.sort()
+    out
+}
+
+fn child(dir: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let entries = list(dir)
+    for i in 0..entries.len() {
+        if (try std.path.file_name(entries[i])) is .Ok(n) {
+            if std.text.eq_ignore_ascii_case(n, name) {
+                return .Some(entries[i].clone())
+            }
+        }
+    }
+    .None
+}
+
+pub fn packs_dir(path: str) -> Option<str> needs { std.sys.Fs } {
+    if child(path, "Stadium.pak") is .Some(p) {
+        if is_file(p) {
+            return .Some(path.clone())
+        }
+    }
+    let .Some(packs) = child(path, "Packs") else {
+        return .None
+    }
+    if child(packs, "Stadium.pak") is .Some(p) {
+        if is_file(p) {
+            return .Some(packs)
+        }
+    }
+    .None
+}
+
+// =========================================================================
+// Unit tests (ported from install.rs)
+// =========================================================================
+
+fn test_fixture(root: str, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p = std.path.join(root, rel)
+    if (try std.path.parent(p)) is .Ok(parent) {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.Fs.write(p, std.bytes.of_str(text))?
+}
+
+test "mac_finds_games_in_crossover_and_whisky_bottles" {
+    provide { std.sys.MemFs } {
+        let home = "/tmp/home"
+        let crossover = "Library/Application Support/CrossOver/Bottles/Trackmania/drive_c"
+        let whisky = "Library/Containers/com.isaacmarovitz.Whisky/Bottles/5D9A/drive_c"
+        let other = "Library/Application Support/Sikarugir/Wrapper/drive_c"
+        std.sys.Fs.make_dir_all(std.path.join(home, crossover))?
+        std.sys.Fs.make_dir_all(std.path.join(home, whisky))?
+        std.sys.Fs.make_dir_all(std.path.join(home, other))?
+        let empty_drives: [str; 0] = []
+        let found = candidates(.Mac, home, empty_drives)
+        let wants: [str; 3] = [
+            std.path.join(std.path.join(home, crossover), "Program Files (x86)/Ubisoft/Ubisoft Game Launcher/games/Trackmania"),
+            std.path.join(std.path.join(home, whisky), "Program Files/Epic Games/TrackmaniaNext"),
+            std.path.join(std.path.join(home, other), "Program Files (x86)/Steam/steamapps/common/Trackmania"),
+        ]
+        for i in 0..3u64 {
+            assert found.contains(wants[i])
+        }
+        for i in 0..found.len() {
+            assert found[i].starts_with(home)
+        }
+    }
+}
+
+test "linux_follows_steam_library_folders_and_wine_prefixes" {
+    provide { std.sys.MemFs } {
+        let home = "/tmp/linux_home"
+        test_fixture(
+            home,
+            ".local/share/Steam/steamapps/libraryfolders.vdf",
+            "\"libraryfolders\"\n{\n\t\"1\"\n\t{\n\t\t\"path\"\t\t\"/mnt/games/SteamLibrary\"\n\t}\n}\n",
+        )?
+        std.sys.Fs.make_dir_all(std.path.join(home, "Games/trackmania/drive_c"))?
+        let empty_drives: [str; 0] = []
+        let found = candidates(.Linux, home, empty_drives)
+        let wants: [str; 4] = [
+            "/mnt/games/SteamLibrary/steamapps/common/Trackmania",
+            std.path.join(home, ".local/share/Steam/steamapps/common/Trackmania"),
+            std.path.join(home, ".wine/drive_c/Program Files (x86)/Ubisoft/Ubisoft Game Launcher/games/Trackmania"),
+            std.path.join(home, "Games/trackmania/drive_c/Program Files/Epic Games/TrackmaniaNext"),
+        ]
+        for i in 0..4u64 {
+            assert found.contains(wants[i])
+        }
+    }
+}
+
+test "windows_reads_epic_manifests_and_steam_libraries" {
+    provide { std.sys.MemFs } {
+        let drive = "/tmp/win_drive"
+        test_fixture(
+            drive,
+            "ProgramData/Epic/EpicGamesLauncher/Data/Manifests/A1.item",
+            "{\"DisplayName\": \"Trackmania\", \"InstallLocation\": \"D:\\\\Epic\\\\TrackmaniaNext\"}",
+        )?
+        test_fixture(
+            drive,
+            "ProgramData/Epic/EpicGamesLauncher/Data/Manifests/B2.item",
+            "{\"DisplayName\": \"Other\", \"InstallLocation\": \"D:\\\\Epic\\\\Other\"}",
+        )?
+        test_fixture(
+            drive,
+            "Program Files (x86)/Steam/steamapps/libraryfolders.vdf",
+            "\t\t\"path\"\t\t\"E:\\\\SteamLibrary\"\n",
+        )?
+        let found = candidates(.Windows, "/nowhere", [drive.clone()])
+        assert found.contains("D:\\Epic\\TrackmaniaNext")
+        assert !found.contains("D:\\Epic\\Other")
+        assert found.contains(std.path.join(std.path.join(std.path.join("E:\\SteamLibrary", "steamapps"), "common"), "Trackmania"))
+        assert found.contains(std.path.join(drive, "Program Files (x86)/Ubisoft/Ubisoft Game Launcher/games/Trackmania"))
+    }
+}
+
+test "the_game_folder_and_its_packs_folder_both_resolve_to_the_packs" {
+    provide { std.sys.MemFs } {
+        let game = "/tmp/game_packs"
+        std.sys.Fs.make_dir_all(game)?
+        assert packs_dir(game) == .None
+        test_fixture(game, "packs/STADIUM.PAK", "")?
+        let packs = std.path.join(game, "packs")
+        assert packs_dir(game) == .Some(packs.clone())
+        assert packs_dir(packs) == .Some(packs)
+    }
+}
+
+test "missing_pack_entries_are_errors_before_decoding" {
+    provide { std.sys.MemFs } {
+        let game = "/tmp/empty_pak_dir"
+        std.sys.Fs.make_dir_all(game)?
+        let path = std.path.join(game, "Empty.pak")
+        let header = Vec.filled<u8>(256, 0u8)
+        let magic = std.bytes.of_str("NadeoPak")
+        for i in 0..8u64 {
+            header[i] = magic[i]
+        }
+        header[8] = 18u8
+        std.sys.Fs.write(path, header)?
+        let pak = packs.pak.Pak.open(path, .None)?
+        let r1: Result<packs.pak.FileDecoder, packs.Error> = try packs.pak.FileDecoder.new(pak, 0)
+        assert r1.is_err()
+        let r2: Result<Vec<u8>, packs.Error> = try packs.unpack.unpack(pak, std.u64.MAX)
+        assert r2.is_err()
+    }
+}
+
+test "a_pack_that_does_not_open_with_the_stadium_key_is_rejected" {
+    provide { std.sys.MemFs } {
+        let game = "/tmp/bad_stadium"
+        let filler = Vec.filled<u8>(0x5000, 0x78u8).into_str_lossy()
+        test_fixture(game, "Packs/Stadium.pak", filler)?
+        let r1: Result<Game, packs.Error> = try Game.at(game, .Given)
+        assert r1.is_err()
+        let r2: Result<Game, packs.Error> = try Game.at(std.path.join(game, "Packs/nothing"), .Given)
+        let .Err(e) = r2 else {
+            assert false
+            return
+        }
+        assert e.msg.contains("no Stadium.pak")
+    }
+}
+
+test "the_saved_game_round_trips_and_a_missing_config_is_none" {
+    provide { std.sys.MemFs } {
+        let dir = "/tmp/cfg_test"
+        std.sys.Fs.make_dir_all(dir)?
+        let file = std.path.join(dir, "gearbox/config.json")
+        assert read_config(file)? == .None
+        write_config(file, "/games/Trackmania/Packs")?
+        assert read_config(file)? == .Some("/games/Trackmania/Packs")
+        std.sys.Fs.write(file, std.bytes.of_str("game = 1"))?
+        let r: Result<Option<str>, packs.Error> = try read_config(file)
+        assert r.is_err()
+    }
+}

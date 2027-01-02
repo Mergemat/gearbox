@@ -1,0 +1,718 @@
+namespace engine.vehicle.contact_response
+
+const WHEEL_CONTACT_ANGLE: f32 = 0.7853982
+const GRIPPING_TRAVEL: f32 = 0.667
+const CONTACT_SIDE: f32 = 0.9
+const ROOF_NORMAL: f32 = -0.75
+const IMPULSE_EPSILON: f32 = 0.00001
+
+@inline
+pub fn dyna_body_velocity_at(dyna: engine.dyna.Dyna, body_id: u32, point: engine.math.Vec3) -> engine.math.Vec3 {
+    let h = engine.dyna.BodyHandle.new(body_id)
+    if dyna.centered {
+        dyna.bodies[dyna.body_slot(h)].state.point_velocity(point)
+    } else {
+        dyna.body_velocity_at(h, point)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Absorption {
+    pub push: engine.math.Vec3 = engine.math.VEC3_ZERO,
+    pub solve: bool = false,
+    pub weight: f32 = 0.0,
+    pub volume_contact: bool = false,
+    pub depth: bool = false,
+}
+
+pub fn point_velocity(
+    vehicle: engine.vehicle.Vehicle,
+    center: engine.math.Vec3,
+    point: engine.math.Vec3,
+) -> engine.math.Vec3 {
+    let radius = point.sub(center)
+    let angular = vehicle.extra_angular_velocity
+    let linear = vehicle.extra_linear_velocity
+    engine.math.Vec3.new(
+        (angular.y * radius.z - angular.z * radius.y) + linear.x,
+        (angular.z * radius.x - angular.x * radius.z) + linear.y,
+        (angular.x * radius.y - angular.y * radius.x) + linear.z,
+    )
+}
+
+pub fn absorb_contact(
+    world: engine.world.World,
+    state: engine.world.State,
+    mut vehicle: engine.vehicle.Vehicle,
+    mut dyna: engine.dyna.Dyna,
+    step: engine.vehicle.forces.ForceStep,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    model: engine.vehicle.ImpactModel,
+    source: engine.collision.Contact,
+) -> Absorption {
+    let vehicle_entry = engine.collision.entry(world, state, source.source_entry())
+    let .Some(item_id) = vehicle_entry.item else {
+        assert false
+        return Absorption {}
+    }
+    let .Some(vehicle_item) = item_id.dynamic_item() else {
+        assert false
+        return Absorption {}
+    }
+    let item = state.dynamic_item[vehicle_item.index()]
+    if item.class == 0 || item.class == std.u32.MAX {
+        return Absorption {}
+    }
+    let source_item = engine.collision.entry_item(world, state, source.source_entry())
+    let other_item = engine.collision.entry_item(world, state, source.other_entry())
+    let va = dyna_body_velocity_at(dyna, source_item.body, source.point)
+    let vb = if other_item.dynamic {
+        dyna_body_velocity_at(dyna, other_item.body, source.point)
+    } else {
+        engine.math.VEC3_ZERO
+    }
+    let local = source.to_local_with(source_item.iso, va, vb)
+    let world_velocity = engine.vehicle.forces.body_velocity_at(dyna, step, source.point)
+    let pending = point_velocity(vehicle, engine.vehicle.forces.body_center_of_mass(dyna, step), source.point)
+    let rotation = item.iso.rot.to_array()
+    local.relative_velocity = engine.math.Vec3.new(
+        pending.y * rotation[3] + pending.x * rotation[0] + pending.z * rotation[6] + local.relative_velocity.x,
+        pending.x * rotation[1] + pending.y * rotation[4] + pending.z * rotation[7] + local.relative_velocity.y,
+        rotation[5] * pending.y + pending.x * rotation[2] + pending.z * rotation[8] + local.relative_velocity.z,
+    )
+    let material = local.material_b.to_u8()
+    if material == 13 || material == 23 {
+        return Absorption {}
+    }
+    if engine.race.countdown.ControlFlags.new(vehicle.control_flags).phase()
+        == engine.race.countdown.ControlPhase.Countdown
+    {
+        return Absorption {
+            push: body_matrix_times(world, state, vehicle, mut dyna, step, geometry, local, source, world_velocity, true, false),
+            ..Absorption {}
+        }
+    }
+    let wheel: Option<u64> = if vehicle_entry.tag.to_u32() != std.u32.MAX {
+        .Some(vehicle_entry.tag.to_u32().to_u64())
+    } else {
+        .None
+    }
+    let kind = contact_kind(vehicle, tuning, geometry, local, wheel)
+    let result = contact_weight(mut vehicle, step, tuning, geometry, local, wheel, kind)
+    mark_contact(mut vehicle, step, tuning, model, local, wheel, kind, result.depth)
+    support_motion(world, state, mut vehicle, dyna, step, tuning, source, kind, local.normal.y)
+    let free = true
+    let consistent = engine.vehicle.forces.vehicle_level_consistent(vehicle)
+    if wheel is .Some(index) && consistent {
+        if (other_layer(world, state, source) == 21 || result.depth) && kind == engine.vehicle.ContactKind.Floor {
+            take_as_is(source, mut result)
+            return result
+        }
+        vehicle.spin_up_duration = 0
+        wheel_contact(world, state, mut vehicle, mut dyna, step, tuning, geometry, mut local, index, result.depth)
+        free = false
+    } else {
+        if body_contact(world, state, mut vehicle, mut dyna, step, tuning, geometry, mut local, source, kind, result.depth) {
+            take_as_is(source, mut result)
+            return result
+        }
+        if tuning.suspension_kind == 2 {
+            free = false
+        }
+    }
+    result.push = body_matrix_times(world, state, vehicle, mut dyna, step, geometry, local, source, world_velocity, free, result.depth)
+    result
+}
+
+fn other_layer(world: engine.world.World, state: engine.world.State, source: engine.collision.Contact) -> u8 {
+    engine.collision.entry_item(world, state, source.other_entry()).layer
+}
+
+fn take_as_is(source: engine.collision.Contact, mut result: Absorption) {
+    let normal = source.normal
+    let delta = source.penetration
+    let depth = normal.y * delta.y + normal.x * delta.x + normal.z * delta.z
+    result.push = engine.math.Vec3.new(normal.x * depth, normal.y * depth, normal.z * depth)
+    result.solve = true
+}
+
+pub fn contact_kind(
+    vehicle: engine.vehicle.Vehicle,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    local: engine.collision.LocalContact,
+    wheel: Option<u64>,
+) -> engine.vehicle.ContactKind {
+    if tuning.pipe_side_contact_enabled == 0 {
+        return engine.vehicle.ContactKind.Ordinary
+    }
+    let normal = local.normal
+    let velocity = local.penetration
+    let .Some(index) = wheel else {
+        return engine.vehicle.volume_contact(tuning, geometry.reference_center, local.point, mut normal, mut velocity)
+    }
+    let definition = geometry.wheels[index]
+    let profile = engine.collision.profile.PipeProfile {
+        radius: definition.radius,
+        height: definition.contact_radius,
+        inner: tuning.contact_volume_inner_scale,
+        outer: tuning.pipe_side_width_scale,
+        tilt: tuning.pipe_side_angle,
+    }
+    match profile.contact_normal(
+        geometry.reference_center,
+        vehicle.wheel_poses[index].transform.pos,
+        local.point,
+        mut normal,
+        mut velocity,
+    ) {
+        1 => engine.vehicle.ContactKind.Side,
+        3 => engine.vehicle.ContactKind.Floor,
+        _ => {
+            assert false
+            engine.vehicle.ContactKind.Ordinary
+        },
+    }
+}
+
+fn contact_weight(
+    mut vehicle: engine.vehicle.Vehicle,
+    step: engine.vehicle.forces.ForceStep,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    local: engine.collision.LocalContact,
+    wheel: Option<u64>,
+    kind: engine.vehicle.ContactKind,
+) -> Absorption {
+    if tuning.special_contact_depth_enabled != 0 && local.material_b.to_u8() == 0x4d {
+        let definition: Option<(engine.math.Vec3, f32)> = match wheel {
+            .Some(index) => {
+                let w = geometry.wheels[index]
+                .Some((w.anchor, w.radius))
+            },
+            .None => .None,
+        }
+        let (depth, weight) = engine.vehicle.contact_depth(tuning, definition, local.point, kind)
+        let normal = local.normal
+        let velocity = local.relative_velocity
+        let speed = -(normal.x * velocity.x + velocity.y * normal.y + velocity.z * normal.z) * engine.vehicle.forces.KMH
+        let scale = tuning.special_contact_depth_by_speed.eval(speed)
+        Absorption { weight: scale * weight, volume_contact: false, depth, ..Absorption {} }
+    } else {
+        let special = kind == engine.vehicle.ContactKind.Floor || kind == engine.vehicle.ContactKind.Outside
+        if special && tuning.impact_yaw_enabled == 0 {
+            let normal = local.normal
+            let velocity = local.relative_velocity
+            let speed = -(normal.x * velocity.x + velocity.y * normal.y + velocity.z * normal.z) * engine.vehicle.forces.KMH
+            engine.vehicle.extend_deadline(
+                tuning.volume_impact_duration,
+                tuning.impact_thrust_limit_ms,
+                speed,
+                step.time_ns,
+                mut vehicle.impact_thrust_until,
+            )
+        }
+        Absorption { volume_contact: special, ..Absorption {} }
+    }
+}
+
+fn mark_contact(
+    mut vehicle: engine.vehicle.Vehicle,
+    step: engine.vehicle.forces.ForceStep,
+    tuning: engine.vehicle.Tuning,
+    model: engine.vehicle.ImpactModel,
+    local: engine.collision.LocalContact,
+    wheel: Option<u64>,
+    kind: engine.vehicle.ContactKind,
+    depth: bool,
+) {
+    let tick = (step.time_ns / 1000000).to_u32()
+    if tuning.slow_start_enabled != 0 && kind != engine.vehicle.ContactKind.Side {
+        let flags = engine.vehicle.SlowStartFlags.new(vehicle.slow_start_flags)
+        if local.point.z > CONTACT_SIDE {
+            flags.insert(engine.vehicle.SLOW_START_FLAGS_FRONT)
+        }
+        if -CONTACT_SIDE > local.point.z {
+            flags.insert(engine.vehicle.SLOW_START_FLAGS_REAR)
+        }
+        vehicle.slow_start_flags = flags.raw
+    }
+    vehicle.angular_freeze = 1
+    if kind == engine.vehicle.ContactKind.Outside
+        && ROOF_NORMAL > local.normal.y
+        && local.point.y > model.ceiling_height
+    {
+        vehicle.last_roof_contact = tick
+    }
+    let gripping = match wheel {
+        .Some(index) => vehicle.wheels[index].suspension_length >= tuning.suspension_rest_length * GRIPPING_TRAVEL,
+        .None => false,
+    }
+    let summary = engine.vehicle.Summary {
+        material: local.material_b,
+        point: local.point,
+        normal: local.normal,
+        velocity: local.relative_velocity,
+    }
+    vehicle.accumulate_contact(model, tick, summary, wheel, gripping, depth)
+    let start = vehicle.spin_up_begin
+    vehicle.impact_wear(model, tick, summary, start)
+}
+
+fn support_motion(
+    world: engine.world.World,
+    state: engine.world.State,
+    mut vehicle: engine.vehicle.Vehicle,
+    dyna: engine.dyna.Dyna,
+    step: engine.vehicle.forces.ForceStep,
+    tuning: engine.vehicle.Tuning,
+    source: engine.collision.Contact,
+    kind: engine.vehicle.ContactKind,
+    normal_y: f32,
+) {
+    let item = engine.collision.entry_item(world, state, source.other_entry())
+    let velocity = if item.dynamic {
+        dyna_body_velocity_at(dyna, item.body, source.point)
+    } else {
+        engine.math.VEC3_ZERO
+    }
+    if kind == engine.vehicle.ContactKind.Inside || (kind == engine.vehicle.ContactKind.Side && normal_y > 0.5) {
+        let pending = vehicle.extra_angular_velocity
+        let linear = vehicle.extra_linear_velocity
+        let squared = velocity.x * velocity.x + velocity.y * velocity.y + velocity.z * velocity.z
+        let angular_squared = pending.x * pending.x + pending.y * pending.y + pending.z * pending.z
+        let linear_squared = linear.x * linear.x + linear.y * linear.y + linear.z * linear.z
+        if squared + angular_squared + linear_squared > engine.vehicle.forces.TINY {
+            vehicle.moving_support(
+                tuning,
+                source.point,
+                velocity,
+                engine.vehicle.forces.body_center_of_mass(dyna, step),
+                vehicle.grip,
+            )
+        }
+    }
+}
+
+fn body_contact(
+    world: engine.world.World,
+    state: engine.world.State,
+    mut vehicle: engine.vehicle.Vehicle,
+    mut dyna: engine.dyna.Dyna,
+    step: engine.vehicle.forces.ForceStep,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    mut local: engine.collision.LocalContact,
+    source: engine.collision.Contact,
+    kind: engine.vehicle.ContactKind,
+    depth: bool,
+) -> bool {
+    let normal = local.normal
+    if ROOF_NORMAL > normal.y && tuning.model_kind == 5 {
+        let delta = local.penetration
+        let scale = delta.y * normal.y + delta.x * normal.x + delta.z * normal.z
+        local.penetration = engine.math.Vec3.new(normal.x * scale, scale * normal.y, normal.z * scale)
+    }
+    vehicle.pivot_blocked = 1
+    if engine.vehicle.ForcedEffects.new(vehicle.forced_effect_flags).wheel_meter()
+        || vehicle.wheel_meter_enabled != 0
+    {
+        let sample = engine.vehicle.forces.direction_drag(tuning, local.relative_velocity, normal, true)
+        if sample > 0.0 {
+            vehicle.wheel_meter_count = engine.numeric.wrap_add_u32(vehicle.wheel_meter_count, 1)
+            vehicle.wheel_meter_sum = vehicle.wheel_meter_sum + sample
+        }
+    }
+    if tuning.suspension_kind != 2 {
+        return false
+    }
+    let velocity = local.relative_velocity
+    let speed = velocity.y * normal.y + normal.x * velocity.x + normal.z * velocity.z
+    if !(0.0 > speed) {
+        return false
+    }
+    if (other_layer(world, state, source) == 21 || depth)
+        && (kind == engine.vehicle.ContactKind.Floor || kind == engine.vehicle.ContactKind.Outside)
+    {
+        return true
+    }
+    let dirt = local.material_b.to_u8() == 4
+    let friction = if dirt { tuning.dirt_body_friction } else { tuning.body_friction }
+    let restitution = if dirt { tuning.dirt_body_restitution } else { tuning.body_restitution }
+    if normal.y > 0.0 && tuning.floor_friction_disabled != 0 {
+        friction = 0.0
+    }
+    let normal_velocity = engine.math.Vec3.new(normal.x * speed, speed * normal.y, normal.z * speed)
+    let tangent = velocity.sub(normal_velocity)
+    let length = length_y_first(tangent)
+    let limit = length_y_first(normal_velocity) * friction
+    if length > limit {
+        tangent = engine.math.Vec3.scale_l(limit / length, tangent)
+    }
+    let sum_nt = normal_velocity.add(tangent)
+    let response = engine.math.Vec3.new(-sum_nt.x, -sum_nt.y, -sum_nt.z)
+    let resp_len = length_y_first(response)
+    if resp_len > engine.vehicle.forces.EPS {
+        let direction = engine.math.Vec3.scale_l(1.0 / resp_len, response)
+        let radius = local.other_point.sub(geometry.reference_center)
+        let impulse = engine.vehicle.forces.contact_impulse(
+            geometry.mass,
+            geometry.local_inverse_inertia,
+            -restitution,
+            velocity,
+            direction,
+            radius,
+        )
+        engine.vehicle.forces.contact_response(
+            mut vehicle,
+            mut dyna,
+            step,
+            tuning,
+            geometry,
+            local.material_b.to_u8(),
+            local.other_point,
+            impulse,
+            velocity,
+            false,
+            1.0,
+        )
+    }
+    false
+}
+
+fn length_y_first(vector: engine.math.Vec3) -> f32 {
+    std.f32.sqrt((vector.y * vector.y + vector.x * vector.x) + vector.z * vector.z)
+}
+
+pub fn body_matrix_times(
+    world: engine.world.World,
+    state: engine.world.State,
+    vehicle: engine.vehicle.Vehicle,
+    mut dyna: engine.dyna.Dyna,
+    step: engine.vehicle.forces.ForceStep,
+    geometry: engine.vehicle.ForceGeometry,
+    local: engine.collision.LocalContact,
+    source: engine.collision.Contact,
+    velocity: engine.math.Vec3,
+    apply: bool,
+    skip: bool,
+) -> engine.math.Vec3 {
+    let item = engine.collision.entry_item(world, state, source.source_entry())
+    let rotation = item.iso.rot.to_array()
+    let delta = local.penetration
+    let push = engine.math.Vec3.new(
+        delta.y * rotation[1] + delta.x * rotation[0] + delta.z * rotation[2],
+        delta.x * rotation[3] + delta.y * rotation[4] + delta.z * rotation[5],
+        delta.x * rotation[6] + delta.y * rotation[7] + delta.z * rotation[8],
+    )
+    if apply && !skip {
+        contact_velocity_impulse(vehicle, mut dyna, step, geometry, source, velocity)
+    }
+    push
+}
+
+pub fn contact_velocity_impulse(
+    vehicle: engine.vehicle.Vehicle,
+    mut dyna: engine.dyna.Dyna,
+    step: engine.vehicle.forces.ForceStep,
+    geometry: engine.vehicle.ForceGeometry,
+    source: engine.collision.Contact,
+    velocity: engine.math.Vec3,
+) {
+    let material_a = MATERIAL_RESPONSE[source.material_a.to_u8().to_u64()]
+    let material_b = MATERIAL_RESPONSE[source.material_b.to_u8().to_u64()]
+    let first = material_a[1]
+    let second = material_b[1]
+    let restitution = if first > 0.0 {
+        if second > 0.0 { second * first } else { second }
+    } else if second > 0.0 {
+        first
+    } else {
+        second + first
+    }
+    let normal = source.normal
+    let dot = (velocity.x * normal.x + velocity.y * normal.y) + velocity.z * normal.z
+    let normal_v = engine.math.Vec3.new(normal.x * dot, normal.y * dot, normal.z * dot)
+    let tangent = velocity.sub(normal_v)
+    let t_len = length_y_first(tangent)
+    let cap = length_y_first(normal_v) * (material_a[0] * material_b[0])
+    if t_len > cap {
+        tangent = engine.math.Vec3.scale_l(cap / t_len, tangent)
+    }
+    let sum_tn = tangent.add(normal_v)
+    let impulse = engine.math.Vec3.new(-sum_tn.x, -sum_tn.y, -sum_tn.z)
+    let length = length_y_first(impulse)
+    if !(length > IMPULSE_EPSILON) {
+        return
+    }
+    let direction = engine.math.Vec3.scale_l(1.0 / length, impulse)
+    let radius = source.point.sub(engine.vehicle.forces.body_center_of_mass(dyna, step))
+    let cross = engine.math.Vec3.new(
+        radius.y * direction.z - radius.z * direction.y,
+        radius.z * direction.x - radius.x * direction.z,
+        radius.x * direction.y - radius.y * direction.x,
+    )
+    let inertia = vehicle.world_inverse_inertia.to_array()
+    let angular = engine.math.Vec3.new(
+        (cross.y * inertia[1] + cross.x * inertia[0]) + cross.z * inertia[2],
+        (cross.y * inertia[4] + cross.x * inertia[3]) + cross.z * inertia[5],
+        (cross.y * inertia[7] + cross.x * inertia[6]) + cross.z * inertia[8],
+    )
+    let denominator = (((angular.y * radius.z - angular.z * radius.y) * direction.x
+        + (angular.z * radius.x - angular.x * radius.z) * direction.y)
+        + (angular.x * radius.y - angular.y * radius.x) * direction.z)
+        + 1.0 / geometry.mass
+    let scale = ((restitution + 1.0) * length) / denominator
+    engine.vehicle.forces.body_apply_world_impulse(
+        mut dyna,
+        step,
+        engine.math.Vec3.scale_l(scale, direction),
+        source.point,
+    )
+}
+
+pub fn wheel_contact(
+    world: engine.world.World,
+    state: engine.world.State,
+    mut vehicle: engine.vehicle.Vehicle,
+    mut dyna: engine.dyna.Dyna,
+    step: engine.vehicle.forces.ForceStep,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    mut local: engine.collision.LocalContact,
+    index: u64,
+    no_response: bool,
+) {
+    if local.material_b.to_u8() == 0x44 && tuning.pipe_side_contact_enabled != 0 {
+        if engine.vehicle.forces.pipe_side_contact(vehicle, tuning, geometry, index, local.point) is .Some(normal) {
+            local.normal = normal
+            local.other_point = local.point
+        }
+    }
+    let (limit, _) = engine.math.sincos(WHEEL_CONTACT_ANGLE)
+    let contacting = limit > std.f32.abs(local.normal.x)
+    let wheel = vehicle.wheels[index]
+    let flags = engine.vehicle.ToggleFlags.new(wheel.contact)
+    if contacting {
+        flags.enable()
+    }
+    wheel.contact = flags.raw
+    if contacting {
+        wheel.contact_normal_x = wheel.contact_normal_x + local.normal.x
+        wheel.contact_normal_y = wheel.contact_normal_y + local.normal.y
+        wheel.contact_normal_z = wheel.contact_normal_z + local.normal.z
+        wheel.material = local.material_b.to_u8()
+        wheel.surface = (local.material_b >> 8).to_u8()
+    } else if local.material_b.to_u8() != 0x4d {
+        vehicle.body_contact = 1
+    }
+    vehicle.wheels[index] = wheel
+    if (local.material_b >> 8) != 0 {
+        update_surface_direction(world, state, mut vehicle, local, index)
+    }
+    let tick = (step.time_ns / 1000000).to_u32()
+    let wheel2 = vehicle.wheels[index]
+    wheel2.contact_point_x = local.other_point.x
+    wheel2.contact_point_y = local.other_point.y
+    wheel2.contact_point_z = local.other_point.z
+    let impact = if wheel2.sample_time != 0 {
+        true
+    } else if wheel2.previous_contact != 0 {
+        false
+    } else {
+        tick > engine.numeric.wrap_add_u32(
+            (wheel2.last_impact_time_ns.to_i64() / 1000000).to_u32(),
+            tuning.contact_rearm_ms,
+        )
+    }
+    if engine.vehicle.ForcedEffects.new(vehicle.forced_effect_flags).wheel_meter()
+        || vehicle.wheel_meter_enabled != 0
+    {
+        let sample = engine.vehicle.forces.direction_drag(tuning, local.relative_velocity, local.normal, impact)
+        if sample > 0.0 {
+            wheel2.sample_count = engine.numeric.wrap_add_u32(wheel2.sample_count, 1)
+            wheel2.sample_sum = wheel2.sample_sum + sample
+            if wheel2.sample_time == 0 {
+                wheel2.sample_time = tick
+            }
+        }
+        wheel2.last_impact_time_ns = tick.to_u64() * 1000000
+    }
+    vehicle.wheels[index] = wheel2
+    let velocity = local.relative_velocity
+    let normal = local.normal
+    if impact && tuning.contact_impact_timer_enabled != 0 {
+        let speed = -((velocity.y * normal.y + normal.x * velocity.x) + velocity.z * normal.z)
+            * engine.vehicle.forces.KMH
+        engine.vehicle.forces.impact_timer(
+            tuning.contact_impact_duration_by_speed,
+            tuning.contact_impact_limit_ms,
+            speed,
+            tick.to_i64() * 1000000,
+            mut vehicle.contact_impact_thrust_until,
+        )
+    }
+    if no_response || tuning.suspension_kind != 2 {
+        return
+    }
+    let capped = compress_suspension(mut vehicle, tuning, mut local, index)
+    wheel_impulse(mut vehicle, mut dyna, step, tuning, geometry, local, index, contacting, capped)
+}
+
+fn update_surface_direction(
+    world: engine.world.World,
+    state: engine.world.State,
+    mut vehicle: engine.vehicle.Vehicle,
+    local: engine.collision.LocalContact,
+    index: u64,
+) {
+    let other = engine.collision.entry(world, state, local.b)
+    let .Some(shape) = other.shape.shared() else { assert false; return }
+    let direction = world.statics.shapes[shape.index()].main_dir
+    let item = engine.collision.entry_item(world, state, local.b)
+    let rotation = item.iso.rot.to_array()
+    let y = direction.x * rotation[3] + direction.y * rotation[4] + direction.z * rotation[5]
+    let x = direction.y * rotation[1] + direction.x * rotation[0] + direction.z * rotation[2]
+    let z = direction.x * rotation[6] + direction.y * rotation[7] + direction.z * rotation[8]
+    let rot_a = engine.collision.entry(world, state, local.a).iso.rot.to_array()
+    let normal = engine.math.Vec3.new(
+        y * rot_a[3] + x * rot_a[0] + z * rot_a[6],
+        x * rot_a[1] + y * rot_a[4] + z * rot_a[7],
+        x * rot_a[2] + y * rot_a[5] + z * rot_a[8],
+    )
+    vehicle.wheels[index].surface_normal = normal
+    vehicle.wheels[index].surface_item = other.item
+}
+
+fn compress_suspension(
+    mut vehicle: engine.vehicle.Vehicle,
+    tuning: engine.vehicle.Tuning,
+    mut local: engine.collision.LocalContact,
+    index: u64,
+) -> bool {
+    let delta = local.penetration
+    let compression = (delta.x * 0.0 + delta.y) + delta.z * 0.0
+    if !(compression > 0.0) {
+        return true
+    }
+    let capped = false
+    let limit = tuning.suspension_grip_upper_length
+    if !(-engine.vehicle.forces.EPS > limit) {
+        let room = vehicle.wheels[index].suspension_length - limit
+        if !(room > compression) {
+            compression = room
+            capped = true
+        }
+    }
+    vehicle.wheels[index].suspension_delta = engine.math.maxss(vehicle.wheels[index].suspension_delta, compression)
+    let zero = compression * 0.0
+    local.penetration = engine.math.Vec3.new(delta.x - zero, delta.y - compression, delta.z - zero)
+    capped
+}
+
+fn wheel_impulse(
+    mut vehicle: engine.vehicle.Vehicle,
+    mut dyna: engine.dyna.Dyna,
+    step: engine.vehicle.forces.ForceStep,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    local: engine.collision.LocalContact,
+    index: u64,
+    contacting: bool,
+    capped: bool,
+) {
+    let material = local.material_b.to_u8()
+    let normal = local.normal
+    let velocity = local.relative_velocity
+    let center = geometry.reference_center
+    if contacting {
+        let restitution = if material == 4 { tuning.dirt_contact_restitution } else { tuning.contact_restitution }
+        let speed = (velocity.x * normal.x + velocity.y * normal.y) + velocity.z * normal.z
+        if !(0.0 > speed) {
+            return
+        }
+        let vertical = (normal.x * speed * 0.0 + normal.y * speed) + normal.z * speed * 0.0
+        let point = if !capped && 0.0 > vertical {
+            let zero = vertical * 0.0
+            velocity = engine.math.Vec3.new(velocity.x - zero, velocity.y - vertical, velocity.z - zero)
+            let speed2 = (velocity.x * normal.x + velocity.y * normal.y) + velocity.z * normal.z
+            if !(0.0 > speed2) {
+                return
+            }
+            vehicle.wheel_poses[index].transform.pos
+        } else {
+            local.other_point
+        }
+        let impulse = engine.vehicle.forces.contact_impulse(
+            geometry.mass,
+            geometry.local_inverse_inertia,
+            -restitution,
+            velocity,
+            normal,
+            point.sub(center),
+        )
+        let scale = vehicle.wheel_grip[index]
+        engine.vehicle.forces.contact_response(
+            mut vehicle,
+            mut dyna,
+            step,
+            tuning,
+            geometry,
+            material,
+            point,
+            impulse,
+            velocity,
+            true,
+            scale,
+        )
+    } else {
+        let restitution = if material == 4 { tuning.dirt_body_restitution } else { tuning.body_restitution }
+        let speed = (normal.y * velocity.y + normal.x * velocity.x) + normal.z * velocity.z
+        if !(0.0 > speed) {
+            return
+        }
+        let point = engine.math.Vec3.new(local.other_point.x, center.y, local.other_point.z)
+        let radius = engine.math.Vec3.new(point.x - center.x, center.y - center.y, point.z - center.z)
+        let impulse = engine.vehicle.forces.contact_impulse(
+            geometry.mass,
+            geometry.local_inverse_inertia,
+            -restitution,
+            velocity,
+            normal,
+            radius,
+        )
+        engine.vehicle.forces.contact_response(
+            mut vehicle,
+            mut dyna,
+            step,
+            tuning,
+            geometry,
+            material,
+            point,
+            impulse,
+            velocity,
+            true,
+            1.0,
+        )
+    }
+}
+
+pub const MATERIAL_RESPONSE: [[f32; 2]; 80] = [
+    [1.0, 0.5], [1.0, 0.5], [1.0, 0.5], [0.0, 0.0], [1.0, 0.5],
+    [1.0, 0.5], [1.0, 0.5], [1.0, 0.5], [1.0, 0.5], [0.0, 0.0],
+    [0.0, -0.5], [0.0, 0.0], [1.0, 0.5], [1.0, 0.5], [1.0, 0.5],
+    [1.0, 0.5], [1.0, 0.5], [1.0, 0.5], [1.0, 0.5], [1.0, 0.5],
+    [1.0, 0.5], [1.0, 0.5], [1.0, 0.5], [1.0, 0.95], [1.0, 0.8],
+    [1.0, 0.8], [1.0, 0.5], [1.0, 0.5], [1.0, 0.5], [1.0, 0.5],
+    [1.0, 0.5], [1.0, 0.5], [1.0, 0.5], [1.0, 0.5], [1.0, 0.5],
+    [1.0, 0.5], [1.0, 0.5], [1.0, 0.5], [1.0, 0.5], [1.0, 0.5],
+    [1.0, 0.5], [1.0, 0.5], [1.0, 0.5], [1.0, 0.5], [1.0, 0.5],
+    [1.0, 0.5], [1.0, 0.5], [1.0, 0.5], [1.0, 0.5], [1.0, 0.5],
+    [1.0, 0.5], [1.0, 0.5], [1.0, 0.5], [1.0, 0.5], [1.0, 0.5],
+    [1.0, 0.5], [1.0, 0.5], [1.0, 0.5], [1.0, 0.5], [1.0, 0.5],
+    [1.0, 0.5], [1.0, 0.5], [1.0, 0.5], [1.0, 0.5], [1.0, 0.5],
+    [1.0, 0.5], [1.0, 0.5], [1.0, 0.5], [0.0, 0.0], [1.0, 0.5],
+    [1.0, 0.5], [1.0, 0.5], [1.0, 0.5], [1.0, 0.5], [1.0, 0.5],
+    [1.0, 0.5], [1.0, 0.5], [1.0, 0.5], [1.0, 0.0], [1.0, 0.5],
+]

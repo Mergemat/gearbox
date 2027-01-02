@@ -1,0 +1,169 @@
+namespace world.statics.shapes
+
+pub fn cross_v3(a: engine.math.Vec3, b: engine.math.Vec3) -> engine.math.Vec3 {
+    engine.math.Vec3.new(
+        a.y * b.z - a.z * b.y,
+        a.z * b.x - a.x * b.z,
+        a.x * b.y - a.y * b.x,
+    )
+}
+
+pub fn mesh_create(
+    mut shapes: Vec<engine.static_world.Shape>,
+    vertices: [[f32; 3]],
+    move triangles: Vec<engine.arrays.Triangle>,
+    main_dir: [f32; 3],
+    scale: f32,
+) -> u32 fails { world.Error } {
+    let id = shapes.len().to_u32()
+    for tri in triangles {
+        if tri.verts[0].to_u64() >= vertices.len()
+            || tri.verts[1].to_u64() >= vertices.len()
+            || tri.verts[2].to_u64() >= vertices.len()
+        {
+            fail world.Error.new("mesh triangle vertex index out of bounds")
+        }
+    }
+    let verts: Vec<engine.math.Vec3> = Vec.with_capacity(vertices.len())
+    for v_arr in vertices {
+        let v = engine.math.Vec3.from_array(v_arr)
+        verts.push(if scale == 1.0 { v } else { v.scale(scale) })
+    }
+    shapes.push(engine.static_world.Shape {
+        main_dir: engine.math.Vec3.from_array(main_dir),
+        geometry: engine.static_world.Geometry.Mesh(engine.static_world.Mesh {
+            vertices: verts,
+            triangles,
+            cooked: [],
+            tree: engine.static_world.Tree { bounds: engine.math.AABB_EMPTY, ..engine.static_world.Tree {} },
+        }),
+    })
+    id
+}
+
+pub fn compound_create(
+    mut shapes: Vec<engine.static_world.Shape>,
+    children: [u32],
+    locs: [[f32; 12]],
+    joints: [i16],
+    main_dir: [f32; 3],
+) -> u32 {
+    let id = shapes.len().to_u32()
+    let ch: Vec<engine.ids.ShapeId> = Vec.with_capacity(children.len())
+    for c in children {
+        ch.push(engine.ids.ShapeId.Shared(engine.ids.SharedShapeId { raw: c }))
+    }
+    let ls: Vec<engine.math.Iso> = Vec.with_capacity(locs.len())
+    for l in locs {
+        ls.push(engine.math.Iso.from_array(l))
+    }
+    shapes.push(engine.static_world.Shape {
+        main_dir: engine.math.Vec3.from_array(main_dir),
+        geometry: engine.static_world.Geometry.Compound(engine.static_world.Compound {
+            children: ch,
+            locations: ls,
+            joints: joints.to_vec(),
+            tree: engine.static_world.Tree {},
+        }),
+    })
+    id
+}
+
+pub fn convex_create(
+    mut shapes: Vec<engine.static_world.Shape>,
+    raw: [u8],
+    material: u16,
+    main_dir: [f32; 3],
+) -> u32 fails { world.Error } {
+    let hull = convex_read(raw, material)?
+    let id = shapes.len().to_u32()
+    shapes.push(engine.static_world.Shape {
+        main_dir: engine.math.Vec3.from_array(main_dir),
+        geometry: engine.static_world.Geometry.Convex(move hull),
+    })
+    id
+}
+
+fn cook_mesh(mut mesh: engine.static_world.Mesh) {
+    let cooked: Vec<engine.arrays.CookedTriangle> = Vec.with_capacity(mesh.triangles.len())
+    let boxes: Vec<world.statics.tree.Leaf> = Vec.with_capacity(mesh.triangles.len())
+    for i in 0..mesh.triangles.len() {
+        let t = mesh.triangles[i]
+        let p0 = mesh.vertices[t.verts[0].to_u64()]
+        let p1 = mesh.vertices[t.verts[1].to_u64()]
+        let p2 = mesh.vertices[t.verts[2].to_u64()]
+        let e1 = p1.sub(p0)
+        let e2 = p2.sub(p0)
+        let n = cross_v3(e1, e2)
+        let len2 = (n.y * n.y + n.x * n.x) + n.z * n.z
+        if len2 > 1.00000005e-20 {
+            n = n.scale(1.0 / std.f32.sqrt(len2))
+        }
+        let ids: u16 = t.surface.to_u16() | (t.gameplay.to_u16() << 8)
+        cooked.push(engine.arrays.CookedTriangle {
+            normal: n,
+            offset: ((-n.x) * p0.x - n.y * p0.y) - n.z * p0.z,
+            verts: t.verts,
+            ids,
+        })
+        let lo = engine.math.Vec3.new(
+            engine.math.minss(p2.x, engine.math.minss(p1.x, p0.x)),
+            engine.math.minss(p2.y, engine.math.minss(p1.y, p0.y)),
+            engine.math.minss(p2.z, engine.math.minss(p1.z, p0.z)),
+        )
+        let hi = engine.math.Vec3.new(
+            engine.math.maxss(p2.x, engine.math.maxss(p1.x, p0.x)),
+            engine.math.maxss(p2.y, engine.math.maxss(p1.y, p0.y)),
+            engine.math.maxss(p2.z, engine.math.maxss(p1.z, p0.z)),
+        )
+        boxes.push(world.statics.tree.Leaf {
+            bounds: engine.math.Aabb.new(hi.add(lo).scale(0.5), hi.sub(lo).scale(0.5)),
+            index: i.to_u32(),
+        })
+    }
+    mesh.cooked = move cooked
+    mesh.tree = world.statics.tree.build(mut boxes, 2)
+}
+
+pub fn prepare(mut shapes: Vec<engine.static_world.Shape>, id: u32, mut prepared: Set<u32>) {
+    if !prepared.insert(id) {
+        return
+    }
+    let idx = id.to_u64()
+    let geom = std.mem.replace(mut shapes[idx].geometry, engine.static_world.Geometry.Mesh(engine.static_world.Mesh {}))
+    let child_ids: Vec<u32> = []
+    match move geom {
+        .Mesh(mesh) => {
+            let m = move mesh
+            cook_mesh(mut m)
+            shapes[idx].geometry = engine.static_world.Geometry.Mesh(move m)
+        },
+        .Convex(hull) => {
+            let h = move hull
+            convex_bounds(mut h)
+            shapes[idx].geometry = engine.static_world.Geometry.Convex(move h)
+        },
+        .Compound(comp) => {
+            for ch in comp.children {
+                if ch is .Shared(sid) {
+                    child_ids.push(sid.raw)
+                }
+            }
+            shapes[idx].geometry = engine.static_world.Geometry.Compound(move comp)
+        },
+    }
+    for cid in child_ids {
+        prepare(mut shapes, cid, mut prepared)
+    }
+}
+
+pub fn bounds(shape: engine.static_world.Shape) -> engine.math.Aabb {
+    match shape.geometry {
+        .Mesh(mesh) => mesh.tree.bounds,
+        .Convex(hull) => hull.bounds,
+        .Compound(_) => {
+            assert false
+            engine.math.AABB_EMPTY
+        },
+    }
+}

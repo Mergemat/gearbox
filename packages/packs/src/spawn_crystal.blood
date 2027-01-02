@@ -1,0 +1,287 @@
+namespace packs.spawn_crystal
+
+const F32_PI: f32 = 3.1415927
+
+fn count(mut r: gbx.reader.Reader) -> u64 fails { packs.Error } {
+    let n = try {
+        r.u32()?.to_u64()
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+    if n >= (1u64 << 24) {
+        fail packs.err("crystal array count $n")
+    }
+    n
+}
+
+fn array(mut r: gbx.reader.Reader, stride: u64) fails { packs.Error } {
+    let n = count(mut r)?
+    try {
+        r.skip(n * stride)?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+}
+
+fn id(mut r: gbx.reader.Reader) fails { packs.Error } {
+    try {
+        let i = r.u32()?
+        if i == 0x4000_0000 || i == 0x8000_0000 {
+            let _ = r.string()?
+        }
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+}
+
+fn width(bound: u64) -> u64 {
+    if bound <= 0xff {
+        1
+    } else if bound <= 0xffff {
+        2
+    } else {
+        4
+    }
+}
+
+fn optimized(mut r: gbx.reader.Reader, stride: u64) fails { packs.Error } {
+    let n = count(mut r)?
+    let bytes: u64 = if n < 0xff {
+        1
+    } else if n < 0xffff {
+        2
+    } else {
+        4
+    }
+    try {
+        r.skip(n * stride * bytes)?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+}
+
+fn geometry(mut r: gbx.reader.Reader, materials: u64) fails { packs.Error } {
+    try {
+        let v = r.u32()?
+        if v < 29 || v > 37 {
+            fail packs.err("spawn crystal geometry version $v")
+        }
+        let _ = r.u32()?
+        array(mut r, 8)?
+        let n = count(mut r)?
+        for _ in 0..n {
+            r.skip(8 + 48)?
+            let _ = r.string()?
+            let _ = r.u32()?
+        }
+        let groups = count(mut r)?
+        for _ in 0..groups {
+            if v >= 31 {
+                let _ = r.u32()?
+            }
+            if v >= 36 {
+                let _ = r.u8()?
+            } else {
+                let _ = r.u32()?
+            }
+            let _ = r.u32()?
+            let _ = r.string()?
+            let _ = r.u32()?
+            array(mut r, 4)?
+        }
+        let embedded = if v >= 34 { r.u8()? != 0 } else { r.u32()? != 0 }
+        if !embedded {
+            fail packs.err("external spawn crystal geometry")
+        }
+        if v >= 33 {
+            r.skip(8)?
+        }
+        let positions = count(mut r)?
+        r.skip(12 * positions)?
+        let edges = count(mut r)?
+        if v < 35 {
+            r.skip(edges * 8)?
+        } else {
+            optimized(mut r, 2)?
+        }
+        let faces = count(mut r)?
+        if v >= 37 {
+            array(mut r, 8)?
+            optimized(mut r, 1)?
+        }
+        let pos_stride: u64 = if v >= 34 {
+            if positions < 0xff {
+                1
+            } else if positions < 0xffff {
+                2
+            } else {
+                4
+            }
+        } else {
+            4
+        }
+        let mat_bytes: u64 = if v >= 33 && materials != 0 { width(materials) } else { 4 }
+        let grp_bytes: u64 = if v >= 33 { width(groups) } else { 4 }
+        for _ in 0..faces {
+            let nf: u64 = if v >= 35 { r.u8()?.to_u64() + 3 } else { count(mut r)? }
+            r.skip(nf * pos_stride)?
+            if v < 37 {
+                r.skip(nf * 8)?
+            }
+            r.skip(mat_bytes)?
+            r.skip(grp_bytes)?
+        }
+        if v < 30 {
+            r.skip(faces * 4)?
+        }
+        let _ = r.u32()?
+        if v < 32 {
+            if r.u32()? != 0 {
+                fail packs.err("spawn crystal links")
+            }
+            let _ = r.u32()?
+            let _ = r.string()?
+            if v < 30 {
+                array(mut r, 4)?
+            }
+        }
+        if v < 36 {
+            let a = count(mut r)?
+            let b = count(mut r)?
+            let c = count(mut r)?
+            r.skip((a + b + c) * 4)?
+            let _ = r.u32()?
+        }
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+pub fn spawn(ctx: packs.prefab.Ctx, start: u64) -> Option<[u32; 12]> fails { packs.Error } {
+    try {
+        let r = gbx.reader.Reader.new(ctx.buf.view_of())
+        r.skip(start)?
+        let materials: u64 = 0
+        while true {
+            let chunk = r.u32()?
+            if r.peek_u32() == .Some(0x534b_4950u32) {
+                let _ = r.u32()?
+                let n = count(mut r)?
+                r.skip(n)?
+                continue
+            }
+            match chunk {
+                0x0905_1000 => {
+                    let _ = r.u32()?
+                },
+                0x0900_3003 => {
+                    let _ = r.u32()?
+                    materials = count(mut r)?
+                    for _ in 0..materials {
+                        if r.string()?.is_empty() {
+                            let _ = ctx.noderef_skip(mut r)?
+                        }
+                    }
+                },
+                0x0900_3005 => {
+                    if r.u32()? != 0 {
+                        fail packs.err("spawn crystal layer-list version")
+                    }
+                    let n = count(mut r)?
+                    for _ in 0..n {
+                        let kind = r.u32()?
+                        let v = r.u32()?
+                        if v > 2 {
+                            fail packs.err("spawn crystal layer version $v")
+                        }
+                        let _ = r.u32()?
+                        id(mut r)?
+                        let _ = r.string()?
+                        if v >= 1 {
+                            let _ = r.u32()?
+                        }
+                        if (kind >= 1 && kind <= 12) || kind == 15 || kind == 18 {
+                            let _ = r.u32()?
+                            let nr = count(mut r)?
+                            for _ in 0..nr {
+                                let _ = r.u32()?
+                                id(mut r)?
+                            }
+                        }
+                        let version = r.u32()?
+                        match kind {
+                            0 => {
+                                geometry(mut r, materials)?
+                                array(mut r, 4)?
+                                if version >= 1 {
+                                    r.skip(8)?
+                                }
+                            },
+                            1 | 8 => {
+                                let _ = r.u32()?
+                            },
+                            2 | 7 => {
+                                r.skip(12)?
+                            },
+                            3 | 5 => {
+                                r.skip(12)?
+                            },
+                            4 => {
+                                r.skip(16)?
+                            },
+                            6 => {
+                                let _ = r.u32()?
+                            },
+                            9 => {
+                                r.skip(if version >= 1 { 12 } else { 8 })?
+                            },
+                            10 => {
+                                r.skip(8)?
+                            },
+                            12 => {
+                                if version != 0 {
+                                    fail packs.err("spawn crystal deformation version $version")
+                                }
+                                r.skip(24 + 48)?
+                                array(mut r, 48)?
+                            },
+                            14 => {
+                                geometry(mut r, materials)?
+                                if version >= 1 {
+                                    array(mut r, 4)?
+                                }
+                            },
+                            15 => {
+                                if version > 1 {
+                                    fail packs.err("spawn layer version $version")
+                                }
+                                let p = r.vec3()?
+                                let a0 = r.f32()? * F32_PI / 180.0
+                                let a1 = r.f32()? * F32_PI / 180.0
+                                let a2 = (if version >= 1 { r.f32()? } else { 0.0f32 }) * F32_PI / 180.0
+                                let rot = packs.reader_math.quat_matrix(packs.reader_math.angles_quat(a0, a1, a2))
+                                let pose: [u32; 12] = [0u32; 12]
+                                for i in 0..9u64 {
+                                    pose[i] = std.f32.to_bits(rot[i])
+                                }
+                                for i in 0..3u64 {
+                                    pose[9 + i] = std.f32.to_bits(p[i])
+                                }
+                                return .Some(pose)
+                            },
+                            _ => fail packs.err("unsupported spawn crystal layer type $kind"),
+                        }
+                    }
+                    return .None
+                },
+                0xfaca_de01 => return .None,
+                _ => fail packs.err("unsupported spawn crystal chunk $chunk"),
+            }
+        }
+        .None
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}

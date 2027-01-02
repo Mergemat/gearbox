@@ -1,0 +1,671 @@
+namespace packs.surface
+
+@derive(Copy, Eq, Show)
+pub struct MeshTri {
+    pub v: [i32; 3],
+    pub flags: [u8; 2],
+    pub material: i16,
+}
+
+@derive(Eq)
+pub enum Surf {
+    Sphere { radius: f32, material: Option<i16> },
+    Ellipsoid { size: [f32; 3], material: Option<i16> },
+    Box { bounds: [f32; 6], material: Option<i16> },
+    Mesh { version: i32, vertices: Vec<[f32; 3]>, triangles: Vec<MeshTri> },
+    VCylinder { radius: f32, height: f32, material: i16 },
+    MultiSphere { spheres: Vec<(f32, [f32; 3])>, material: i16 },
+    ConvexPolyhedron { version: i32, representation: i32, raw: Vec<u8>, material: i16 },
+    Capsule { center: [f32; 3], dir: [f32; 3], length: f32, material: i16 },
+    Circle { center: [f32; 3], normal: [f32; 3], radius: f32 },
+    Compound { surfs: Vec<SurfNode>, locs: Vec<[f32; 12]>, joints: Vec<i16> },
+    SphereLocated { center: [f32; 3], radius: f32, material: i16 },
+    CompoundInstance,
+    Cylinder { radius_y: f32, radius_xz: f32, material: i16 },
+    SphericalShell { inner: f32, outer: f32, skip_in_to_out: bool, material: i16 },
+    Voxel,
+    Diggable { bounds: [f32; 6], u: [u32; 5] },
+}
+
+@derive(Eq)
+pub struct SurfNode {
+    pub kind: i32,
+    pub surf: Surf,
+    pub gameplay_main_dir: Option<[f32; 3]>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SurfMaterial {
+    Material(u32),
+    SurfaceId(i16),
+}
+
+@derive(Eq)
+pub struct Surface {
+    pub version: u32,
+    pub surf_version: u32,
+    pub surf: Option<SurfNode>,
+    pub materials: Vec<SurfMaterial>,
+    pub material_ids: Vec<u16>,
+}
+
+@overflow(wrap)
+fn decode_mesh_vertices(vb: [u8], nv: u64) -> Vec<[f32; 3]> {
+    let vertices = Vec.with_capacity<[f32; 3]>(nv)
+    let off: u64 = 0
+    for _ in 0..nv {
+        let x = gbx.reader.f32_le_at(vb, off)
+        let y = gbx.reader.f32_le_at(vb, off + 4)
+        let z = gbx.reader.f32_le_at(vb, off + 8)
+        vertices.push([x, y, z])
+        off = off + 12
+    }
+    vertices
+}
+
+@overflow(wrap)
+fn decode_mesh_triangles(tb: [u8], nt: u64) -> Vec<MeshTri> {
+    let triangles = Vec.with_capacity<MeshTri>(nt)
+    let off: u64 = 0
+    for _ in 0..nt {
+        let v0 = gbx.reader.i32_le_at(tb, off)
+        let v1_i = gbx.reader.i32_le_at(tb, off + 4)
+        let v2 = gbx.reader.i32_le_at(tb, off + 8)
+        let f0 = tb[off + 12]
+        let f1 = tb[off + 13]
+        let mat = gbx.reader.i16_le_at(tb, off + 14)
+        triangles.push(MeshTri { v: [v0, v1_i, v2], flags: [f0, f1], material: mat })
+        off = off + 16
+    }
+    triangles
+}
+
+@overflow(wrap)
+fn decode_compound_locs(lb: [u8], n: u64) -> Vec<[f32; 12]> {
+    let locs = Vec.with_capacity<[f32; 12]>(n)
+    let off: u64 = 0
+    for _ in 0..n {
+        let l: [f32; 12] = [
+            gbx.reader.f32_le_at(lb, off),
+            gbx.reader.f32_le_at(lb, off + 4),
+            gbx.reader.f32_le_at(lb, off + 8),
+            gbx.reader.f32_le_at(lb, off + 12),
+            gbx.reader.f32_le_at(lb, off + 16),
+            gbx.reader.f32_le_at(lb, off + 20),
+            gbx.reader.f32_le_at(lb, off + 24),
+            gbx.reader.f32_le_at(lb, off + 28),
+            gbx.reader.f32_le_at(lb, off + 32),
+            gbx.reader.f32_le_at(lb, off + 36),
+            gbx.reader.f32_le_at(lb, off + 40),
+            gbx.reader.f32_le_at(lb, off + 44),
+        ]
+        locs.push(l)
+        off = off + 48
+    }
+    locs
+}
+
+@overflow(wrap)
+fn decode_i16_slice(jb: [u8], k: u64) -> Vec<i16> {
+    let out = Vec.with_capacity<i16>(k)
+    let off: u64 = 0
+    for _ in 0..k {
+        out.push(gbx.reader.i16_le_at(jb, off))
+        off = off + 2
+    }
+    out
+}
+
+@overflow(wrap)
+fn decode_u16_slice(mb: [u8], k: u64) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(k)
+    let off: u64 = 0
+    for _ in 0..k {
+        out.push(gbx.reader.u16_le_at(mb, off))
+        off = off + 2
+    }
+    out
+}
+
+fn read_f6_raw(mut r: gbx.reader.Reader) -> [f32; 6] fails { gbx.Error } {
+    let b = r.bytes(24)?
+    [
+        gbx.reader.f32_le_at(b, 0),
+        gbx.reader.f32_le_at(b, 4),
+        gbx.reader.f32_le_at(b, 8),
+        gbx.reader.f32_le_at(b, 12),
+        gbx.reader.f32_le_at(b, 16),
+        gbx.reader.f32_le_at(b, 20),
+    ]
+}
+
+fn read_count_raw_err(mut r: gbx.reader.Reader, max: u64) -> u64 fails { gbx.Error, packs.Error } {
+    let n = r.u32()?.to_u64()
+    if n > max {
+        fail packs.err("count $n too large at ${r.pos() - 4}")
+    }
+    n
+}
+
+fn read_u32_raw(mut r: gbx.reader.Reader, mut raw: Vec<u8>) -> u32 fails { gbx.Error } {
+    let s = r.bytes(4)?
+    let v = gbx.reader.u32_le_at(s, 0)
+    raw.push_bytes(s)
+    v
+}
+
+fn read_count_raw(mut r: gbx.reader.Reader, max: u64, mut raw: Vec<u8>) -> u64 fails { gbx.Error, packs.Error } {
+    let n = read_u32_raw(mut r, mut raw)?.to_u64()
+    if n > max {
+        fail packs.err("count $n too large at ${r.pos() - 4}")
+    }
+    n
+}
+
+fn read_bytes_raw(mut r: gbx.reader.Reader, n: u64, mut raw: Vec<u8>) fails { gbx.Error } {
+    let s = r.bytes(n)?
+    raw.push_bytes(s)
+}
+
+fn opt_mat_raw(mut r: gbx.reader.Reader, v1: bool) -> Option<i16> fails { gbx.Error } {
+    if v1 {
+        .Some(r.i16()?)
+    } else {
+        .None
+    }
+}
+
+fn read_surf_inner(mut r: gbx.reader.Reader, surf_version: u32) -> Option<SurfNode> fails { gbx.Error, packs.Error } {
+    let kind = r.i32()?
+    if kind == -1 {
+        return .None
+    }
+    let v1 = surf_version >= 1
+    let surf: Surf = match kind {
+        0 => Surf.Sphere {
+            radius: r.f32()?,
+            material: opt_mat_raw(mut r, v1)?,
+        },
+        1 => Surf.Ellipsoid {
+            size: r.vec3()?,
+            material: opt_mat_raw(mut r, v1)?,
+        },
+        6 => Surf.Box {
+            bounds: read_f6_raw(mut r)?,
+            material: opt_mat_raw(mut r, v1)?,
+        },
+        7 => {
+            let version = r.i32()?
+            if version != 6 && version != 7 {
+                fail packs.err("mesh version $version not supported")
+            }
+            let nv = read_count_raw_err(mut r, 1u64 << 22)?
+            let vb = r.bytes(nv * 12)?
+            let vertices = decode_mesh_vertices(vb, nv)
+            let nt = read_count_raw_err(mut r, 1u64 << 22)?
+            let tb = r.bytes(nt * 16)?
+            let triangles = decode_mesh_triangles(tb, nt)
+            Surf.Mesh { version, vertices, triangles }
+        },
+        8 => Surf.VCylinder {
+            radius: r.f32()?,
+            height: r.f32()?,
+            material: r.i16()?,
+        },
+        9 => {
+            let n = read_count_raw_err(mut r, 10)?
+            let spheres = Vec.with_capacity<(f32, [f32; 3])>(n)
+            for _ in 0..n {
+                let rad = r.f32()?
+                let c = r.vec3()?
+                spheres.push((rad, c))
+            }
+            Surf.MultiSphere { spheres, material: r.i16()? }
+        },
+        10 => {
+            let raw: Vec<u8> = []
+            let version = read_u32_raw(mut r, mut raw)?.to_i32()
+            let representation = read_u32_raw(mut r, mut raw)?.to_i32()
+            if representation != 0 {
+                read_bytes_raw(mut r, 12, mut raw)?
+            } else {
+                read_bytes_raw(mut r, 24, mut raw)?
+                let n1 = read_count_raw(mut r, 1u64 << 20, mut raw)?
+                read_bytes_raw(mut r, 12 * n1, mut raw)?
+                let n2 = read_count_raw(mut r, 1u64 << 20, mut raw)?
+                read_bytes_raw(mut r, 4 * n2, mut raw)?
+                let n3 = read_count_raw(mut r, 1u64 << 20, mut raw)?
+                read_bytes_raw(mut r, 8 * n3, mut raw)?
+            }
+            let material = r.i16()?
+            Surf.ConvexPolyhedron { version, representation, raw, material }
+        },
+        11 => Surf.Capsule {
+            center: r.vec3()?,
+            dir: r.vec3()?,
+            length: r.f32()?,
+            material: r.i16()?,
+        },
+        12 => Surf.Circle {
+            center: r.vec3()?,
+            normal: r.vec3()?,
+            radius: r.f32()?,
+        },
+        13 => {
+            let n = read_count_raw_err(mut r, 1u64 << 16)?
+            let surfs = Vec.with_capacity<SurfNode>(n)
+            for _ in 0..n {
+                let .Some(child) = read_surf_inner(mut r, surf_version)? else {
+                    fail packs.err("null compound child")
+                }
+                surfs.push(child)
+            }
+            let lb = r.bytes(n * 48)?
+            let locs = decode_compound_locs(lb, n)
+            let joints: Vec<i16> = if surf_version >= 1 {
+                let k = read_count_raw_err(mut r, 1u64 << 16)?
+                let jb = r.bytes(k * 2)?
+                decode_i16_slice(jb, k)
+            } else {
+                []
+            }
+            Surf.Compound { surfs, locs, joints }
+        },
+        14 => Surf.SphereLocated {
+            center: r.vec3()?,
+            radius: r.f32()?,
+            material: r.i16()?,
+        },
+        15 => Surf.CompoundInstance,
+        16 => Surf.Cylinder {
+            radius_y: r.f32()?,
+            radius_xz: r.f32()?,
+            material: r.i16()?,
+        },
+        17 => Surf.SphericalShell {
+            inner: r.f32()?,
+            outer: r.f32()?,
+            skip_in_to_out: r.bool32()?,
+            material: r.i16()?,
+        },
+        18 => Surf.Voxel,
+        19 => {
+            let bounds = read_f6_raw(mut r)?
+            let u0 = r.u32()?
+            let u1 = r.u32()?
+            let u2 = r.u32()?
+            let u3 = r.u32()?
+            let u4 = r.u32()?
+            Surf.Diggable { bounds, u: [u0, u1, u2, u3, u4] }
+        },
+        k => fail packs.err("unknown surf kind $k"),
+    }
+    let gameplay_main_dir: Option<[f32; 3]> = if surf_version >= 2 {
+        .Some(r.vec3()?)
+    } else {
+        .None
+    }
+    .Some(SurfNode { kind, surf, gameplay_main_dir })
+}
+
+pub fn read_surf(mut r: gbx.reader.Reader, surf_version: u32) -> Option<SurfNode> fails { packs.Error } {
+    try {
+        read_surf_inner(mut r, surf_version)?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn skip_id(mut r: gbx.reader.Reader) fails { packs.Error } {
+    try {
+        let v = r.u32()?
+        if v == 3 {
+            v = r.u32()?
+        }
+        if v != std.u32.MAX && (v & 0xc000_0000) != 0 && (v & 0x3fff_ffff) == 0 {
+            let _ = r.string()?
+        }
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+}
+
+pub fn read_node(
+    buf: [u8],
+    pos: u64,
+    refs: |mut gbx.reader.Reader, u32| fails E,
+) -> (Surface, u64) fails { packs.Error, E } {
+    try {
+        let r = gbx.reader.Reader.new(buf)
+        r.skip(pos)?
+        let out: Option<Surface> = .None
+        while true {
+            let id = r.u32()?
+            if id == 0xfacade01 {
+                break
+            } else if id == 0x0900c003 {
+                let version = r.u32()?
+                if version > 5 {
+                    fail packs.err("CPlugSurface chunk version $version")
+                }
+                let surf_version = if version >= 2 { r.u32()? } else { 0u32 }
+                let surf = read_surf_inner(mut r, if version == 1 { 1u32 } else { surf_version })?
+                let n = read_count_raw_err(mut r, 1u64 << 16)?
+                let materials = Vec.with_capacity<SurfMaterial>(n)
+                for _ in 0..n {
+                    if r.bool32()? {
+                        let idx = r.u32()?
+                        refs(mut r, idx)?
+                        materials.push(SurfMaterial.Material(idx))
+                    } else {
+                        materials.push(SurfMaterial.SurfaceId(r.i16()?))
+                    }
+                }
+                let material_ids: Vec<u16> = []
+                if version < 3 {
+                    let _ = r.data()?
+                } else {
+                    let primary = version >= 4 || n == 0
+                    if primary {
+                        let k = read_count_raw_err(mut r, 1u64 << 16)?
+                        let mb = r.bytes(k * 2)?
+                        material_ids = decode_u16_slice(mb, k)
+                    }
+                    if !primary || material_ids.len() == 0 {
+                        let k = read_count_raw_err(mut r, 1u64 << 16)?
+                        let mb = r.bytes(k * 2)?
+                        material_ids = decode_u16_slice(mb, k)
+                    }
+                }
+                if version >= 1 {
+                    let idx = r.u32()?
+                    refs(mut r, idx)?
+                }
+                if version >= 5 {
+                    let k = read_count_raw_err(mut r, 1u64 << 12)?
+                    for _ in 0..k {
+                        skip_id(mut r)?
+                    }
+                }
+                out = .Some(Surface { version, surf_version, surf, materials, material_ids })
+            } else {
+                fail packs.err("CPlugSurface: unexpected chunk $id at ${r.pos() - 4}")
+            }
+        }
+        let end = r.pos()
+        let .Some(surface) = move out else {
+            fail packs.err("CPlugSurface without chunk 0x0900C003")
+        }
+        (surface, end)
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+pub struct Writer {
+    pub buf: Vec<u8>,
+}
+
+pub fn Writer.new() -> Writer {
+    Writer { buf: [] }
+}
+
+pub fn Writer.default() -> Writer {
+    Writer.new()
+}
+
+fn Writer.u8(mut w: Writer, v: u8) {
+    w.buf.push(v)
+}
+
+fn Writer.u16(mut w: Writer, v: u16) {
+    w.buf.push((v & 0xFF).to_u8())
+    w.buf.push(((v >> 8) & 0xFF).to_u8())
+}
+
+fn Writer.i16(mut w: Writer, v: i16) {
+    w.u16(v.to_u16())
+}
+
+fn Writer.u32(mut w: Writer, v: u32) {
+    w.buf.push((v & 0xFF).to_u8())
+    w.buf.push(((v >> 8) & 0xFF).to_u8())
+    w.buf.push(((v >> 16) & 0xFF).to_u8())
+    w.buf.push(((v >> 24) & 0xFF).to_u8())
+}
+
+fn Writer.i32(mut w: Writer, v: i32) {
+    w.u32(v.to_u32())
+}
+
+fn Writer.f32(mut w: Writer, v: f32) {
+    w.u32(std.f32.to_bits(v))
+}
+
+fn Writer.fs(mut w: Writer, v: [f32]) {
+    for i in 0..v.len() {
+        w.f32(v[i])
+    }
+}
+
+fn write_opt_mat(mut w: Writer, v1: bool, m: Option<i16>) {
+    if v1 {
+        let val = match m {
+            .Some(x) => x,
+            .None => 0i16,
+        }
+        w.i16(val)
+    }
+}
+
+fn write_surf_node(mut w: Writer, n: SurfNode, surf_version: u32) {
+    w.i32(n.kind)
+    let v1 = surf_version >= 1
+    match n.surf {
+        .Sphere { radius, material } => {
+            w.f32(radius)
+            write_opt_mat(mut w, v1, material)
+        },
+        .Ellipsoid { size, material } => {
+            w.fs(size)
+            write_opt_mat(mut w, v1, material)
+        },
+        .Box { bounds, material } => {
+            w.fs(bounds)
+            write_opt_mat(mut w, v1, material)
+        },
+        .Mesh { version, vertices, triangles } => {
+            w.i32(version)
+            w.u32(vertices.len().to_u32())
+            for i in 0..vertices.len() {
+                w.fs(vertices[i])
+            }
+            w.u32(triangles.len().to_u32())
+            for i in 0..triangles.len() {
+                let t = triangles[i]
+                w.i32(t.v[0])
+                w.i32(t.v[1])
+                w.i32(t.v[2])
+                w.u8(t.flags[0])
+                w.u8(t.flags[1])
+                w.i16(t.material)
+            }
+        },
+        .VCylinder { radius, height, material } => {
+            w.fs([radius, height])
+            w.i16(material)
+        },
+        .MultiSphere { spheres, material } => {
+            w.u32(spheres.len().to_u32())
+            for i in 0..spheres.len() {
+                w.f32(spheres[i].0)
+                w.fs(spheres[i].1)
+            }
+            w.i16(material)
+        },
+        .ConvexPolyhedron { version: _, representation: _, raw, material } => {
+            w.buf.push_bytes(raw.view_of())
+            w.i16(material)
+        },
+        .Capsule { center, dir, length, material } => {
+            w.fs(center)
+            w.fs(dir)
+            w.f32(length)
+            w.i16(material)
+        },
+        .Circle { center, normal, radius } => {
+            w.fs(center)
+            w.fs(normal)
+            w.f32(radius)
+        },
+        .Compound { surfs, locs, joints } => {
+            w.u32(surfs.len().to_u32())
+            for i in 0..surfs.len() {
+                write_surf_node(mut w, surfs[i], surf_version)
+            }
+            for i in 0..locs.len() {
+                w.fs(locs[i])
+            }
+            if surf_version >= 1 {
+                w.u32(joints.len().to_u32())
+                for i in 0..joints.len() {
+                    w.i16(joints[i])
+                }
+            }
+        },
+        .SphereLocated { center, radius, material } => {
+            w.fs(center)
+            w.f32(radius)
+            w.i16(material)
+        },
+        .CompoundInstance => {},
+        .Voxel => {},
+        .Cylinder { radius_y, radius_xz, material } => {
+            w.fs([radius_y, radius_xz])
+            w.i16(material)
+        },
+        .SphericalShell { inner, outer, skip_in_to_out, material } => {
+            w.fs([inner, outer])
+            w.u32(if skip_in_to_out { 1u32 } else { 0u32 })
+            w.i16(material)
+        },
+        .Diggable { bounds, u } => {
+            w.fs(bounds)
+            for i in 0..5u64 {
+                w.u32(u[i])
+            }
+        },
+    }
+    if surf_version >= 2 {
+        let dir: [f32; 3] = match n.gameplay_main_dir {
+            .Some(d) => d,
+            .None => [0.0; 3],
+        }
+        w.fs(dir)
+    }
+}
+
+pub fn write_surf(mut w: Writer, n_opt: Option<SurfNode>, surf_version: u32) {
+    match n_opt {
+        .Some(n) => write_surf_node(mut w, n, surf_version),
+        .None => w.i32(-1),
+    }
+}
+
+pub fn encode(s: Surface) -> Vec<u8> {
+    let w = Writer.default()
+    w.u32(s.version)
+    w.u32(s.surf_version)
+    let sv = if s.version == 1 { 1u32 } else { s.surf_version }
+    match s.surf {
+        .Some(node) => write_surf_node(mut w, node, sv),
+        .None => w.i32(-1),
+    }
+    w.u32(s.materials.len().to_u32())
+    for i in 0..s.materials.len() {
+        match s.materials[i] {
+            .Material(idx) => {
+                w.u32(1)
+                w.u32(idx)
+            },
+            .SurfaceId(id) => {
+                w.u32(0)
+                w.i16(id)
+            },
+        }
+    }
+    w.u32(s.material_ids.len().to_u32())
+    for i in 0..s.material_ids.len() {
+        w.u16(s.material_ids[i])
+    }
+    w.buf
+}
+
+pub fn decode_reader(mut r: gbx.reader.Reader) -> Surface fails { packs.Error } {
+    try {
+        let version = r.u32()?
+        let surf_version = r.u32()?
+        let surf = read_surf_inner(mut r, if version == 1 { 1u32 } else { surf_version })?
+        let n = read_count_raw_err(mut r, 1u64 << 16)?
+        let materials = Vec.with_capacity<SurfMaterial>(n)
+        for _ in 0..n {
+            if r.u32()? != 0 {
+                materials.push(SurfMaterial.Material(r.u32()?))
+            } else {
+                materials.push(SurfMaterial.SurfaceId(r.i16()?))
+            }
+        }
+        let k = read_count_raw_err(mut r, 1u64 << 16)?
+        let mb = r.bytes(k * 2)?
+        let material_ids = decode_u16_slice(mb, k)
+        if r.remaining() != 0 {
+            fail packs.err("trailing bytes in surface")
+        }
+        Surface { version, surf_version, surf, materials, material_ids }
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+pub fn decode(b: [u8]) -> Surface fails { packs.Error } {
+    let r = gbx.reader.Reader.new(b)
+    decode_reader(mut r)?
+}
+
+test "encoding_reads_back" {
+    let mesh = SurfNode {
+        kind: 7,
+        surf: Surf.Mesh {
+            version: 7,
+            vertices: [[0.0, 1.0, 2.0], [3.5, -4.0, 5.25], [6.0, 7.0, 8.0]],
+            triangles: [MeshTri { v: [0, 1, 2], flags: [16u8, 0u8], material: 1i16 }],
+        },
+        gameplay_main_dir: .Some([0.0, 0.0, 1.0]),
+    }
+    let sphere = SurfNode {
+        kind: 0,
+        surf: Surf.Sphere { radius: 2.0, material: .Some(3i16) },
+        gameplay_main_dir: .Some([1.0, 0.0, 0.0]),
+    }
+    let s = Surface {
+        version: 4,
+        surf_version: 2,
+        surf: .Some(SurfNode {
+            kind: 13,
+            surf: Surf.Compound {
+                surfs: [mesh, sphere],
+                locs: [[1.0; 12], [2.0; 12]],
+                joints: [0i16, 1i16],
+            },
+            gameplay_main_dir: .Some([0.0, 1.0, 0.0]),
+        }),
+        materials: [SurfMaterial.Material(7), SurfMaterial.SurfaceId(16i16)],
+        material_ids: [16u16, 6u16],
+    }
+    let encoded = encode(s)
+    let decoded = decode(encoded.view_of())?
+    assert decoded == s
+}

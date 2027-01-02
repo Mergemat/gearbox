@@ -1,0 +1,26 @@
+namespace engine.vehicle.maintenance
+
+pub fn vehicle_reset_step(mut v: engine.vehicle.Vehicle) {
+    v.tag = std.u8.MAX
+    v.zone_mode = 0
+    v.zone_bounds = 0
+    v.flags = engine.vehicle.race_flags.RaceFlags.new(v.flags).reset_step().raw
+    v.pitch_input_active = 0
+    v.angular_control_scratch = 0
+    v.pitch_input_direction = 0.0
+    v.yaw_input_direction = 0.0
+    v.surface_contact_effect = 0
+    v.surface_contact_item = .None
+    v.controls.actions = v.controls.actions & (engine.vehicle.ACTION_FLAGS_TRANSIENT.raw ^ std.u32.MAX)
+    v.controls.auxiliary_bytes[0] = v.controls.auxiliary_bytes[0] & (engine.vehicle.TOGGLE_FLAGS_ENABLED.raw.to_u8() ^ std.u8.MAX)
+}
+
+pub fn process_contact_points(points: u64, events: u64, impacts: u64) {
+    assert points == 0
+    assert events == 0
+    assert impacts == 0
+}
+
+pub fn parts_update(count: u64) {
+    assert count == 0
+}

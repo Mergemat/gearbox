@@ -1,0 +1,311 @@
+namespace packs.spawn
+
+@derive(Copy, Eq, Show)
+pub struct BlockSpawn {
+    pub position: [f32; 3],
+    pub yaw_pitch_roll: [f32; 3],
+}
+
+pub fn BlockSpawn.pose(s: BlockSpawn) -> [u32; 12] {
+    let yaw = s.yaw_pitch_roll[0]
+    let pitch = s.yaw_pitch_roll[1]
+    let roll = s.yaw_pitch_roll[2]
+    let rotation = packs.reader_math.quat_matrix(packs.reader_math.angles_quat(yaw, pitch, roll))
+    let out: [u32; 12] = [0u32; 12]
+    for i in 0..9u64 {
+        out[i] = std.f32.to_bits(rotation[i])
+    }
+    for i in 0..3u64 {
+        out[9 + i] = std.f32.to_bits(s.position[i])
+    }
+    out
+}
+
+fn find_word_positions(buf: [u8], start: u64, word: u32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if start > buf.len() || buf.len() - start < 4 {
+        return out
+    }
+    let b0 = (word & 0xFF).to_u8()
+    let b1 = ((word >> 8) & 0xFF).to_u8()
+    let b2 = ((word >> 16) & 0xFF).to_u8()
+    let b3 = ((word >> 24) & 0xFF).to_u8()
+    let limit = buf.len() - 4
+    let i = start
+    while i <= limit {
+        if buf[i] == b0 && buf[i + 1] == b1 && buf[i + 2] == b2 && buf[i + 3] == b3 {
+            out.push(i)
+        }
+        i = i + 1
+    }
+    out
+}
+
+pub fn block_spawn(file: [u8], path: str, ground: bool, index: u64) -> BlockSpawn fails { packs.Error } {
+    let buf = packs.embedded.plain_gbx(file)?
+    let layout = packs.nodes.layout(buf.view_of())?
+    let block = packs.blockinfo.read_block_info(buf.view_of(), layout, path)?
+    let kind = if ground { packs.blockinfo.VariantKind.Ground } else { packs.blockinfo.VariantKind.Air }
+    let selected_opt: Option<u64> = .None
+    for i in 0..block.variants.len() {
+        if block.variants[i].kind == kind && block.variants[i].index == index {
+            selected_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(selected) = selected_opt else {
+        fail packs.err("spawn variant absent")
+    }
+    let chunks = find_word_positions(buf.view_of(), layout.head.body_start, 0x0315_b008u32)
+    if chunks.len() != block.variants.len() {
+        fail packs.err("spawn/unit chunks ${chunks.len()} != variants ${block.variants.len()}")
+    }
+    try {
+        let r = gbx.reader.Reader.new(buf.view_of())
+        r.skip(chunks[selected] + 4)?
+        let version = r.u32()?
+        if version > 2 {
+            fail packs.err("spawn/unit chunk version $version")
+        }
+        let ctx = packs.prefab.Ctx.new(buf.view_of(), layout, path)
+        let n = r.u32()?
+        if n > 4096 {
+            fail packs.err("spawn/unit count $n")
+        }
+        for _ in 0..n.to_u64() {
+            let _ = ctx.noderef_skip(mut r)?
+        }
+        let _ = r.u32()?
+        for _ in 0..4u64 {
+            if r.u32()? > 1 {
+                fail packs.err("invalid symmetry flag")
+            }
+        }
+        let position = r.vec3()?
+        let y0 = r.f32()?
+        let y1 = r.f32()?
+        let y2: f32 = if version >= 2 { r.f32()? } else { 0.0 }
+        BlockSpawn { position, yaw_pitch_roll: [y0, y1, y2] }
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+pub fn item_landmark(file: [u8]) -> [u32; 12] fails { packs.Error } {
+    item_waypoint(file)?
+}
+
+const IDENTITY: [u32; 12] = [
+    0x3f80_0000u32, 0, 0,
+    0, 0x3f80_0000u32, 0,
+    0, 0, 0x3f80_0000u32,
+    0, 0, 0,
+]
+
+pub fn waypoint_tag(kind: u32) -> Option<str> {
+    match kind {
+        0 => .Some("Spawn"),
+        1 => .Some("Goal"),
+        2 => .Some("Checkpoint"),
+        4 => .Some("StartFinish"),
+        _ => .None,
+    }
+}
+
+const DECORATION_ITEM: i32 = 1
+const SPOT_ITEM: i32 = 5
+
+pub fn item_waypoint_tag(file: [u8]) -> Option<str> fails { packs.Error } {
+    let container = try {
+        gbx.container.Container.parse(file)?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+    let .Some(header) = container.header_chunk(0x2e00_2000) else {
+        fail packs.err("item model without type header")
+    }
+    let item_type = try {
+        let r = gbx.reader.Reader.new(header)
+        r.i32()?
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+    if item_type != DECORATION_ITEM && item_type != SPOT_ITEM {
+        return .None
+    }
+    let buf = packs.embedded.plain_gbx(file)?
+    let layout = packs.nodes.layout(buf.view_of())?
+    waypoint_tag(item_waypoint_type(buf.view_of(), layout)?)
+}
+
+pub fn item_waypoint_type(buf: [u8], layout: packs.nodes.Layout) -> u32 fails { packs.Error } {
+    let chunks = find_word_positions(buf, layout.head.body_start, 0x2e00_201fu32)
+    if chunks.len() != 1 {
+        fail packs.err("expected one item waypoint chunk")
+    }
+    try {
+        let r = gbx.reader.Reader.new(buf)
+        r.skip(chunks[0] + 4)?
+        if r.peek_u32() == .Some(0x534b_4950u32) {
+            r.skip(8)?
+        }
+        let version = r.u32()?
+        if version < 10 || version > 13 {
+            fail packs.err("unsupported item waypoint chunk version $version")
+        }
+        let kind = r.u32()?
+        if kind > 5 {
+            fail packs.err("item waypoint type $kind")
+        }
+        kind
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn item_waypoint(file: [u8]) -> [u32; 12] fails { packs.Error } {
+    let buf = packs.embedded.plain_gbx(file)?
+    let layout = packs.nodes.layout(buf.view_of())?
+    let models: Vec<packs.nodes.NodeSpan> = []
+    for i in 0..layout.nodes.len() {
+        if layout.nodes[i].class_id == 0x0917_a000 {
+            models.push(layout.nodes[i])
+        }
+    }
+    if models.is_empty() && layout.head.class_id == 0x2e00_2000 {
+        let _ = item_waypoint_type(buf.view_of(), layout)?
+        let common: Vec<packs.nodes.NodeSpan> = []
+        for i in 0..layout.nodes.len() {
+            if layout.nodes[i].class_id == 0x2e02_7000 {
+                common.push(layout.nodes[i])
+            }
+        }
+        if common.is_empty() {
+            for i in 0..layout.nodes.len() {
+                if layout.nodes[i].class_id == 0x0914_5000 {
+                    return IDENTITY
+                }
+            }
+            let edition = false
+            for i in 0..layout.nodes.len() {
+                if layout.nodes[i].class_id == 0x2e02_6000 {
+                    edition = true
+                    break
+                }
+            }
+            if !edition {
+                fail packs.err("item has no supported entity model")
+            }
+            let source_opt: Option<u64> = .None
+            for i in 0..layout.nodes.len() {
+                if layout.nodes[i].class_id == 0x0900_3000 {
+                    source_opt = .Some(layout.nodes[i].start)
+                    break
+                }
+            }
+            let .Some(source_start) = source_opt else {
+                fail packs.err("edition waypoint has no crystal")
+            }
+            let ctx = packs.prefab.Ctx.new(buf.view_of(), layout, "")
+            return match packs.spawn_crystal.spawn(ctx, source_start)? {
+                .Some(p) => p,
+                .None => IDENTITY,
+            }
+        }
+        if common.len() != 1 {
+            fail packs.err("expected one common item entity model")
+        }
+        try {
+            let r = gbx.reader.Reader.new(buf.view_of())
+            r.skip(common[0].start)?
+            if r.u32()? != 0x2e02_7000 {
+                fail packs.err("common item entity chunk")
+            }
+            let version = r.u32()?
+            if version < 4 || version > 6 {
+                fail packs.err("unsupported common item entity version $version")
+            }
+            let ctx = packs.prefab.Ctx.new(buf.view_of(), layout, "")
+            let _ = ctx.noderef(mut r) { c, mut rd, class =>
+                let _ = c.model(mut rd, class)?
+                0u8
+            }?
+            let _ = ctx.noderef(mut r) { c, mut rd, class =>
+                let _ = c.model(mut rd, class)?
+                0u8
+            }?
+            let trigger_pose: [u32; 12] = [0u32; 12]
+            for i in 0..12u64 {
+                trigger_pose[i] = r.u32()?
+            }
+            return trigger_pose
+        } catch {
+            gbx.Error { msg } => fail packs.err(msg),
+            _ => ?,
+        }
+    }
+    if models.len() != 1 {
+        fail packs.err("expected one inline spawn model, found ${models.len()}")
+    }
+    try {
+        let r = gbx.reader.Reader.new(buf.view_of())
+        r.skip(models[0].start)?
+        if r.u32()? != models[0].class_id {
+            fail packs.err("spawn model chunk")
+        }
+        let version = r.u32()?
+        if version > 3 {
+            fail packs.err("spawn model version $version")
+        }
+        let pose: [u32; 12] = [0u32; 12]
+        for i in 0..12u64 {
+            pose[i] = r.u32()?
+        }
+        pose
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+pub fn block_item_waypoint(
+    file: [u8],
+    ground: bool,
+    mobil: [u64; 3],
+) -> (str, Option<[u32; 12]>) fails { packs.Error } {
+    let buf = packs.embedded.plain_gbx(file)?
+    let layout = packs.nodes.layout(buf.view_of())?
+    let node_start_opt: Option<u64> = .None
+    for i in 0..layout.nodes.len() {
+        if layout.nodes[i].class_id == 0x2e02_5000 {
+            node_start_opt = .Some(layout.nodes[i].start)
+            break
+        }
+    }
+    let .Some(node_start) = node_start_opt else {
+        fail packs.err("custom block has no block-item model")
+    }
+    let ctx = packs.prefab.Ctx.new(buf.view_of(), layout, "")
+    let block = packs.custom_block.read(ctx, node_start)?
+    if block.collection != 26 {
+        fail packs.err("custom block archetype collection ${block.collection}")
+    }
+    let pose: Option<[u32; 12]> = .None
+    for i in 0..block.mobils.len() {
+        let m = block.mobils[i]
+        let (is_ground, variant, group, sub) = packs.custom_block.mobil_key(m.id)
+        if is_ground == ground && variant == mobil[0] && group == mobil[1] && sub == mobil[2] {
+            pose = match m.spawn {
+                .Some(sp) => .Some(sp.pose()),
+                .None => match m.crystal {
+                    .Some(source) => packs.spawn_crystal.spawn(ctx, source)?,
+                    .None => .None,
+                },
+            }
+            break
+        }
+    }
+    (block.archetype, pose)
+}

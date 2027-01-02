@@ -1,0 +1,4 @@
+Package {
+    name: "gbx"
+    deps: [Dep { name: "zip", source: .Blood }]
+}

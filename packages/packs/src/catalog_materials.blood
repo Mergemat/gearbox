@@ -1,0 +1,92 @@
+namespace packs.catalog
+
+fn Crawler.crystal_material(
+    mut c: Crawler,
+    path: str,
+) -> [u8; 2] needs { std.sys.Fs } fails { packs.Error } {
+    let key = packs.packs.path_key(path)
+    let mkeys = c.cat.index.materials.keys_view()
+    for i in 0..mkeys.len() {
+        if packs.packs.path_key(mkeys[i]) == key {
+            if c.cat.index.materials.lookup(mkeys[i]) is .Some((surface, gameplay)) {
+                return [surface, gameplay]
+            }
+        }
+    }
+    let buf = c.set.read_path(path)?
+    let head = match packs.unpack.parse_head(buf.view_of()) {
+        .Some(.Ok(h)) => h,
+        .Some(.Err(e)) => fail e,
+        .None => fail packs.err("truncated crystal material $path"),
+    }
+    let ids: packs.material.MaterialIds = match head.class_id {
+        0x09079000 => packs.material.material_ids(buf.view_of())?,
+        0x090fd000 => packs.material.user_material(buf.view_of(), head.body_start)?.ids,
+        class => fail packs.err("crystal material $path class $class"),
+    }
+    c.cat.index.materials.insert(path.clone(), (ids.surface, ids.gameplay))
+    [ids.surface, ids.gameplay]
+}
+
+fn Crawler.material(mut c: Crawler, path: str) needs { std.sys.Fs } {
+    if c.cat.index.materials.contains(path) {
+        return
+    }
+    let res: Result<packs.material.MaterialIds, packs.Error> = try {
+        let b = c.set.read_path(path)?
+        packs.material.material_ids(b.view_of())?
+    }
+    match res {
+        .Ok(packs.material.MaterialIds { surface, gameplay }) => {
+            c.cat.index.materials.insert(path.clone(), (surface, gameplay))
+        },
+        .Err(e) => c.cat.index.errors.push("$path: ${e.msg}"),
+    }
+}
+
+fn Crawler.modifier(mut c: Crawler, path: str) needs { std.sys.Fs } {
+    if c.cat.index.modifiers.contains(path) || !c.seen_modifiers.insert(path.clone()) {
+        return
+    }
+    let res: Result<(), packs.Error> = try {
+        let b = c.set.read_path(path)?
+        let m = packs.material.modifier(b.view_of(), path)?
+        c.store_modifier(path, m)?
+        ()
+    }
+    if res is .Err(e) {
+        c.cat.index.errors.push("$path: ${e.msg}")
+    }
+}
+
+fn Crawler.store_modifier(
+    mut c: Crawler,
+    path: str,
+    source: packs.material.Modifier,
+) -> () needs { std.sys.Fs } fails { packs.Error } {
+    let skinned: Vec<(str, str)> = match source.skin {
+        .Some(skin) => {
+            let b = c.set.read_path(skin)?
+            packs.material.skin_materials(b.view_of())?
+        },
+        .None => source.inline_skinned.clone(),
+    }
+    let modifier = Modifier {
+        skin: source.skin.clone(),
+        folder: source.folder.clone(),
+        skinned,
+    }
+    let replacements: Vec<str> = []
+    for i in 0..modifier.skinned.len() {
+        let (_, mp) = modifier.skinned[i]
+        if packs.material.replacement(mp, modifier.folder, .None, modifier.skinned.view_of()) is .Some(r) {
+            replacements.push(r)
+        }
+    }
+    c.cat.index.modifiers.insert(path.clone(), move modifier)
+    for i in 0..replacements.len() {
+        if c.set.class_of(replacements[i]) is .Some(_) {
+            c.material(replacements[i])
+        }
+    }
+}

@@ -1,0 +1,225 @@
+namespace engine.race.countdown
+
+@derive(Copy, Eq, Show)
+pub struct Window {
+    pub start: u32 = 0,
+    pub epoch: u32 = 0,
+    pub end: u32 = 0,
+}
+
+pub fn Window.start_time(w: Window, rules_start: u32) -> u32 {
+    if rules_start == engine.race.NO_RUN || w.start == engine.race.NO_RUN {
+        engine.race.NO_RUN
+    } else if w.start > rules_start {
+        w.start
+    } else {
+        rules_start
+    }
+}
+
+pub fn Window.contains(w: Window, now: u32, rules_start: u32) -> bool {
+    let start = w.start_time(rules_start)
+    now != engine.race.NO_RUN
+        && start != engine.race.NO_RUN
+        && now >= start
+        && (w.end == engine.race.NO_RUN || w.end < w.start || now < w.end)
+}
+
+@derive(Copy, Eq, Show)
+pub enum ControlPhase {
+    Racing,
+    Countdown,
+    Forced,
+    Locked,
+    Other(u8),
+}
+
+pub fn ControlPhase.from_flags(flags: u32) -> ControlPhase {
+    match flags & 15 {
+        0 => ControlPhase.Racing,
+        1 => ControlPhase.Countdown,
+        2 => ControlPhase.Forced,
+        3 => ControlPhase.Locked,
+        other => ControlPhase.Other(other.to_u8()),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ControlFlags {
+    pub raw: u32 = 0,
+}
+
+pub const CONTROL_FLAGS_CRUISE: ControlFlags = ControlFlags { raw: 65536 }
+pub const CONTROL_FLAGS_VOLUME_CONTACT: ControlFlags = ControlFlags { raw: 131072 }
+pub const CONTROL_FLAGS_VISUAL_A: ControlFlags = ControlFlags { raw: 512 }
+pub const CONTROL_FLAGS_VISUAL_B: ControlFlags = ControlFlags { raw: 2048 }
+pub const CONTROL_FLAGS_VISUAL_C: ControlFlags = ControlFlags { raw: 1024 }
+const PHASE_MASK: u32 = 15
+const RESPAWN_TRANSIENT: u32 = 0xe00
+
+pub fn ControlFlags.new(raw: u32) -> ControlFlags { ControlFlags { raw } }
+
+pub fn ControlFlags.contains(c: ControlFlags, flag: ControlFlags) -> bool {
+    (c.raw & flag.raw) == flag.raw
+}
+
+pub fn ControlFlags.set(mut c: ControlFlags, flag: ControlFlags, enabled: bool) {
+    if enabled {
+        c.raw = c.raw | flag.raw
+    } else {
+        c.raw = c.raw & (flag.raw ^ std.u32.MAX)
+    }
+}
+
+pub fn ControlFlags.phase_code(c: ControlFlags) -> u32 {
+    c.raw & PHASE_MASK
+}
+
+pub fn ControlFlags.phase(c: ControlFlags) -> ControlPhase {
+    ControlPhase.from_flags(c.raw)
+}
+
+pub fn ControlFlags.forced(c: ControlFlags) -> ControlFlags {
+    let mask = (PHASE_MASK & (2u32 ^ std.u32.MAX)) ^ std.u32.MAX
+    ControlFlags { raw: (c.raw & mask) | 2 }
+}
+
+pub fn ControlFlags.locked(c: ControlFlags) -> ControlFlags {
+    ControlFlags { raw: (c.raw & (PHASE_MASK ^ std.u32.MAX)) | 3 }
+}
+
+pub fn ControlFlags.countdown(c: ControlFlags) -> ControlFlags {
+    let mask = (PHASE_MASK & (1u32 ^ std.u32.MAX)) ^ std.u32.MAX
+    ControlFlags { raw: (c.raw & mask) | 1 }
+}
+
+pub fn ControlFlags.racing(c: ControlFlags) -> ControlFlags {
+    ControlFlags { raw: c.raw & (PHASE_MASK ^ std.u32.MAX) }
+}
+
+pub fn ControlFlags.after_reset(c: ControlFlags) -> ControlFlags {
+    ControlFlags { raw: c.raw & (RESPAWN_TRANSIENT ^ std.u32.MAX) }
+}
+
+@derive(Copy, Eq, Show)
+pub struct RaceClock {
+    pub start: u32 = 0,
+    pub race_ms: i32 = 0,
+}
+
+pub fn RaceClock.new(input_start: i32) -> RaceClock {
+    let race_ms = if input_start < -20 { input_start } else { -20 }
+    let abs_ms = if race_ms < 0 { (-(race_ms.to_i64())).to_u32() } else { race_ms.to_u32() }
+    RaceClock { start: engine.race.EPOCH_MS + abs_ms, race_ms }
+}
+
+pub fn RaceClock.now(c: RaceClock) -> Option<u32> {
+    let sum = c.start.to_i64() + c.race_ms.to_i64()
+    if sum < 0 || sum > std.u32.MAX.to_i64() {
+        .None
+    } else {
+        .Some(sum.to_u32())
+    }
+}
+
+@overflow(wrap)
+pub fn update_step(
+    mut racer: engine.race.Racer,
+    mut vehicle: engine.vehicle.Vehicle,
+    rules_start: u32,
+    now: u32,
+) -> Option<u32> {
+    let player = racer.player
+    if player.spawned_at == engine.race.NO_RUN {
+        return .None
+    }
+    let window = Window { start: player.race_start, epoch: player.spawned_at, end: player.window_end }
+    let start = window.start_time(rules_start)
+    vehicle.race_start = start
+    let cf = ControlFlags.new(vehicle.control_flags)
+    let phase = cf.phase()
+    if vehicle.control_entity != engine.race.NO_RUN {
+        if phase != ControlPhase.Locked {
+            vehicle.control_flags = cf.forced().raw
+        }
+        return .None
+    }
+    if phase == ControlPhase.Forced {
+        return .None
+    }
+    let racing = window.contains(now, rules_start) && window.epoch != engine.race.NO_RUN && window.epoch == window.start
+    let waiting = now < vehicle.frozen_until && vehicle.frozen_until != engine.race.NO_RUN
+    if !racing {
+        if !waiting && (start == engine.race.NO_RUN || (now + 10u32) < start) && player.landmark != engine.race.NO_RUN {
+            return .Some(player.landmark)
+        }
+        vehicle.control_flags = ControlFlags.new(vehicle.control_flags).countdown().raw
+        return .None
+    }
+    if racer.controller is .Some(ctrl) {
+        vehicle.control_flags = ControlFlags.new(vehicle.control_flags).racing().raw
+        let count = ctrl.start_adjustments & 3
+        let history = player.input_history()
+        let threshold = (count.to_u32() + 1u32) * 5000u32 + vehicle.race_start
+        if count < 3 && now >= threshold && !history[1].same(history[0]) {
+            let c = ctrl
+            let _ = engine.race.start_adjustment(player, mut vehicle, mut c)
+            racer.controller = .Some(c)
+        }
+    } else {
+        vehicle.control_flags = ControlFlags.new(vehicle.control_flags).countdown().raw
+    }
+    .None
+}
+
+@overflow(wrap)
+pub fn update(
+    mut racer: engine.race.Racer,
+    mut vehicle: engine.vehicle.Vehicle,
+    rules_start: u32,
+    now: u32,
+    respawn: |mut engine.vehicle.Vehicle, u32| -> (),
+) {
+    let player = racer.player
+    if player.spawned_at == engine.race.NO_RUN {
+        return
+    }
+    let window = Window { start: player.race_start, epoch: player.spawned_at, end: player.window_end }
+    let start = window.start_time(rules_start)
+    vehicle.race_start = start
+    let cf = ControlFlags.new(vehicle.control_flags)
+    let phase = cf.phase()
+    if vehicle.control_entity != engine.race.NO_RUN {
+        if phase != ControlPhase.Locked {
+            vehicle.control_flags = cf.forced().raw
+        }
+        return
+    }
+    if phase == ControlPhase.Forced {
+        return
+    }
+    let racing = window.contains(now, rules_start) && window.epoch != engine.race.NO_RUN && window.epoch == window.start
+    let waiting = now < vehicle.frozen_until && vehicle.frozen_until != engine.race.NO_RUN
+    if !racing {
+        if !waiting && (start == engine.race.NO_RUN || (now + 10u32) < start) && player.landmark != engine.race.NO_RUN {
+            let sequence = vehicle.respawn_sequence
+            respawn(mut vehicle, player.landmark)
+            vehicle.respawn_sequence = sequence
+        }
+        vehicle.control_flags = ControlFlags.new(vehicle.control_flags).countdown().raw
+        return
+    }
+    if racer.controller is .Some(ctrl) {
+        vehicle.control_flags = ControlFlags.new(vehicle.control_flags).racing().raw
+        let count = ctrl.start_adjustments & 3
+        let history = player.input_history()
+        let threshold = (count.to_u32() + 1u32) * 5000u32 + vehicle.race_start
+        if count < 3 && now >= threshold && !history[1].same(history[0]) {
+            let c = ctrl
+            let _ = engine.race.start_adjustment(player, mut vehicle, mut c)
+            racer.controller = .Some(c)
+        }
+    } else {
+        vehicle.control_flags = ControlFlags.new(vehicle.control_flags).countdown().raw
+    }
+}

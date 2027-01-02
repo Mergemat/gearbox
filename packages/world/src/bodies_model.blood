@@ -1,0 +1,121 @@
+namespace world.bodies
+
+const DEFAULT_SUBSTEP_DISTANCE: f32 = 0.3
+const UNIT_INERTIA: f32 = 0.23873241
+
+fn build_curve(segments: [(u8, u8, u32)]) -> engine.dyna.kinematic.MotionCurve {
+    let out: Vec<engine.dyna.kinematic.Segment> = Vec.with_capacity(segments.len())
+    for (kind, reversed, duration) in segments {
+        out.push(engine.dyna.kinematic.Segment {
+            easing: engine.dyna.kinematic.Easing.from_code(kind),
+            reversed,
+            duration,
+        })
+    }
+    engine.dyna.kinematic.MotionCurve { segments: out, cached_duration: 0 }
+}
+
+pub fn build_animation(archive: packs.map_model.Animation) -> engine.dyna.kinematic.KinematicModel fails { world.Error } {
+    if archive.trans_axis >= 3 || archive.rot_axis >= 3 {
+        fail world.Error.new("invalid kinematic axis")
+    }
+    engine.dyna.kinematic.KinematicModel {
+        translation: build_curve(archive.translation.view_of()),
+        translation_axis: archive.trans_axis,
+        translation_start: archive.trans_range[0],
+        translation_end: archive.trans_range[1],
+        rotation: build_curve(archive.rotation.view_of()),
+        rotation_axis: archive.rot_axis,
+        rotation_start: archive.rot_range[0],
+        rotation_end: archive.rot_range[1],
+    }
+}
+
+pub fn validate_bounds(shapes: [engine.static_world.Shape], shape_id: u32) fails { world.Error } {
+    let idx = shape_id.to_u64()
+    if idx >= shapes.len() {
+        fail world.Error.new("missing map body shape")
+    }
+    if shapes[idx].geometry is .Compound(comp) {
+        for ch in comp.children {
+            let .Shared(sid) = ch else {
+                fail world.Error.new("non-map compound child")
+            }
+            let cidx = sid.raw.to_u64()
+            if cidx >= shapes.len() {
+                fail world.Error.new("missing compound child")
+            }
+            if shapes[cidx].geometry is .Compound(_) {
+                fail world.Error.new("nested compound body bounds")
+            }
+        }
+    }
+}
+
+fn archive_bounds(mut shapes: Vec<engine.static_world.Shape>, shape_id: u32) -> engine.math.Aabb {
+    let idx = shape_id.to_u64()
+    match shapes[idx].geometry {
+        .Mesh(mesh) => {
+            if mesh.vertices.is_empty() {
+                return engine.math.Aabb.new(engine.math.VEC3_ZERO, engine.math.Vec3.new(-1.0, -1.0, -1.0))
+            }
+            let lo = mesh.vertices[0]
+            let hi = lo
+            for i in 1..mesh.vertices.len() {
+                let v = mesh.vertices[i]
+                let lx = if lo.x > v.x { v.x } else { lo.x }
+                let ly = if lo.y > v.y { v.y } else { lo.y }
+                let lz = if lo.z > v.z { v.z } else { lo.z }
+                let hx = if v.x > hi.x { v.x } else { hi.x }
+                let hy = if v.y > hi.y { v.y } else { hi.y }
+                let hz = if v.z > hi.z { v.z } else { hi.z }
+                lo = engine.math.Vec3.new(lx, ly, lz)
+                hi = engine.math.Vec3.new(hx, hy, hz)
+            }
+            engine.math.Aabb.new(hi.add(lo).scale(0.5), hi.sub(lo).scale(0.5))
+        },
+        .Convex(hull) => hull.bounds,
+        .Compound(_) => {
+            let w = engine.world.World {}
+            w.statics.shapes = std.mem.replace(mut shapes, [])
+            let st = engine.world.State {}
+            let b = engine.shape.local_box(w, st, engine.ids.ShapeId.Shared(engine.ids.SharedShapeId { raw: shape_id }))
+            shapes = move w.statics.shapes
+            b
+        },
+    }
+}
+
+pub fn build_body(
+    mut shapes: Vec<engine.static_world.Shape>,
+    shape_id: u32,
+    mass: f32,
+    cloned: bool,
+) -> engine.dyna.DynaModel fails { world.Error } {
+    let model = engine.dyna.DynaModel {
+        mass: 1.0,
+        inverse_inertia_matrix: engine.math.Mat3.diagonal(engine.math.Vec3.new(UNIT_INERTIA, UNIT_INERTIA, UNIT_INERTIA)),
+        max_angular_velocity: 10000.0,
+        externally_simulated: 1,
+        substep_distance: DEFAULT_SUBSTEP_DISTANCE,
+        kind: 1,
+        ..engine.dyna.DYNA_MODEL_DEFAULT
+    }
+    validate_bounds(shapes.view_of(), shape_id)?
+    if cloned {
+        return model
+    }
+    let bounds = archive_bounds(mut shapes, shape_id)
+    let doubled = bounds.half.add(bounds.half)
+    let square = engine.math.Vec3.new(doubled.x * doubled.x, doubled.y * doubled.y, doubled.z * doubled.z)
+    let scale = (1.0 / mass) * 12.0
+    model.mass = mass
+    model.center_x = bounds.center.x
+    model.center_y = bounds.center.y
+    model.center_z = bounds.center.z
+    model.inverse_inertia_matrix.rows[0].x = scale / (square.y + square.z)
+    model.inverse_inertia_matrix.rows[1].y = scale / (square.x + square.z)
+    model.inverse_inertia_matrix.rows[2].z = scale / (square.x + square.y)
+    model.externally_simulated = 0
+    model
+}

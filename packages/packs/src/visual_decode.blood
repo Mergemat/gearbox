@@ -1,0 +1,1153 @@
+namespace packs.visual
+
+const HEX_LOWER: [u8; 16] = [
+    0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37,
+    0x38, 0x39, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66,
+]
+
+fn vis_hex_u32(v: u32) -> str {
+    if v == 0 {
+        return "0x0"
+    }
+    let digits: Vec<u8> = []
+    let x = v
+    while x != 0 {
+        digits.push(HEX_LOWER[(x & 0xF).to_u64()])
+        x = x >> 4
+    }
+    let out = Vec.with_capacity<u8>(2 + digits.len())
+    out.push(0x30u8)
+    out.push(0x78u8)
+    let i = digits.len()
+    while i > 0 {
+        i = i - 1
+        out.push(digits[i])
+    }
+    out.into_str_lossy()
+}
+
+fn vis_hex_u32_pad8(v: u32) -> str {
+    let out = Vec.with_capacity<u8>(10)
+    out.push(0x30u8)
+    out.push(0x78u8)
+    let shift: u32 = 28
+    for _ in 0..8u64 {
+        out.push(HEX_LOWER[((v >> shift) & 0xF).to_u64()])
+        if shift >= 4 {
+            shift = shift - 4
+        }
+    }
+    out.into_str_lossy()
+}
+
+fn vis_cursor(b: [u8], p: u64) -> gbx.reader.Reader fails { packs.Error } {
+    try {
+        let r = gbx.reader.Reader.new(b)
+        r.skip(p)?
+        r
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+}
+
+fn vis_chunk(ctx: packs.prefab.Ctx, start: u64, id: u32) -> u64 fails { packs.Error } {
+    let end_opt: Option<u64> = .None
+    for i in 0..ctx.layout.nodes.len() {
+        if ctx.layout.nodes[i].start == start {
+            end_opt = ctx.layout.nodes[i].end
+            break
+        }
+    }
+    let .Some(end) = end_opt else {
+        fail packs.err("node without end")
+    }
+    if start > end || end > ctx.buf.len() {
+        fail packs.err("node bounds")
+    }
+    let slice = ctx.buf[start..end]
+    if slice.len() >= 4 {
+        let b0 = (id & 0xFF).to_u8()
+        let b1 = ((id >> 8) & 0xFF).to_u8()
+        let b2 = ((id >> 16) & 0xFF).to_u8()
+        let b3 = ((id >> 24) & 0xFF).to_u8()
+        let limit = slice.len() - 4
+        let p: u64 = 0
+        while p <= limit {
+            if slice[p] == b0 && slice[p + 1] == b1 && slice[p + 2] == b2 && slice[p + 3] == b3 {
+                return start + p + 4
+            }
+            p = p + 1
+        }
+    }
+    fail packs.err("chunk ${vis_hex_u32(id)} absent")
+}
+
+fn vis_node(ctx: packs.prefab.Ctx, index: u32) -> packs.nodes.NodeSpan fails { packs.Error } {
+    for i in 0..ctx.layout.nodes.len() {
+        if ctx.layout.nodes[i].index == index {
+            return ctx.layout.nodes[i]
+        }
+    }
+    fail packs.err("node $index absent")
+}
+
+fn vis_reference(
+    ctx: packs.prefab.Ctx,
+    mut r: gbx.reader.Reader,
+) -> packs.prefab.NodeLink<u64> fails { packs.Error } {
+    ctx.noderef(mut r) { c, mut rd, class =>
+        let start = rd.pos()
+        if class == 0x09159000 || class == 0x09144000 || class == 0x09145000 {
+            let _ = c.model(mut rd, class)?
+        } else {
+            c.skip_node(mut rd)?
+        }
+        start
+    }?
+}
+
+fn resolve_start(ctx: packs.prefab.Ctx, r: packs.prefab.NodeLink<u64>) -> u64 fails { packs.Error } {
+    match r {
+        .Inline(p) => p,
+        .Earlier(i) => vis_node(ctx, i)?.start,
+        _ => fail packs.err("external/null vertex stream"),
+    }
+}
+
+fn packed_comp(v: u32, shift: u32) -> f32 {
+    let raw = ((v >> shift) & 1023u32).to_i32()
+    let signed = if raw >= 512 { raw - 1024 } else { raw }
+    signed.to_f32() / 511.0
+}
+
+fn packed_vec3(v: u32) -> [f32; 3] {
+    [packed_comp(v, 0), packed_comp(v, 10), packed_comp(v, 20)]
+}
+
+fn unpack_rgba(v: u32) -> [f32; 4] {
+    [
+        ((v >> 16) & 255).to_f32() / 255.0,
+        ((v >> 8) & 255).to_f32() / 255.0,
+        (v & 255).to_f32() / 255.0,
+        (v >> 24).to_f32() / 255.0,
+    ]
+}
+
+@overflow(wrap)
+fn wrap_add_u16(a: u16, b: u16) -> u16 {
+    a + b
+}
+
+fn prepend_loc(mut chain: Vec<packs.assets.Loc>, loc: packs.assets.Loc) {
+    let out = Vec.with_capacity<packs.assets.Loc>(chain.len() + 1)
+    out.push(loc)
+    for i in 0..chain.len() {
+        out.push(chain[i])
+    }
+    chain = move out
+}
+
+fn vis_stream(
+    ctx: packs.prefab.Ctx,
+    start: u64,
+    mut mesh: Mesh,
+    depth: u64,
+) fails { packs.Error } {
+    if depth >= 16 {
+        fail packs.err("shared stream recursion")
+    }
+    let r = vis_cursor(ctx.buf.view_of(), start)?
+    let count = packs.vertex.header(mut r)?
+    let shared = vis_reference(ctx, mut r)?
+    if !(shared is .Null) {
+        let target = resolve_start(ctx, shared)?
+        vis_stream(ctx, target, mut mesh, depth + 1)?
+        return
+    }
+    let decls = packs.vertex.declarations(mut r, count)?
+    try {
+        for di in 0..decls.len() {
+            let (semantic, ty, bytes) = decls[di]
+            if semantic == 4 && ty == 5 {
+                let ji = Vec.with_capacity<[u8; 4]>(count)
+                for _ in 0..count {
+                    let w = r.u32()?
+                    ji.push([
+                        (w & 0xFF).to_u8(),
+                        ((w >> 8) & 0xFF).to_u8(),
+                        ((w >> 16) & 0xFF).to_u8(),
+                        ((w >> 24) & 0xFF).to_u8(),
+                    ])
+                }
+                mesh.joint_indices = move ji
+            } else if semantic == 3 && ty == 1 {
+                let bw = Vec.with_capacity<[f32; 2]>(count)
+                for _ in 0..count {
+                    let a = r.f32()?
+                    let b = r.f32()?
+                    bw.push([a, b])
+                }
+                mesh.blend_weights = move bw
+            } else if semantic == 0 && ty == 2 {
+                let pos = Vec.with_capacity<[f32; 3]>(count)
+                for _ in 0..count {
+                    pos.push(r.vec3()?)
+                }
+                mesh.positions = move pos
+            } else if ((semantic == 5 || semantic == 6) && (ty == 2 || ty == 14))
+                || (semantic >= 18 && semantic <= 21 && ty == 14)
+            {
+                let vals = Vec.with_capacity<[f32; 3]>(count)
+                for _ in 0..count {
+                    vals.push(packed_vec3(r.u32()?))
+                }
+                if semantic == 5 {
+                    mesh.normals = move vals
+                } else if semantic == 18 {
+                    mesh.tangent_u = move vals
+                } else if semantic == 20 {
+                    mesh.tangent_v = move vals
+                }
+            } else if semantic >= 10 && semantic <= 17 && ty == 1 {
+                let channel = (semantic - 10).to_u64()
+                while mesh.uvs.len() <= channel {
+                    mesh.uvs.push([])
+                }
+                let uvs = Vec.with_capacity<[f32; 2]>(count)
+                for _ in 0..count {
+                    let u = r.f32()?
+                    let v = r.f32()?
+                    uvs.push([u, v])
+                }
+                mesh.uvs[channel] = move uvs
+            } else if (semantic == 8 || semantic == 9 || semantic == 22) && ty == 4 {
+                let channel: u64 = if semantic == 8 {
+                    0
+                } else if semantic == 9 {
+                    1
+                } else {
+                    2
+                }
+                while mesh.colors.len() <= channel {
+                    mesh.colors.push([])
+                }
+                let cols = Vec.with_capacity<[f32; 4]>(count)
+                for _ in 0..count {
+                    cols.push(unpack_rgba(r.u32()?))
+                }
+                mesh.colors[channel] = move cols
+            } else {
+                r.skip(bytes)?
+            }
+        }
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+    }
+}
+
+fn vis_visual(ctx: packs.prefab.Ctx, start: u64) -> Mesh fails { packs.Error } {
+    let mesh = Mesh.default()
+    let cpos = vis_chunk(ctx, start, 0x0900600f)?
+    let r = vis_cursor(ctx.buf.view_of(), cpos)?
+    try {
+        let version = r.u32()?
+        if version < 4 || version > 6 {
+            fail packs.err("visual version $version")
+        }
+        let flags = r.u32()?
+        let uv_count = r.len()?
+        let count = r.len()?
+        let streams = r.len()?
+        for _ in 0..streams {
+            let s = vis_reference(ctx, mut r)?
+            let st = resolve_start(ctx, s)?
+            vis_stream(ctx, st, mut mesh, 0)?
+        }
+        for channel in 0..uv_count {
+            let v = r.u32()?
+            let uv_flags: u32 = if v >= 3 {
+                if r.len()? != count {
+                    fail packs.err("UV count")
+                }
+                r.u32()?
+            } else {
+                0
+            }
+            let values = Vec.with_capacity<[f32; 2]>(count)
+            for _ in 0..count {
+                let u = r.f32()?
+                let vv = r.f32()?
+                values.push([u, vv])
+                if v == 1 {
+                    r.skip(4)?
+                }
+                if v == 2 {
+                    r.skip(8)?
+                }
+            }
+            if v >= 3 {
+                r.skip(count * (uv_flags & 255).to_u64() * 4)?
+            }
+            while mesh.uvs.len() <= channel {
+                mesh.uvs.push([])
+            }
+            mesh.uvs[channel] = move values
+        }
+        if (flags & 7) != 0 {
+            let skin_version = 2 + version
+            let _ = r.bool32()?
+            let _ = r.u32()?
+            if skin_version >= 5 {
+                if r.bool32()? {
+                    fail packs.err("unsupported skin deformation")
+                }
+                let _ = r.bool32()?
+            }
+            let bones = r.len()?
+            if skin_version == 2 {
+                let n = r.len()?
+                r.skip(n * 48)?
+            }
+            for _ in 0..bones {
+                let (raw, name) = packs.crystal.id(mut r)?
+                let bname: str = match name {
+                    .Some(s) => s,
+                    .None => "bone-id-${vis_hex_u32(raw)}",
+                }
+                mesh.skin_bones.push(bname)
+            }
+            if skin_version != 3 {
+                let n = r.len()?
+                r.skip(n * 4)?
+            }
+        }
+        if streams == 0 {
+            let vpos = vis_chunk(ctx, start, 0x0902c004)?
+            let vr = vis_cursor(ctx.buf.view_of(), vpos)?
+            let has_normals = (flags & 0x200) == 0 || (flags & 0x20) != 0
+            let has_colors = (flags & 0x200) == 0 || (flags & 0x40) != 0
+            for _ in 0..count {
+                mesh.positions.push(vr.vec3()?)
+                if has_normals {
+                    let n = if (flags & 0x80) != 0 {
+                        packed_vec3(vr.u32()?)
+                    } else {
+                        vr.vec3()?
+                    }
+                    mesh.normals.push(n)
+                }
+                if has_colors {
+                    if mesh.colors.is_empty() {
+                        mesh.colors.push([])
+                    }
+                    let col = if (flags & 0x100) != 0 {
+                        unpack_rgba(vr.u32()?)
+                    } else {
+                        let c0 = vr.f32()?
+                        let c1 = vr.f32()?
+                        let c2 = vr.f32()?
+                        let c3 = vr.f32()?
+                        [c0, c1, c2, c3]
+                    }
+                    mesh.colors[0].push(col)
+                }
+            }
+            // tangent_u
+            let nu = vr.len()?
+            if nu != 0 && nu != count {
+                fail packs.err("tangent count")
+            }
+            for _ in 0..nu {
+                let t = if (flags & 0x80) != 0 { packed_vec3(vr.u32()?) } else { vr.vec3()? }
+                mesh.tangent_u.push(t)
+            }
+            // tangent_v
+            let nv = vr.len()?
+            if nv != 0 && nv != count {
+                fail packs.err("tangent count")
+            }
+            for _ in 0..nv {
+                let t = if (flags & 0x80) != 0 { packed_vec3(vr.u32()?) } else { vr.vec3()? }
+                mesh.tangent_v.push(t)
+            }
+        }
+        if mesh.positions.len() != count {
+            fail packs.err("visual/vertex count ${mesh.positions.len()} != $count")
+        }
+        let idx_bytes = packs.nodes.visual_indices(ctx.buf.view_of(), ctx.layout.nodes.view_of(), start)?
+        let ir = gbx.reader.Reader.new(idx_bytes)
+        if !ir.bool32()? {
+            fail packs.err("visual without index buffer")
+        }
+        let kind = ir.u32()?
+        if kind != 0x09057000 && kind != 0x09057001 {
+            fail packs.err("index chunk ${vis_hex_u32(kind)}")
+        }
+        let _ = ir.u32()?
+        let last: u16 = 0
+        let idx_len = ir.len()?
+        for _ in 0..idx_len {
+            let value = ir.u16()?
+            last = if kind == 0x09057001 { wrap_add_u16(last, value) } else { value }
+            mesh.indices.push(last.to_u32())
+        }
+        if (mesh.indices.len() % 3) != 0 {
+            fail packs.err("invalid visual indices")
+        }
+        for i in 0..mesh.indices.len() {
+            if mesh.indices[i].to_u64() >= count {
+                fail packs.err("invalid visual indices")
+            }
+        }
+        if (flags & 7) != 0 {
+            mesh.name = "bind-pose skin flags ${flags & 7}"
+        }
+        mesh
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn copy_diags(src: [Diagnostic], begin: u64) -> Vec<Diagnostic> {
+    let out = Vec.with_capacity<Diagnostic>(src.len() - begin)
+    for i in begin..src.len() {
+        out.push(src[i].clone())
+    }
+    out
+}
+
+fn VisualCache.solid(
+    mut c: VisualCache,
+    ctx: packs.prefab.Ctx,
+    start: u64,
+) -> Vec<Part> needs { std.sys.Fs } fails { packs.Error } {
+    let key = "${norm(ctx.path)}#solid$start"
+    if c.decoded.lookup(key) is .Some(cached) {
+        for i in 0..cached.diagnostics.len() {
+            c.diagnostics.push(cached.diagnostics[i].clone())
+        }
+        match cached.result {
+            .Ok(parts) => return parts,
+            .Err(msg) => fail packs.err(msg),
+        }
+    }
+    let begin = c.diagnostics.len()
+    let res = try c.solid_inner(ctx, start)
+    let diags = copy_diags(c.diagnostics.view_of(), begin)
+    match res {
+        .Ok(parts) => {
+            c.decoded.insert(key, Decoded { result: .Ok(parts.clone()), diagnostics: diags })
+            parts
+        },
+        .Err(e) => {
+            c.decoded.insert(key, Decoded { result: .Err(e.msg.clone()), diagnostics: diags })
+            fail e
+        },
+    }
+}
+
+fn VisualCache.solid_inner(
+    mut c: VisualCache,
+    ctx: packs.prefab.Ctx,
+    start: u64,
+) -> Vec<Part> needs { std.sys.Fs } fails { packs.Error } {
+    let r = vis_cursor(ctx.buf.view_of(), start)?
+    try {
+        if r.u32()? != 0x090bb000 {
+            fail packs.err("Solid2 chunk")
+        }
+        let version = r.u32()?
+        if version < 6 || version > 34 {
+            fail packs.err("Solid2 version $version")
+        }
+        let _ = packs.crystal.id(mut r)?
+        let geoms: Vec<(u32, u32, u32)> = []
+        let n_geoms = r.len()?
+        for _ in 0..n_geoms {
+            let vi = r.u32()?
+            let mi = r.u32()?
+            let _ = r.u32()?
+            let lod = r.u32()?
+            if version >= 32 {
+                let _ = r.u32()?
+            }
+            geoms.push((vi, mi, lod))
+        }
+        if r.u32()? != 10 {
+            fail packs.err("visual array version")
+        }
+        let visuals: Vec<u64> = []
+        let n_vis = r.len()?
+        for _ in 0..n_vis {
+            let v = vis_reference(ctx, mut r)?
+            visuals.push(resolve_start(ctx, v)?)
+        }
+        let material_names: Vec<Option<str>> = []
+        let n_mnames = r.len()?
+        for _ in 0..n_mnames {
+            let (_, mname) = packs.crystal.id(mut r)?
+            material_names.push(mname)
+        }
+        let custom: u64 = if version >= 29 { r.len()? } else { 0 }
+        let materials: Vec<u64> = []
+        if custom == 0 {
+            if r.u32()? != 10 {
+                fail packs.err("material array version")
+            }
+            let n_mats = r.len()?
+            for _ in 0..n_mats {
+                let m = vis_reference(ctx, mut r)?
+                materials.push(c.material_ref(ctx, m)?)
+            }
+        }
+        let global_joints: Vec<str> = []
+        if version >= 29 && (custom > 0 || (materials.is_empty() && !material_names.is_empty())) {
+            let cmats = packs.solid.custom_materials(ctx, mut r, version, custom)?
+            for i in 0..cmats.len() {
+                materials.push(c.material_ref(ctx, cmats[i].clone())?)
+            }
+            let n_joints = r.len()?
+            for _ in 0..n_joints {
+                let (raw, name) = packs.crystal.id(mut r)?
+                let jname: str = match name {
+                    .Some(s) => s,
+                    .None => if raw == std.u32.MAX { "" } else { "bone-id-${vis_hex_u32(raw)}" },
+                }
+                global_joints.push(jname)
+            }
+        }
+        if materials.is_empty() && !material_names.is_empty() {
+            for i in 0..material_names.len() {
+                let .Some(nm) = material_names[i] else {
+                    fail packs.err("named material $i uses unresolved lookback")
+                }
+                materials.push(c.named_material(nm))
+            }
+        }
+        let out: Vec<Part> = []
+        for gi in 0..geoms.len() {
+            let (vi, mi, lod) = geoms[gi]
+            if lod != 0 && (lod & 1) == 0 {
+                continue
+            }
+            if mi.to_u64() >= materials.len() {
+                fail packs.err("material slot $mi/${materials.len()}")
+            }
+            let material = materials[mi.to_u64()]
+            if vi.to_u64() >= visuals.len() {
+                fail packs.err("visual index")
+            }
+            let mesh = vis_visual(ctx, visuals[vi.to_u64()])?
+            if mesh.indices.is_empty() {
+                continue
+            }
+            if mesh.skin_bones.is_empty() {
+                mesh.skin_bones = global_joints.clone()
+            }
+            if !mesh.blend_weights.is_empty() {
+                c.report("skinning", ctx.path, "weighted skin retained in bind pose")
+            }
+            mesh.name = "${ctx.path}#visual$vi/material$mi"
+            mesh.submeshes.push(Submesh {
+                first_index: 0,
+                index_count: mesh.indices.len().to_u32(),
+                material,
+                lod_mask: lod,
+            })
+            let mesh_id = c.meshes.len()
+            c.meshes.push(move mesh)
+            out.push(Part { mesh: mesh_id, chain: [] })
+        }
+        out
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}
+
+fn VisualCache.mesh_ref(
+    mut c: VisualCache,
+    ctx: packs.prefab.Ctx,
+    m: packs.prefab.NodeLink<u64>,
+    depth: u64,
+) -> Vec<Part> needs { std.sys.Fs } fails { packs.Error } {
+    match m {
+        .Null => [],
+        .External(p) => c.file_parts(p, 0, depth + 1)?,
+        other => c.solid(ctx, resolve_start(ctx, other)?)?,
+    }
+}
+
+fn VisualCache.at(
+    mut c: VisualCache,
+    ctx: packs.prefab.Ctx,
+    start: u64,
+    class: u32,
+    variant: u64,
+    depth: u64,
+) -> Vec<Part> needs { std.sys.Fs } fails { packs.Error } {
+    if depth >= 64 {
+        fail packs.err("model recursion limit")
+    }
+    match class {
+        0x090bb000 => c.solid(ctx, start)?,
+        0x09159000 => {
+            let r = vis_cursor(ctx.buf.view_of(), start)?
+            let so = ctx.static_object(mut r)?
+            c.mesh_ref(ctx, so.mesh, depth)?
+        },
+        0x09144000 => {
+            let r = vis_cursor(ctx.buf.view_of(), start)?
+            try {
+                let _ = r.u32()?
+                r.skip(8)?
+            } catch {
+                gbx.Error { msg } => fail packs.err(msg),
+            }
+            let m = vis_reference(ctx, mut r)?
+            c.mesh_ref(ctx, m, depth)?
+        },
+        0x09145000 => {
+            let r = vis_cursor(ctx.buf.view_of(), start)?
+            let p = ctx.prefab(mut r)?
+            let out: Vec<Part> = []
+            for ei in 0..p.ents.len() {
+                let e = p.ents[ei].clone()
+                let loc = packs.assets.Loc { rotation: e.rotation, position: e.position }
+                let skip = false
+                let res: Result<Vec<Part>, packs.Error> = match move e.model {
+                    .External(ep) => try c.file_parts(ep, 0, depth + 1),
+                    .Earlier(idx) => {
+                        match try vis_node(ctx, idx) {
+                            .Ok(n) => try c.at(ctx, n.start, n.class_id, 0, depth + 1),
+                            .Err(err) => .Err(err),
+                        }
+                    },
+                    .Inline(.StaticObject(so)) => try c.mesh_ref(ctx, so.mesh, depth + 1),
+                    .Inline(.Prefab(bp)) => try c.prefab_value(ctx, move bp.into_inner(), depth + 1),
+                    .Inline(.DynaObject(d)) => try c.mesh_ref(ctx, d.mesh, depth + 1),
+                    .Inline(.Other(oc)) => {
+                        if oc != 0x09051000 && oc != 0x09003000 && oc != 0x2f086000 {
+                            skip = true
+                            .Ok([])
+                        } else {
+                            .Err(packs.err("prefab entity visual class unsupported"))
+                        }
+                    },
+                    .Null
+                    | .Inline(.Kinematic(_))
+                    | .Inline(.Trigger { .. })
+                    | .Inline(.Surface(_)) => {
+                        skip = true
+                        .Ok([])
+                    },
+                }
+                if skip {
+                    continue
+                }
+                match res {
+                    .Ok(parts) => {
+                        for pi in 0..parts.len() {
+                            let part = parts[pi].clone()
+                            prepend_loc(mut part.chain, loc)
+                            out.push(move part)
+                        }
+                    },
+                    .Err(error) => {
+                        c.report("prefab", "${ctx.path}:${e.name}", error.msg)
+                    },
+                }
+            }
+            out
+        },
+        0x2f0bc000 => {
+            let r = vis_cursor(ctx.buf.view_of(), start)?
+            try {
+                let version = r.u32()?
+                if version > 1 {
+                    fail packs.err("item variant version $version")
+                }
+                let n = r.len()?
+                let sel_idx: u64 = if variant < n { variant } else { 0 }
+                let selected: Option<packs.prefab.NodeLink<u64>> = .None
+                for i in 0..n {
+                    let n_kv = r.len()?
+                    for _ in 0..n_kv {
+                        let _ = r.string()?
+                        let _ = r.string()?
+                    }
+                    let m = vis_reference(ctx, mut r)?
+                    if i == sel_idx {
+                        selected = .Some(m)
+                    }
+                    if version >= 1 {
+                        let _ = r.u32()?
+                    }
+                }
+                let .Some(sel) = selected else {
+                    fail packs.err("item variant")
+                }
+                c.model_ref(ctx, sel, depth)?
+            } catch {
+                gbx.Error { msg } => fail packs.err(msg),
+                _ => ?,
+            }
+        },
+        0x09003000 => c.crystal(ctx, start)?,
+        0x2f086000 => c.tree(ctx)?,
+        0x0915c000 | 0x09160000 => [],
+        0x2f0ca000 => {
+            c.report(
+                "animation",
+                ctx.path,
+                "kinematic motion is not evaluated; mesh uses archived prefab transform",
+            )
+            []
+        },
+        _ => fail packs.err("visual model class ${vis_hex_u32_pad8(class)}"),
+    }
+}
+
+fn VisualCache.prefab_value(
+    mut c: VisualCache,
+    ctx: packs.prefab.Ctx,
+    move p: packs.prefab.Prefab,
+    depth: u64,
+) -> Vec<Part> needs { std.sys.Fs } fails { packs.Error } {
+    let out: Vec<Part> = []
+    for ei in 0..p.ents.len() {
+        let e = p.ents[ei].clone()
+        let parts: Vec<Part> = match move e.model {
+            .External(ep) => c.file_parts(ep, 0, depth + 1)?,
+            .Inline(.StaticObject(so)) => c.mesh_ref(ctx, so.mesh, depth + 1)?,
+            .Inline(.Prefab(bp)) => c.prefab_value(ctx, move bp.into_inner(), depth + 1)?,
+            .Inline(.DynaObject(d)) => c.mesh_ref(ctx, d.mesh, depth + 1)?,
+            .Earlier(idx) => {
+                let n = vis_node(ctx, idx)?
+                c.at(ctx, n.start, n.class_id, 0, depth + 1)?
+            },
+            _ => continue,
+        }
+        let loc = packs.assets.Loc { rotation: e.rotation, position: e.position }
+        for pi in 0..parts.len() {
+            let part = parts[pi].clone()
+            prepend_loc(mut part.chain, loc)
+            out.push(move part)
+        }
+    }
+    out
+}
+
+fn VisualCache.model_ref(
+    mut c: VisualCache,
+    ctx: packs.prefab.Ctx,
+    m: packs.prefab.NodeLink<u64>,
+    depth: u64,
+) -> Vec<Part> needs { std.sys.Fs } fails { packs.Error } {
+    match m {
+        .External(p) => c.file_parts(p, 0, depth + 1)?,
+        .Null => [],
+        other => {
+            let start = resolve_start(ctx, other)?
+            let found: Option<u32> = .None
+            for i in 0..ctx.layout.nodes.len() {
+                if ctx.layout.nodes[i].start == start {
+                    found = .Some(ctx.layout.nodes[i].class_id)
+                    break
+                }
+            }
+            let .Some(cid) = found else {
+                fail packs.err("model node")
+            }
+            c.at(ctx, start, cid, 0, depth + 1)?
+        },
+    }
+}
+
+fn VisualCache.file_parts(
+    mut c: VisualCache,
+    path: str,
+    variant: u64,
+    depth: u64,
+) -> Vec<Part> needs { std.sys.Fs } fails { packs.Error } {
+    let key = "${norm(path)}#variant$variant"
+    if c.decoded.lookup(key) is .Some(cached) {
+        for i in 0..cached.diagnostics.len() {
+            c.diagnostics.push(cached.diagnostics[i].clone())
+        }
+        match cached.result {
+            .Ok(parts) => return parts,
+            .Err(msg) => fail packs.err(msg),
+        }
+    }
+    if depth >= 64 {
+        fail packs.err("file recursion limit")
+    }
+    let begin = c.diagnostics.len()
+    let res = try c.file_parts_inner(path, variant, depth)
+    let diags = copy_diags(c.diagnostics.view_of(), begin)
+    match res {
+        .Ok(parts) => {
+            c.decoded.insert(key, Decoded { result: .Ok(parts.clone()), diagnostics: diags })
+            parts
+        },
+        .Err(e) => {
+            c.decoded.insert(key, Decoded { result: .Err(e.msg.clone()), diagnostics: diags })
+            fail e
+        },
+    }
+}
+
+fn VisualCache.file_parts_inner(
+    mut c: VisualCache,
+    path: str,
+    variant: u64,
+    depth: u64,
+) -> Vec<Part> needs { std.sys.Fs } fails { packs.Error } {
+    let b = c.read(path)?
+    let l = packs.nodes.layout(b.view_of())?
+    let ctx = packs.prefab.Ctx.new(b.view_of(), l, path)
+    if ctx.layout.head.class_id == 0x2e002000 {
+        for i in 0..ctx.layout.nodes.len() {
+            let n = ctx.layout.nodes[i]
+            if n.class_id == 0x2f0bc000 {
+                return c.at(ctx, n.start, n.class_id, variant, depth)?
+            }
+        }
+        for i in 0..ctx.layout.nodes.len() {
+            let n = ctx.layout.nodes[i]
+            if n.class_id == 0x2e027000 {
+                let cpos = vis_chunk(ctx, n.start, 0x2e027000)?
+                let r = vis_cursor(ctx.buf.view_of(), cpos)?
+                let ver = try {
+                    r.u32()?
+                } catch {
+                    gbx.Error { msg } => fail packs.err(msg),
+                }
+                if ver < 4 {
+                    fail packs.err("common item archive before v4")
+                }
+                let m = vis_reference(ctx, mut r)?
+                return c.model_ref(ctx, m, depth)?
+            }
+        }
+        for i in 0..ctx.layout.nodes.len() {
+            let n = ctx.layout.nodes[i]
+            if n.class_id == 0x09145000 || n.class_id == 0x09159000 || n.class_id == 0x09003000 {
+                return c.at(ctx, n.start, n.class_id, variant, depth)?
+            }
+        }
+        let refs: Vec<str> = []
+        let rkeys = ctx.layout.head.ref_files.keys_view()
+        for i in 0..rkeys.len() {
+            if ctx.layout.head.ref_path(path, rkeys[i]) is .Some(rp) {
+                if c.packs is .Some(ps) {
+                    if ps.find(rp) is .Some(fr) {
+                        let cid = ps.paks[fr.pak].files[fr.file].class_id
+                        if cid == 0x09145000
+                            || cid == 0x09159000
+                            || cid == 0x09144000
+                            || cid == 0x090bb000
+                            || cid == 0x2f086000
+                        {
+                            refs.push(rp)
+                        }
+                    }
+                }
+            }
+        }
+        sort_dedup_strs(mut refs)
+        if refs.is_empty() {
+            fail packs.err("item without visual entity reference")
+        }
+        let out: Vec<Part> = []
+        for i in 0..refs.len() {
+            let parts = c.file_parts(refs[i], variant, depth + 1)?
+            for pi in 0..parts.len() {
+                out.push(parts[pi].clone())
+            }
+        }
+        return out
+    }
+    c.at(ctx, ctx.layout.head.body_start, ctx.layout.head.class_id, variant, depth)?
+}
+
+fn VisualCache.crystal(
+    mut c: VisualCache,
+    ctx: packs.prefab.Ctx,
+    start: u64,
+) -> Vec<Part> needs { std.sys.Fs } fails { packs.Error } {
+    let key = "${norm(ctx.path)}#crystal$start"
+    if c.decoded.lookup(key) is .Some(cached) {
+        for i in 0..cached.diagnostics.len() {
+            c.diagnostics.push(cached.diagnostics[i].clone())
+        }
+        match cached.result {
+            .Ok(parts) => return parts,
+            .Err(msg) => fail packs.err(msg),
+        }
+    }
+    let begin = c.diagnostics.len()
+    let res = try c.crystal_inner(ctx, start)
+    let diags = copy_diags(c.diagnostics.view_of(), begin)
+    match res {
+        .Ok(parts) => {
+            c.decoded.insert(key, Decoded { result: .Ok(parts.clone()), diagnostics: diags })
+            parts
+        },
+        .Err(e) => {
+            c.decoded.insert(key, Decoded { result: .Err(e.msg.clone()), diagnostics: diags })
+            fail e
+        },
+    }
+}
+
+fn VisualCache.crystal_inner(
+    mut c: VisualCache,
+    ctx: packs.prefab.Ctx,
+    start: u64,
+) -> Vec<Part> needs { std.sys.Fs } fails { packs.Error } {
+    let crystal = packs.crystal.read(ctx, start) { _ => [0u8, 0u8] }?
+    let materials: Vec<u64> = []
+    if (try vis_chunk(ctx, start, 0x09003003)) is .Ok(p) {
+        let r = vis_cursor(ctx.buf.view_of(), p)?
+        try {
+            if r.u32()? != 2 {
+                fail packs.err("crystal materials version")
+            }
+            let n = r.len()?
+            for _ in 0..n {
+                let name = r.string()?
+                let id = if !name.is_empty() {
+                    c.material_or_diagnostic(name)
+                } else {
+                    let m = vis_reference(ctx, mut r)?
+                    c.material_ref(ctx, m)?
+                }
+                materials.push(id)
+            }
+        } catch {
+            gbx.Error { msg } => fail packs.err(msg),
+            _ => ?,
+        }
+    }
+    let default_mat = c.intern_unassigned(ctx.path)
+    let meshes = Map.new<u64, Mesh>()
+    for gi in 0..crystal.visual_geometry.len() {
+        let g = crystal.visual_geometry[gi]
+        for fi in 0..g.faces.len() {
+            let (face, slot) = g.faces[fi]
+            if face.len() != 3 && face.len() != 4 {
+                fail packs.err("crystal polygon ${face.len()} requires compilation")
+            }
+            let material: u64 = if slot < 0 {
+                default_mat
+            } else {
+                let si = slot.to_u64()
+                if si >= materials.len() {
+                    fail packs.err("crystal material slot")
+                }
+                materials[si]
+            }
+            if !meshes.contains(material) {
+                meshes.insert(
+                    material,
+                    Mesh {
+                        name: "${ctx.path}#crystal$start/material$slot",
+                        uvs: [[]],
+                        ..Mesh.default()
+                    },
+                )
+            }
+            let tri_count: u64 = if face.len() == 3 { 1 } else { 2 }
+            let tris: [[u64; 3]; 2] = if face.len() == 3 {
+                [[0, 1, 2], [0, 0, 0]]
+            } else {
+                [[0, 1, 3], [1, 2, 3]]
+            }
+            let _ = meshes.modify(material) { mut mesh =>
+                for ti in 0..tri_count {
+                    let tri = tris[ti]
+                    let a = g.positions[face[tri[0]].to_u64()]
+                    let b = g.positions[face[tri[1]].to_u64()]
+                    let cc = g.positions[face[tri[2]].to_u64()]
+                    let ab: [f32; 3] = [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
+                    let ac: [f32; 3] = [cc[0] - a[0], cc[1] - a[1], cc[2] - a[2]]
+                    let n0 = ab[1] * ac[2] - ab[2] * ac[1]
+                    let n1 = ab[2] * ac[0] - ab[0] * ac[2]
+                    let n2 = ab[0] * ac[1] - ab[1] * ac[0]
+                    let len = std.f32.sqrt(n0 * n0 + n1 * n1 + n2 * n2)
+                    let normal: [f32; 3] = if len > 0.0 {
+                        [n0 / len, n1 / len, n2 / len]
+                    } else {
+                        [0.0, 0.0, 0.0]
+                    }
+                    for k in 0..3u64 {
+                        let j = tri[k]
+                        mesh.indices.push(mesh.positions.len().to_u32())
+                        mesh.positions.push(g.positions[face[j].to_u64()])
+                        mesh.normals.push(normal)
+                        mesh.uvs[0].push(g.face_uvs[fi][j])
+                    }
+                }
+            }
+        }
+    }
+    let mat_keys = meshes.keys()
+    mat_keys.sort()
+    let parts: Vec<Part> = []
+    for i in 0..mat_keys.len() {
+        let material = mat_keys[i]
+        let .Some(mesh) = meshes.remove(material) else {
+            continue
+        }
+        mesh.submeshes.push(Submesh {
+            first_index: 0,
+            index_count: mesh.indices.len().to_u32(),
+            material,
+            lod_mask: 1,
+        })
+        let id = c.meshes.len()
+        c.meshes.push(move mesh)
+        parts.push(Part { mesh: id, chain: [] })
+    }
+    parts
+}
+
+fn VisualCache.tree_material(
+    mut c: VisualCache,
+    path: str,
+    slot: u64,
+    refs: [packs.prefab.NodeLink<u64>],
+) -> u64 needs { std.sys.Fs } {
+    let mat = Material.default()
+    let specs: [(u64, str, TextureRole); 3] = [
+        (0, "Diffuse", TextureRole.Albedo),
+        (1, "Normal", TextureRole.Normal),
+        (2, "Roughness", TextureRole.Specular),
+    ]
+    for si in 0..3u64 {
+        let (k, sampler, role) = specs[si]
+        let found: Option<u64> = .None
+        let indices: [u64; 2] = [k + 3, k]
+        for ii in 0..2u64 {
+            let idx = indices[ii]
+            if idx >= refs.len() {
+                continue
+            }
+            let .External(p) = refs[idx] else {
+                continue
+            }
+            let lower = std.text.ascii_lower_str(p)
+            if lower.ends_with(".dds") || lower.ends_with(".png") || lower.ends_with(".webp") {
+                if (try c.texture(p)) is .Ok(tid) {
+                    found = .Some(tid)
+                }
+            } else {
+                let child = Material.default()
+                let seen = Set.new<str>()
+                if (try c.texture_graph(p, mut child, 1, mut seen)) is .Ok(()) {
+                    if !child.textures.is_empty() {
+                        found = .Some(child.textures[0].texture)
+                    }
+                }
+            }
+            if found is .Some(_) {
+                break
+            }
+        }
+        match found {
+            .Some(texture) => mat.textures.push(TextureBinding {
+                sampler: sampler.clone(),
+                role,
+                texture,
+                bitmap_usage: .None,
+            }),
+            .None => {
+                if k == 0 {
+                    c.report("tree-material", path, "slot $slot: no diffuse texture")
+                }
+            },
+        }
+    }
+    c.intern_material("${path}#tree-material$slot", move mat)
+}
+
+fn VisualCache.tree(
+    mut c: VisualCache,
+    ctx: packs.prefab.Ctx,
+) -> Vec<Part> needs { std.sys.Fs } fails { packs.Error } {
+    let r = vis_cursor(ctx.buf.view_of(), ctx.layout.head.body_start)?
+    try {
+        if r.u32()? != 21 {
+            fail packs.err("vegetation visual version")
+        }
+        let _ = r.u32()?
+        let lods = r.len()?
+        if lods > 3 {
+            fail packs.err("tree LOD count")
+        }
+        let leaves = r.len()?
+        let materials: Vec<u64> = []
+        let n_mats = r.len()?
+        for _ in 0..n_mats {
+            let textures = Vec.with_capacity<packs.prefab.NodeLink<u64>>(8)
+            for _ in 0..8u64 {
+                textures.push(vis_reference(ctx, mut r)?)
+            }
+            let m = vis_reference(ctx, mut r)?
+            let mid = if m is .Null {
+                c.tree_material(ctx.path, materials.len(), textures.view_of())
+            } else {
+                c.material_ref(ctx, m)?
+            }
+            materials.push(mid)
+            let _ = r.u8()?
+        }
+        let n_ids = r.len()?
+        for _ in 0..n_ids {
+            let _ = packs.crystal.id(mut r)?
+        }
+        let meshes: Vec<Mesh> = []
+        for lod in 0..lods {
+            let n_sub = r.len()?
+            for _ in 0..n_sub {
+                let slot = r.u16()?.to_u64()
+                let v = vis_reference(ctx, mut r)?
+                let _ = r.u8()?
+                if lod == 0 && !(v is .Null) {
+                    let mesh = vis_visual(ctx, resolve_start(ctx, v)?)?
+                    mesh.name = "${ctx.path}#tree${meshes.len()}"
+                    if slot >= materials.len() {
+                        fail packs.err("tree material index")
+                    }
+                    mesh.submeshes.push(Submesh {
+                        first_index: 0,
+                        index_count: mesh.indices.len().to_u32(),
+                        material: materials[slot],
+                        lod_mask: 1,
+                    })
+                    meshes.push(move mesh)
+                }
+            }
+        }
+        r.skip(leaves * 4 + 1 + 4 + 1 + 1 + 8)?
+        let tilt_degrees = r.f32()?
+        let scale_variation = r.f32()?
+        let random_y = r.bool32()?
+        let params = packs.veget.Params { tilt_degrees, scale_variation, random_y }
+        let out: Vec<Part> = []
+        for i in 0..meshes.len() {
+            let mesh = meshes[i].clone()
+            mesh.vegetation = .Some(params)
+            let id = c.meshes.len()
+            c.meshes.push(move mesh)
+            out.push(Part { mesh: id, chain: [] })
+        }
+        out
+    } catch {
+        gbx.Error { msg } => fail packs.err(msg),
+        _ => ?,
+    }
+}

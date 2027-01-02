@@ -1,0 +1,104 @@
+namespace engine.vehicle.forces
+
+pub fn brake_and_drag(
+    mut vehicle: engine.vehicle.Vehicle,
+    mut dyna: engine.dyna.Dyna,
+    step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+    geometry: engine.vehicle.ForceGeometry,
+    blend: f32,
+) {
+    let tick = step.tick
+    let grip = vehicle.grip
+    let model_kind = tuning.car_model_kind()
+    if model_kind.uses_water_angular_hold() && vehicle.in_water != 0 && !vehicle_any_wheel_contact(vehicle) {
+        return
+    }
+    if !vehicle_effect_mode_is(vehicle, PedalMode.Full) {
+        let pedal = if vehicle.reversing == 0 { vehicle.controls.gas } else { vehicle.controls.brake }
+        if EPS > pedal || vehicle_effect_mode_is(vehicle, PedalMode.Cut) {
+            let x = step.local_velocity.x
+            let y = step.local_velocity.y
+            let z = step.local_velocity.z
+            let l2 = (y * y + x * x) + z * z
+            if l2 > TINY && std.f32.MAX > l2 {
+                let inv = 1.0 / std.f32.sqrt(l2)
+                let c = -tuning.coast_friction
+                let fx = inv * x * c
+                let fy = inv * y * c
+                let fz = inv * z * c
+                if !vehicle_effect_mode_is(vehicle, PedalMode.Cut) {
+                    let c2 = -tuning.coast_drag
+                    fx = x * c2 + fx
+                    fy = y * c2 + fy
+                    fz = z * c2 + fz
+                }
+                let e = tuning.wet_brake.eval(vehicle.immersion)
+                let g0 = geometry.grip_scale * vehicle.grip_scale
+                let g1: f32 = if g0 >= 0.0 { engine.math.minss(g0, 1.0) } else { 0.0 }
+                let g = g1 * grip * e
+                let rest = 1.0 - blend
+                body_add_local_force(mut dyna, step, engine.math.Vec3.new(fx * g * rest, fy * g * rest, fz * g * rest))
+            }
+        }
+    }
+    let body_contact = vehicle.body_contact
+    let x = step.local_velocity.x
+    let y = step.local_velocity.y
+    let z = step.local_velocity.z
+    if model_kind.uses_legacy_contact_drag() {
+        if body_contact != 0 {
+            let s = -tuning.body_contact_drag.eval_step(z * KMH)
+            body_add_local_force(mut dyna, step, engine.math.Vec3.new(s * x * grip, s * y * grip, z * s * grip))
+        }
+    } else {
+        let base: Option<u32> = if body_contact != 0 {
+            vehicle.last_body_contact = tick
+            .Some(tick)
+        } else {
+            let b = vehicle.last_body_contact
+            if tick < b { .None } else { .Some(b) }
+        }
+        if base is .Some(b) {
+            if tick - b < tuning.body_contact_drag_ms {
+                let len = std.f32.sqrt((x * x + y * y) + z * z)
+                if len > EPS {
+                    let inv = 1.0 / len
+                    let s = -tuning.body_contact_drag.eval(len * KMH)
+                    body_add_local_force(
+                        mut dyna,
+                        step,
+                        engine.math.Vec3.new(x * inv * s * grip, y * inv * s * grip, z * inv * s * grip),
+                    )
+                }
+            }
+        }
+    }
+    airborne_drag(vehicle, mut dyna, step, tuning)
+}
+
+fn airborne_drag(
+    vehicle: engine.vehicle.Vehicle,
+    mut dyna: engine.dyna.Dyna,
+    step: ForceStep,
+    tuning: engine.vehicle.Tuning,
+) {
+    if !vehicle_any_wheel_contact(vehicle) {
+        let wx = vehicle.ang_vel.x
+        let wy = vehicle.ang_vel.y
+        let wz = vehicle.ang_vel.z
+        let l2 = (wy * wy + wx * wx) + wz * wz
+        let len: f32 = 0.0
+        if l2 > TINY && std.f32.MAX > l2 {
+            len = std.f32.sqrt(l2)
+            let inv = 1.0 / len
+            wx = wx * inv
+            wy = wy * inv
+            wz = wz * inv
+        }
+        let a = -tuning.air_angular_drag.eval(len * len) * len
+        let q = engine.math.Quat.new(vehicle.quat.w, -vehicle.quat.x, -vehicle.quat.y, -vehicle.quat.z)
+        let tq = q.rotate(engine.math.Vec3.new(wx * a, wy * a, wz * a))
+        body_add_local_torque(mut dyna, step, tq)
+    }
+}

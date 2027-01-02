@@ -1,0 +1,15 @@
+Package {
+    name: "ffi"
+    ffi: Ffi {
+        symbols: ["gb_*", "@indirect"]
+    }
+    deps: [
+        Dep { name: "gbx" }
+        Dep { name: "engine" }
+        Dep { name: "packs" }
+        Dep { name: "world" }
+        Dep { name: "run" }
+        Dep { name: "trace" }
+        Dep { name: "search" }
+    ]
+}

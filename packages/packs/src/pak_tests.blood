@@ -1,0 +1,547 @@
+namespace packs
+
+fn hex_lower(b: [u8]) -> str {
+    let digits: [u8; 16] = [
+        0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37,
+        0x38, 0x39, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66,
+    ]
+    let out = Vec.with_capacity<u8>(b.len() * 2)
+    for i in 0..b.len() {
+        let x = b[i]
+        out.push(digits[(x >> 4).to_u64()])
+        out.push(digits[(x & 0x0F).to_u64()])
+    }
+    out.into_str_lossy()
+}
+
+test "md5 rfc1321 vectors" {
+    let empty: [u8; 0] = []
+    assert hex_lower(packs.md5.md5(empty)) == "d41d8cd98f00b204e9800998ecf8427e"
+    assert hex_lower(packs.md5.md5(std.bytes.of_str("abc"))) == "900150983cd24fb0d6963f7d28e17f72"
+    assert hex_lower(packs.md5.md5(std.bytes.of_str(
+        "12345678901234567890123456789012345678901234567890123456789012345678901234567890"
+    ))) == "57edf4a22be3c955ac49da2e2107b67a"
+    assert hex_lower(packs.md5.md5(std.bytes.of_str("message digest"))) == "f96b697d7cb7938d525a2f31aaf161d0"
+}
+
+@overflow(wrap)
+fn wiki_iv_xor(x: u64, input: [u8]) -> u64 {
+    let v = x
+    for i in 0..input.len() {
+        let b = input[i]
+        let lo = (v & 0xFFFFFFFF).to_u32()
+        let hi = (v >> 32).to_u32()
+        let lo2 = (b.to_u32() | 0xaa) ^ ((lo << 13) | (hi >> 19))
+        let hi2 = ((v << 13) >> 32).to_u32()
+        v = (hi2.to_u64() << 32) | lo2.to_u64()
+    }
+    v
+}
+
+test "iv_xor matches wiki formulation" {
+    let input: [u8; 8] = [0x00u8, 0x50, 0x01, 0x09, 0xff, 0x13, 0x77, 0xa0]
+    let x: u64 = 0x0123456789abcdef
+    let reference = wiki_iv_xor(x, input)
+    let got = packs.crypto.iv_xor_feed(x, input)
+    assert got == reference
+}
+
+// Helper for tests: forward (encryption) 8-round Nadeo Blowfish using unreversed P[0..10].
+struct TestBfEnc {
+    p: [u32; 18],
+    s: [[u32; 256]; 4],
+}
+
+@overflow(wrap)
+fn TestBfEnc.f(bf: TestBfEnc, x: u32) -> u32 {
+    let a = (x >> 24).to_u64()
+    let b = ((x >> 16) & 0xff).to_u64()
+    let c = ((x >> 8) & 0xff).to_u64()
+    let d = (x & 0xff).to_u64()
+    ((bf.s[0][a] + bf.s[1][b]) ^ bf.s[2][c]) + bf.s[3][d]
+}
+
+@overflow(wrap)
+fn TestBfEnc.enc_lr(bf: TestBfEnc, mut l: u32, mut r: u32) {
+    let a = l
+    let b = r
+    for i in 0..8u64 {
+        a = a ^ bf.p[i]
+        b = b ^ bf.f(a)
+        let tmp = a
+        a = b
+        b = tmp
+    }
+    let tmp = a
+    a = b
+    b = tmp
+    b = b ^ bf.p[8]
+    a = a ^ bf.p[9]
+    l = a
+    r = b
+}
+
+@overflow(wrap)
+fn TestBfEnc.new(key: [u8]) -> TestBfEnc {
+    let bf = TestBfEnc { p: packs.crypto.P, s: packs.crypto.S }
+    let j: u64 = 0
+    for i in 0..10u64 {
+        let data: u32 = 0
+        for k in 0..4u32 {
+            data = data | (key[j].to_u32() << (k * 8))
+            j = (j + 1) % key.len()
+        }
+        bf.p[i] = bf.p[i] ^ data
+    }
+    let l: u32 = 0
+    let r: u32 = 0
+    let i: u64 = 0
+    while i < 10 {
+        bf.enc_lr(mut l, mut r)
+        bf.p[i] = l
+        bf.p[i + 1] = r
+        i = i + 2
+    }
+    for si in 0..4u64 {
+        let sj: u64 = 0
+        while sj < 256 {
+            bf.enc_lr(mut l, mut r)
+            bf.s[si][sj] = l
+            bf.s[si][sj + 1] = r
+            sj = sj + 2
+        }
+    }
+    bf
+}
+
+@overflow(wrap)
+fn TestBfEnc.block(bf: TestBfEnc, p: u64) -> u64 {
+    let l = (p & 0xFFFFFFFF).to_u32()
+    let r = (p >> 32).to_u32()
+    bf.enc_lr(mut l, mut r)
+    l.to_u64() | (r.to_u64() << 32)
+}
+
+@overflow(wrap)
+fn encrypt_stream(key: [u8], iv_in: u64, plain: [u8], dummy_at_block: Option<(u64, Vec<u8>)>) -> Vec<u8> {
+    let enc = TestBfEnc.new(key)
+    let iv = iv_in
+    let iv_xor: u64 = 0
+    let buf_idx: u64 = 0
+    let total: u64 = 0
+    let out = std.bytes.Bytes.new()
+    let blocks = (plain.len() + 7) / 8
+    for bi in 0..blocks {
+        if dummy_at_block is .Some((at_blk, ref_bytes)) {
+            if bi == at_blk {
+                iv_xor = packs.crypto.iv_xor_feed(iv_xor, ref_bytes.view_of())
+            }
+        }
+        if total == 0 {
+            iv = iv ^ iv_xor
+            iv_xor = 0
+        }
+        if buf_idx == 0x100 {
+            iv = iv ^ iv_xor
+            iv_xor = 0
+            buf_idx = 0
+        }
+        let p: u64 = 0
+        for k in 0..8u64 {
+            let idx = bi * 8 + k
+            let byte: u8 = if idx < plain.len() { plain[idx] } else { 0u8 }
+            p = p | (byte.to_u64() << (k * 8))
+        }
+        let c = enc.block(p ^ iv)
+        out.push_u64_le(c)
+        iv = (iv >> 0x2f) ^ (iv * 9u64) ^ c
+        buf_idx = buf_idx + 8
+        total = total + 8
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "blowfish block invertibility and cipher stream" {
+    let key: [u8; 16] = [
+        0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87,
+        0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe, 0x0f,
+    ]
+    let enc = TestBfEnc.new(key)
+    let dec = packs.crypto.Blowfish.new(key)
+    let pt: u64 = 0xdeadbeefcafebabe
+    let ct = enc.block(pt)
+    assert dec.block(ct) == pt
+
+    // Stream of 40 blocks (320 bytes) to exercise buffer_index == 0x100 boundary + dummy_write
+    let plain = Vec.with_capacity<u8>(320)
+    for i in 0..320u64 {
+        plain.push(((i * 37 + 11) & 0xFF).to_u8())
+    }
+    let iv: u64 = 0x1122334455667788
+    let dummy: Vec<u8> = [0x41u8, 0x00, 0x42, 0x00]
+    let ct_bytes = encrypt_stream(key, iv, plain.view_of(), .Some((10, dummy.clone())))
+
+    let dr = packs.pak.DecReader.new(ct_bytes.view_of(), move packs.crypto.Cipher.new(dec, iv))
+    let first = dr.read_vec(80)?
+    dr.dummy_write(dummy.view_of())
+    let rest = dr.read_vec(240)?
+    let combined = Vec.with_capacity<u8>(320)
+    combined.push_bytes(first.view_of())
+    combined.push_bytes(rest.view_of())
+    assert combined == plain
+}
+
+test "lz4 matches reach into the dictionary and output" {
+    let d = packs.lz4.Decoder.new()
+    let block: [u8; 10] = [0x00u8, 6, 0, 0x22, 0x41, 0x42, 2, 0, 0x10, 0x5A]
+    let n = d.block(block)?
+    let expected: [u8; 13] = [0x80u8, 0x3f, 0xff, 0xff, 0x41, 0x42, 0x41, 0x42, 0x41, 0x42, 0x41, 0x42, 0x5A]
+    assert d.output() == expected
+    assert n == 13
+    assert d.out_len() == 13
+}
+
+test "lz4 bad offsets leave the state unchanged" {
+    let d = packs.lz4.Decoder.new()
+    let ok_block: [u8; 2] = [0x10u8, 0x78]
+    let _ = d.block(ok_block)?
+    let before = d.buf.len()
+    let bad_block: [u8; 5] = [0x00u8, 0xff, 0xff, 0x10, 0x79]
+    let res: Result<u64, packs.Error> = try d.block(bad_block)
+    assert res.is_err()
+    assert d.buf.len() == before
+}
+
+test "pak key_from_base and key_from_services" {
+    // Stadium base key: "5B985F4CC43013C458A4C99A4B285E1E"
+    let base: [u8; 16] = [
+        0x5B, 0x98, 0x5F, 0x4C, 0xC4, 0x30, 0x13, 0xC4,
+        0x58, 0xA4, 0xC9, 0x9A, 0x4B, 0x28, 0x5E, 0x1E,
+    ]
+    let k = packs.pak.key_from_base(base)
+    let expected = packs.md5.md5(std.bytes.of_str("5B985F4CC43013C458A4C99A4B285E1ENadeoPak"))
+    assert k == expected
+
+    let ms_key: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    let checksum: [u8; 32] = [0xAAu8; 32]
+    let sk = packs.pak.key_from_services(ms_key, checksum)
+    for i in 0..8u64 {
+        assert sk[i] == (ms_key[15 - i] ^ 0xAAu8)
+        assert sk[i + 8] == (ms_key[7 - i] ^ 0xAAu8)
+    }
+}
+
+test "vertex header and declarations" {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(packs.vertex.CLASS)
+    b.push_u32_le(2u32)
+    b.push_u32_le(10u32)
+    b.push_u32_le(0u32)
+    // declarations: 4 fields
+    b.push_u32_le(4u32)
+    // field 0: semantic=0, ty=1 => size 8, extra=0
+    b.push_u32_le(0u32 | (1u32 << 9))
+    b.push_u32_le(0u32)
+    // field 1: semantic=5, ty=2 => size 4, extra=4 (has skip)
+    b.push_u32_le(5u32 | (2u32 << 9))
+    b.push_u32_le(4u32)
+    b.push_u32_le(0x12345678u32)
+    // field 2: semantic=0, ty=2 => size 12, extra=0
+    b.push_u32_le(0u32 | (2u32 << 9))
+    b.push_u32_le(0u32)
+    // field 3: semantic=1, ty=3 => size 16, extra=0
+    b.push_u32_le(1u32 | (3u32 << 9))
+    b.push_u32_le(0u32)
+    // trailing bool32
+    b.push_u32_le(1u32)
+
+    let r = gbx.reader.Reader.from_vec(move std.bytes.Bytes.into_vec(move b))
+    let count = packs.vertex.header(mut r)?
+    assert count == 10
+    let decls = packs.vertex.declarations(mut r, count)?
+    assert decls.len() == 4
+    assert decls[0] == (0u32, 1u32, 80u64)
+    assert decls[1] == (5u32, 2u32, 40u64)
+    assert decls[2] == (0u32, 2u32, 120u64)
+    assert decls[3] == (1u32, 3u32, 160u64)
+}
+
+test "reader_math helpers" {
+    let id_mat: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    let q = packs.reader_math.matrix_to_quat_values(id_mat)
+    assert q == [1.0, 0.0, 0.0, 0.0]
+    assert packs.reader_math.quat_matrix(q) == id_mat
+    assert packs.reader_math.cvtt(3.9) == 3
+    assert packs.reader_math.maxss(1.0, 2.0) == 2.0
+    assert packs.reader_math.minss(1.0, 2.0) == 1.0
+}
+
+fn push_pak_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
+}
+
+test "synthetic pak open set_key and file_decoder" {
+    let key: [u8; 16] = [
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+        0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10,
+    ]
+    let header_flags: u32 = 3 // key ^ HEADER_KEY
+    let hk: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 {
+        hk[i] = key[i] ^ packs.pak.HEADER_KEY[i]
+    }
+
+    // Prepare 2 files in data section:
+    // file 0: encrypted + lz4 compressed, 13 bytes uncompressed (same block as lz4 test)
+    let lz4_block: [u8; 10] = [0x00u8, 6, 0, 0x22, 0x41, 0x42, 2, 0, 0x10, 0x5A]
+    let f0_raw = std.bytes.Bytes.new()
+    f0_raw.push_u16_le(10u16)
+    f0_raw.push_bytes(lz4_block)
+    let f0_iv: u64 = 0x5566778899aabbcc
+    let f0_ct = encrypt_stream(key, f0_iv, f0_raw.view_of(), .None)
+    let f0_entry = std.bytes.Bytes.new()
+    f0_entry.push_u64_le(f0_iv)
+    f0_entry.push_bytes(f0_ct.view_of())
+
+    // file 1: unencrypted (is_public), uncompressed
+    let f1_plain = std.bytes.of_str("hello gearbox!")
+
+    let data_section = std.bytes.Bytes.new()
+    let f0_offset: u32 = 0
+    data_section.push_bytes(f0_entry.view_of())
+    let f1_offset: u32 = data_section.len().to_u32()
+    data_section.push_bytes(f1_plain.view_of())
+
+    // Build unencrypted prefix of header
+    let prefix = std.bytes.Bytes.new()
+    prefix.push_str("NadeoPak")
+    prefix.push_u32_le(18u32)
+    for i in 0..32u64 {
+        prefix.push_byte(i.to_u8())
+    }
+    prefix.push_u32_le(header_flags)
+    let header_max_size: u32 = 512
+    prefix.push_u32_le(header_max_size)
+    prefix.push_u32_le(0u32)
+    for _ in 0..4u64 {
+        push_pak_str(mut prefix, "")
+    }
+    push_pak_str(mut prefix, "") // manialink
+    push_pak_str(mut prefix, "") // download
+    prefix.push_u64_le(0u64)     // date
+    push_pak_str(mut prefix, "") // comment
+    push_pak_str(mut prefix, "") // xml
+    push_pak_str(mut prefix, "TestTitle")
+    push_pak_str(mut prefix, "Sub")
+    push_pak_str(mut prefix, "Build1")
+    for _ in 0..16u64 {
+        prefix.push_byte(0u8)
+    }
+    prefix.push_u32_le(0u32) // included packs
+
+    let total_file_size = header_max_size + data_section.len().to_u32()
+
+    // Build decrypted header body
+    let body = std.bytes.Bytes.new()
+    for _ in 0..16u64 { body.push_byte(0u8) } // md5
+    body.push_u32_le(0u32) // gbx_headers_start
+    body.push_u32_le(0u32) // gbx_headers_size
+    body.push_u32_le(0u32) // gbx_headers_compr
+    for _ in 0..16u64 { body.push_byte(0u8) }
+    body.push_u32_le(total_file_size)
+    for _ in 0..16u64 { body.push_byte(0u8) }
+    body.push_u32_le(0u32) // flags
+    // 2 folders: 0 = "Root" (parent -1), 1 = "Media" (parent 0)
+    body.push_u32_le(2u32)
+    body.push_u32_le(std.u32.MAX)
+    push_pak_str(mut body, "Root")
+    body.push_u32_le(0u32)
+    push_pak_str(mut body, "Media")
+    // 2 files
+    body.push_u32_le(2u32)
+    // file 0
+    body.push_u32_le(1u32) // folder 1
+    push_pak_str(mut body, "test.bin")
+    body.push_u32_le(0u32) // unknown
+    body.push_u32_le(13u32) // uncompressed_size
+    body.push_u32_le(f0_raw.len().to_u32()) // compressed_size
+    body.push_u32_le(f0_offset)
+    body.push_u32_le(0x09005000u32) // class_id
+    body.push_u32_le(0u32)
+    for _ in 0..16u64 { body.push_byte(0u8) }
+    body.push_u64_le(0x04u64) // compressed + encrypted
+    // file 1
+    body.push_u32_le(0u32) // folder 0
+    push_pak_str(mut body, "plain.txt")
+    body.push_u32_le(0u32)
+    body.push_u32_le(f1_plain.len().to_u32())
+    body.push_u32_le(f1_plain.len().to_u32())
+    body.push_u32_le(f1_offset)
+    body.push_u32_le(0u32)
+    body.push_u32_le(0u32)
+    for _ in 0..16u64 { body.push_byte(0u8) }
+    body.push_u64_le(0x2000000000000u64) // is_public (no crypt, no compress)
+
+    let hdr_iv: u64 = 0xaabbccddeeff0011
+    let hdr_ct = encrypt_stream(hk, hdr_iv, body.view_of(), .None)
+
+    let pak_bytes = std.bytes.Bytes.new()
+    pak_bytes.push_bytes(prefix.view_of())
+    pak_bytes.push_u64_le(hdr_iv)
+    pak_bytes.push_bytes(hdr_ct.view_of())
+    while pak_bytes.len() < header_max_size.to_u64() {
+        pak_bytes.push_byte(0u8)
+    }
+    pak_bytes.push_bytes(data_section.view_of())
+    assert pak_bytes.len() == total_file_size.to_u64()
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/test.pak", std.bytes.Bytes.into_vec(move pak_bytes))?
+        let pak = packs.pak.Pak.open("/test.pak", .None)?
+        assert pak.version == 18
+        assert pak.title_id == "TestTitle"
+        assert pak.usage_sub_dir == "Sub"
+        assert pak.creation_build_info == "Build1"
+        assert !pak.check_key([0u8; 16])
+        assert pak.check_key(key)
+
+        pak.set_key(key)?
+        assert pak.files.len() == 2
+        assert pak.file_path(0) == "Root\\Media\\test.bin"
+        assert pak.file_path(1) == "Root\\plain.txt"
+
+        let d0 = packs.pak.FileDecoder.new(pak, 0)?
+        assert d0.is_encrypted()
+        assert !d0.done()
+        let got0 = d0.pull(4096)?
+        assert got0 == 13
+        assert d0.done()
+        let expected0: [u8; 13] = [0x80u8, 0x3f, 0xff, 0xff, 0x41, 0x42, 0x41, 0x42, 0x41, 0x42, 0x41, 0x42, 0x5A]
+        assert d0.output() == expected0
+
+        let d1 = packs.pak.FileDecoder.new(pak, 1)?
+        assert !d1.is_encrypted()
+        let got1 = d1.pull(64)?
+        assert got1 == 14
+        assert d1.done()
+        assert d1.output() == f1_plain.view_of()
+    }
+}
+
+test "lz4 extended literal and match lengths and overflow" {
+    let d = packs.lz4.Decoder.new()
+    // 16 literals (token high nibble = 15, extra byte = 1): "ABCDEFGHIJKLMNOP"
+    // followed by match at offset 4, match length 20 (low nibble = 15, extra byte = 1 => 15 + 1 + 4 = 20)
+    let block = std.bytes.Bytes.new()
+    block.push_byte(0xFFu8) // lit=15+, ml=15+
+    block.push_byte(1u8)    // lit = 16
+    block.push_str("ABCDEFGHIJKLMNOP")
+    block.push_u16_le(4u16) // offset = 4 ("MNOP")
+    block.push_byte(1u8)    // ml = 15 + 1 + 4 = 20
+    block.push_byte(0x00u8) // terminating 0-literal token
+    let n = d.block(block.view_of())?
+    assert n == 36
+    let expected = std.bytes.of_str("ABCDEFGHIJKLMNOPMNOPMNOPMNOPMNOPMNOP")
+    assert d.output() == expected.view_of()
+
+    // Overflow test: request > 4096 bytes in a single block (rollback preserves previous 36 bytes)
+    let before = d.buf.len()
+    let ovf = std.bytes.Bytes.new()
+    ovf.push_byte(0x1Fu8) // 1 literal + match len 15+
+    ovf.push_byte(0x41u8)
+    ovf.push_u16_le(1u16)
+    for _ in 0..17u64 {
+        ovf.push_byte(255u8)
+    }
+    ovf.push_byte(0u8)
+    let res: Result<u64, packs.Error> = try d.block(ovf.view_of())
+    assert res.is_err()
+    assert d.buf.len() == before
+}
+
+test "synthetic pak exercises folders[2] utf16 dummy_write across 0x100 boundary" {
+    let key: [u8; 16] = [
+        0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44,
+        0x55, 0x66, 0x77, 0x88, 0x99, 0x00, 0xab, 0xcd,
+    ]
+    let header_flags: u32 = 1 // key only
+    let header_max_size: u32 = 1024
+
+    let prefix = std.bytes.Bytes.new()
+    prefix.push_str("NadeoPak")
+    prefix.push_u32_le(18u32)
+    for _ in 0..32u64 { prefix.push_byte(0u8) }
+    prefix.push_u32_le(header_flags)
+    prefix.push_u32_le(header_max_size)
+    prefix.push_u32_le(0u32)
+    for _ in 0..4u64 { push_pak_str(mut prefix, "") }
+    push_pak_str(mut prefix, "")
+    push_pak_str(mut prefix, "")
+    prefix.push_u64_le(0u64)
+    push_pak_str(mut prefix, "")
+    push_pak_str(mut prefix, "")
+    push_pak_str(mut prefix, "T")
+    push_pak_str(mut prefix, "S")
+    push_pak_str(mut prefix, "B")
+    for _ in 0..16u64 { prefix.push_byte(0u8) }
+    prefix.push_u32_le(0u32)
+
+    let total_file_size = header_max_size
+
+    // Build header body with 3 folders so folders[2].name == "LongDir\\" (len > 4)
+    // and enough padding in folder names so the file list crosses byte offset 0x100 (block 32).
+    let body = std.bytes.Bytes.new()
+    for _ in 0..16u64 { body.push_byte(0u8) }
+    body.push_u32_le(0u32)
+    body.push_u32_le(0u32)
+    body.push_u32_le(0u32)
+    for _ in 0..16u64 { body.push_byte(0u8) }
+    body.push_u32_le(total_file_size)
+    for _ in 0..16u64 { body.push_byte(0u8) }
+    body.push_u32_le(0u32)
+    body.push_u32_le(3u32) // 3 folders
+    body.push_u32_le(std.u32.MAX)
+    push_pak_str(mut body, "A")
+    body.push_u32_le(0u32)
+    push_pak_str(mut body, "B")
+    body.push_u32_le(1u32)
+    // "LongDir\\" -> utf16le bytes [4..8] are 'n'(0x6e), 0, 'g'(0x67), 0
+    push_pak_str(mut body, "LongDir\\")
+    let after_folders_block = body.len() / 8
+    // 5 files so decrypted header exceeds 0x100 bytes
+    body.push_u32_le(5u32)
+    for fi in 0..5u64 {
+        body.push_u32_le(2u32)
+        push_pak_str(mut body, "file_entry_$fi.Gbx")
+        body.push_u32_le(0u32)
+        body.push_u32_le(0u32)
+        body.push_u32_le(0u32)
+        body.push_u32_le(0u32)
+        body.push_u32_le(0x09005000u32)
+        body.push_u32_le(0u32)
+        for _ in 0..16u64 { body.push_byte(0u8) }
+        body.push_u64_le(0x2000000000000u64)
+    }
+    assert body.len() > 0x100
+
+    let dummy: Vec<u8> = [0x6eu8, 0x00, 0x67, 0x00] // "ng" in UTF-16LE
+    let hdr_iv: u64 = 0x123456789abcdef0
+    // dummy_write happens right after folders are read (before block 32), so it takes effect at block 32 (0x100 bytes)
+    let hdr_ct = encrypt_stream(key, hdr_iv, body.view_of(), .Some((after_folders_block, move dummy)))
+
+    let pak_bytes = std.bytes.Bytes.new()
+    pak_bytes.push_bytes(prefix.view_of())
+    pak_bytes.push_u64_le(hdr_iv)
+    pak_bytes.push_bytes(hdr_ct.view_of())
+    while pak_bytes.len() < header_max_size.to_u64() {
+        pak_bytes.push_byte(0u8)
+    }
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/dummy_test.pak", std.bytes.Bytes.into_vec(move pak_bytes))?
+        let pak = packs.pak.Pak.open("/dummy_test.pak", .Some(key))?
+        assert pak.files.len() == 5
+        assert pak.file_path(4) == "A\\B\\LongDir\\file_entry_4.Gbx"
+    }
+}

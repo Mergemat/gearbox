@@ -1,0 +1,176 @@
+namespace engine.race
+
+pub const MAX_TRIGGER_CONTACTS: u64 = 256
+const MAX_EVENT_PLAYERS: u64 = 100
+
+@derive(Copy, Eq, Show)
+pub enum TriggerPhase {
+    Idle,
+    Collecting,
+    Flushing,
+}
+
+@derive(Copy, Eq, Show)
+pub struct TriggerContact {
+    pub item: u32 = 0,
+    pub vehicle: engine.ids.VehicleId = engine.ids.VehicleId {},
+    pub time: u32 = 0,
+}
+
+@derive(Eq, Show)
+pub struct TriggerContacts {
+    pub phase: TriggerPhase = TriggerPhase.Idle,
+    pub contacts: Vec<TriggerContact> = [],
+}
+
+pub fn TriggerContacts.begin(mut tc: TriggerContacts) {
+    tc.phase = TriggerPhase.Collecting
+    tc.contacts.clear()
+}
+
+pub fn TriggerContacts.flush(mut tc: TriggerContacts, raw: [TriggerContact]) {
+    tc.phase = TriggerPhase.Flushing
+    if !tc.contacts.is_empty() {
+        return
+    }
+    for contact in raw {
+        let found = false
+        for i in 0..tc.contacts.len() {
+            if tc.contacts[i].item == contact.item && tc.contacts[i].vehicle == contact.vehicle {
+                if contact.time < tc.contacts[i].time {
+                    tc.contacts[i].time = contact.time
+                }
+                found = true
+                break
+            }
+        }
+        if !found {
+            assert tc.contacts.len() < MAX_TRIGGER_CONTACTS
+            tc.contacts.push(contact)
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct TriggerEvent {
+    pub vehicle: engine.ids.VehicleId = engine.ids.VehicleId {},
+    pub entity: engine.static_world.Entity = engine.static_world.Entity.None,
+    pub now: u32 = 0,
+    pub time: u32 = 0,
+}
+
+fn trigger_owner(race: Race, handle: u32) -> Option<u64> {
+    if handle == NO_ENTITY {
+        return .None
+    }
+    for i in 0..race.players.len() {
+        let p = race.players[i].player
+        if p.override_entity == handle || p.seat_entity == handle || p.entity == handle {
+            return .Some(i)
+        }
+        for s in 0..6u64 {
+            if p.seats[s] == handle {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+pub fn trigger_events(
+    mut race: Race,
+    statics: engine.static_world.StaticWorld,
+    vehicles: [engine.vehicle.Vehicle],
+    now: u32,
+    contacts: [TriggerContact],
+) -> Vec<TriggerEvent> {
+    let out: Vec<TriggerEvent> = []
+    for contact in contacts {
+        let entity = statics.items[contact.item.to_u64()].entity
+        let trigger: u32 = match entity {
+            .Waypoint(.Some(wp)) => wp,
+            _ => continue,
+        }
+        let v_idx = contact.vehicle.index()
+        let v_key = vehicles[v_idx].key
+        let v_flags = vehicles[v_idx].flags
+        let .Some(index) = trigger_owner(race, v_key) else {
+            continue
+        }
+        let .Some(ctrl) = race.players[index].controller else {
+            continue
+        }
+        if ctrl.trigger == trigger {
+            continue
+        }
+        let next_ctrl = ctrl
+        next_ctrl.trigger = trigger
+        race.players[index].controller = .Some(next_ctrl)
+        if !engine.vehicle.race_flags.RaceFlags.new(v_flags).contains(engine.vehicle.race_flags.GHOST) {
+            out.push(TriggerEvent { vehicle: contact.vehicle, entity, now, time: contact.time })
+        }
+    }
+    assert !(race.rules.clear_untouched && !race.players.is_empty())
+    out
+}
+
+pub fn trigger_dispatch(
+    mut race: Race,
+    mut vehicles: Vec<engine.vehicle.Vehicle>,
+    event: TriggerEvent,
+) -> bool {
+    let waypoint: u32 = match event.entity {
+        .Waypoint(.Some(wp)) => wp,
+        _ => return false,
+    }
+    let handle = vehicles[event.vehicle.index()].key
+    let owner_idx = trigger_owner(race, handle)
+    let indices: Vec<u64> = []
+    for i in 0..race.players.len() {
+        let is_owner = match owner_idx {
+            .Some(oi) => oi == i,
+            .None => false,
+        }
+        if is_owner || race.players[i].controlled_entity() == handle || race.players[i].player.seat_entity == handle {
+            if indices.len() == MAX_EVENT_PLAYERS {
+                break
+            }
+            indices.push(i)
+        } else if race.players[i].player.seat_entity != NO_ENTITY {
+            assert false
+        }
+    }
+    for index in indices {
+        let mark = race.rules.waypoints[waypoint.to_u64()]
+        assert !mark.flags.contains(WAYPOINT_FLAGS_SPECIAL)
+        if !mark.flags.counts() {
+            continue
+        }
+        let order = race.players[index].player.start_order
+        if mark.flags.contains(WAYPOINT_FLAGS_GOAL)
+            && !mark.flags.contains(WAYPOINT_FLAGS_SPAWN)
+            && order != std.u8.MAX
+            && mark.order != order.to_u32()
+        {
+            continue
+        }
+        let controlled = race.players[index].controlled_entity()
+        let v_idx: Option<u64> = .None
+        for vi in 0..vehicles.len() {
+            if vehicles[vi].key == controlled {
+                v_idx = .Some(vi)
+                break
+            }
+        }
+        race.waypoint(index, mut vehicles, v_idx, waypoint, event.time)
+    }
+    true
+}
+
+@derive(Copy, Eq, Show)
+pub struct CollisionStep {
+    pub tick: u32 = 0,
+    pub now_ns: i64 = 0,
+    pub dt: f32 = 0.0,
+    pub scale: f32 = 1.0,
+}
